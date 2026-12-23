@@ -1,0 +1,332 @@
+//! Office documents: convert once to PDF, cache it, and reuse the PDF path.
+//!
+//! `docx`/`xlsx`/`pptx`/`odt`/`ods`/`odp`/`rtf`/`doc`/`xls`/`ppt` are none of
+//! them a format this server can render itself, and none of them a format
+//! ImageMagick decodes. The only tool that reads all ten is LibreOffice, and
+//! `soffice --headless --convert-to pdf` is how it is driven without its GUI.
+//! The PDF that comes out is not a new preview surface — it rejoins the PDF
+//! thumbnail and preview path that already exists, converted once and cached
+//! exactly like a thumbnail.
+//!
+//! The invariant this module answers to: a user file is never handed to an
+//! external tool that resolves references written inside it, and where one must
+//! be rendered anyway it is given the BYTES rather than a path. `soffice` has no
+//! stdin mode, so the closest equivalent is applied: the bytes are copied into a
+//! throwaway directory under a name THIS process chose, with a macro-free,
+//! link-refresh-free profile, and `soffice` never sees the resolved path in the
+//! served tree.
+use std::process::Command
+use std::time::Duration
+
+use pkg::media::inflight
+use pkg::media::officelinks
+use pkg::media::slots
+use pkg::sys::fs
+use pkg::sys::proc
+use pkg::sys::time
+use pkg::util::error::SfsError
+use pkg::util::log
+use pkg::util::percent
+
+/// Wall-clock ceiling for one `soffice --convert-to` run.
+///
+/// Far longer than the 30 s image/video ceiling: every conversion starts a fresh
+/// LibreOffice process against a fresh, empty profile (deliberately — a shared
+/// profile would let one converted document's settings leak into the next), and
+/// that cold start alone can run several seconds before any document work begins.
+const OFFICE_CONVERT_TIMEOUT: Duration = Duration::from_secs(90)
+
+/// Ceiling on the source document read into memory for conversion.
+///
+/// A truncated OOXML/ODF/CFB container is simply invalid, so the choice is
+/// convert the whole thing or not at all: past this ceiling it is not at all,
+/// which is the same outcome as LibreOffice not being installed.
+const MAX_OFFICE_INPUT_BYTES: u64 = 64 * 1024 * 1024
+
+/// Ceiling on the PDF a conversion may produce.
+const MAX_OFFICE_PDF_BYTES: u64 = 128 * 1024 * 1024
+
+/// How much of `soffice`'s output is kept. It is discarded; the cap exists so a
+/// chatty run cannot cost memory.
+const OFFICE_OUTPUT_CAP: usize = 64 * 1024
+
+/// A `-env:UserInstallation` profile seed disabling the three things a document
+/// can do to reach outside itself on open: run a macro, refresh a link to
+/// another file, and load a linked graphic.
+///
+/// `MacroSecurityLevel` = 3 ("Very High") only trusts macros signed by a
+/// certificate this profile has never been told to trust, and a fresh profile has
+/// none — so nothing signed or unsigned ever runs, headless or not.
+/// `UpdateDocMode` = 0 (`NO_UPDATE`) stops a spreadsheet's external reference or
+/// an ODF linked section from being re-fetched at convert time.
+/// `BlockUntrustedRefererLinks` stops a linked graphic such as
+/// `<draw:image xlink:href="file:///…">` from being loaded into the output.
+///
+/// Written into `profile/user/registrymodifications.xcu` before every spawn —
+/// that file is exactly the format `soffice` itself writes user settings into, so
+/// seeding it is indistinguishable to `soffice` from "an operator already
+/// configured this profile".
+const OFFICE_PROFILE_SEED: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<oor:items xmlns:oor=\"http://openoffice.org/2001/registry\">\n  <item oor:path=\"/org.openoffice.Office.Common/Security/Scripting\">\n    <prop oor:name=\"MacroSecurityLevel\" oor:op=\"fuse\"><value>3</value></prop>\n    <prop oor:name=\"BlockUntrustedRefererLinks\" oor:op=\"fuse\"><value>true</value></prop>\n  </item>\n  <item oor:path=\"/org.openoffice.Office.Common/Load\">\n    <prop oor:name=\"UpdateDocMode\" oor:op=\"fuse\"><value>0</value></prop>\n  </item>\n</oor:items>\n"
+
+/// Ensures a fresh converted PDF exists at `pdfpath` for `sourcepath`, converting
+/// it if the cache is missing or stale relative to the source's mtime.
+///
+/// Shared by the office branch of `/_thumbnailer` (which then rasterises page one
+/// of the result) and `/_docpreview` (which serves the whole result). Both dedupe
+/// through [`inflight::claim_or_wait`] keyed on `pdfpath`, so the two routes
+/// cannot race each other into two concurrent conversions of the same document.
+pub fn ensure_office_pdf(source: &str, extension: &str, pdfpath: &str) -> Result<(), SfsError> {
+    if is_pdf_cache_fresh(source, pdfpath) {
+        return Ok(())
+    }
+    let parent = parent_of(pdfpath).ok_or_else(
+        fn() { io_failed("the conversion cache has no directory") },
+    )?
+    if let Err(why) = fs::mkdir_all(&parent) {
+        return Err(io_failed(&format("could not create the document cache directory: {why}")))
+    }
+    // Held until this function returns, so the claim covers the whole
+    // conversion rather than only the lookup.
+    let held = inflight::claim_or_wait(pdfpath)
+    if held.is_none() {
+        // Another request owned the conversion. It may have failed, so the caller
+        // re-checks the file rather than assuming success.
+        if fs::exists(pdfpath) {
+            return Ok(())
+        }
+        return Err(
+            io_failed("another request's conversion of this document did not produce a usable PDF"),
+        )
+    }
+    // Re-check now that the claim is held: another owner may have finished (or
+    // the source may have changed again) between the check above and the claim.
+    if is_pdf_cache_fresh(source, pdfpath) {
+        return Ok(())
+    }
+    let meta = fs::stat(source).map_err(
+        fn(why) { io_failed(&format("could not read {source}: {why}")) },
+    )?
+    if meta.len() > MAX_OFFICE_INPUT_BYTES {
+        return Err(
+            io_failed(
+                &format(
+                    "{source} is {} bytes, past the {MAX_OFFICE_INPUT_BYTES}-byte conversion ceiling",
+                    meta.len(),
+                ),
+            ),
+        )
+    }
+    let bytes = fs::read_file(source).map_err(
+        fn(why) { io_failed(&format("could not read {source}: {why}")) },
+    )?
+    if let Some(why) = officelinks::external_reference(&bytes) {
+        return Err(
+            SfsError::unsupported(
+                &format("documents that link to external content are not previewed ({why})"),
+            ),
+        )
+    }
+    // Office conversion is CPU-heavy in the same way a video keyframe extraction
+    // is — not the cheap-tile pool image thumbnails use. Reusing the video pool
+    // rather than minting a third one keeps total external-process concurrency
+    // bounded at the ceiling that already accounts for the expensive tools.
+    let _slot = slots::acquire(true)
+    run_office_conversion(&bytes, extension, pdfpath)
+}
+
+/// True when a cached converted PDF exists, is non-empty, and is newer than its
+/// source — the same three-part freshness check a thumbnail gets.
+fn is_pdf_cache_fresh(source: &str, pdfpath: &str) -> bool {
+    let Ok(pdfmeta) = fs::stat(pdfpath) else {
+        return false
+    }
+    let Ok(srcmeta) = fs::stat(source) else {
+        return false
+    }
+    pdfmeta.is_file() && pdfmeta.len() > 0 && fs::mtime_secs(&pdfmeta) > fs::mtime_secs(&srcmeta)
+}
+
+/// Runs one `soffice --convert-to pdf` conversion and writes the result to
+/// `pdfpath`.
+fn run_office_conversion(sourcebytes: &[u8], extension: &str, pdfpath: &str) -> Result<
+    (),
+    SfsError,
+> {
+    let workdir = unique_workdir()
+    if let Err(why) = fs::mkdir(&workdir, 0o700) {
+        return Err(io_failed(&format("could not create a private conversion directory: {why}")))
+    }
+    let outcome = convert_in(sourcebytes, extension, pdfpath, &workdir)
+    let _cleaned = fs::remove_tree(&workdir)
+    outcome
+}
+
+fn convert_in(sourcebytes: &[u8], extension: &str, pdfpath: &str, workdir: &str) -> Result<
+    (),
+    SfsError,
+> {
+    let profiledir = format("{workdir}/profile")
+    let userdir = format("{profiledir}/user")
+    if let Err(why) = fs::mkdir_all(&userdir) {
+        return Err(io_failed(&format("could not prepare the LibreOffice profile: {why}")))
+    }
+    if let Err(why) = fs::write_file(
+        &format("{userdir}/registrymodifications.xcu"),
+        OFFICE_PROFILE_SEED.as_bytes(),
+        0o600,
+    ) {
+        return Err(io_failed(&format("could not seed the LibreOffice profile: {why}")))
+    }
+    // Our own name, our own directory — never the document's real name or its
+    // real location in the served tree.
+    let inputpath = format("{workdir}/input.{extension}")
+    if let Err(why) = fs::write_file(&inputpath, sourcebytes, 0o600) {
+        return Err(io_failed(&format("could not stage the document for conversion: {why}")))
+    }
+    let outdir = format("{workdir}/out")
+    if let Err(why) = fs::mkdir(&outdir, 0o700) {
+        return Err(io_failed(&format("could not prepare the conversion output directory: {why}")))
+    }
+    let profile_url = format("-env:UserInstallation={}", file_url(&profiledir))
+    let mut command = Command::new("soffice")
+    command.arg("--headless")
+    command.arg("--invisible")
+    command.arg("--nocrashreport")
+    command.arg("--nodefault")
+    command.arg("--norestore")
+    command.arg("--nolockcheck")
+    command.arg("--nologo")
+    command.arg("--nofirststartwizard")
+    command.arg(&profile_url)
+    command.arg("--convert-to")
+    command.arg("pdf")
+    command.arg("--outdir")
+    command.arg(&outdir)
+    command.arg(&inputpath)
+    // A new process group, so the deadline reaches the `soffice.bin` worker
+    // `soffice` may fork off rather than only the wrapper.
+    command.process_group(0)
+    let output = match proc::run_capture(&mut command, OFFICE_CONVERT_TIMEOUT, OFFICE_OUTPUT_CAP) {
+        Ok(found) => found
+        Err(why) => {
+            let std::io::ErrorKind::NotFound = why.kind() else {
+                return Err(io_failed(&format("could not use soffice: {why}")))
+            }
+            pkg::media::tools::note_missing("soffice")
+            return Err(SfsError::new("io-failed", pkg::media::tools::describe_missing("soffice")))
+        }
+    }
+    if output.timed_out {
+        return Err(
+            io_failed(
+                &format(
+                    "soffice exceeded the {}s conversion deadline and was killed",
+                    OFFICE_CONVERT_TIMEOUT.as_secs(),
+                ),
+            ),
+        )
+    }
+    // `soffice` exits nonzero surprisingly often even on a successful conversion
+    // (a filter warning, a substituted font), so the proof of success is whether
+    // a PDF landed in `outdir` — not the exit status.
+    let producedpath = format("{outdir}/input.pdf")
+    let Ok(meta) = fs::stat(&producedpath) else {
+        return Err(io_failed("soffice did not produce a PDF"))
+    }
+    if meta.len() == 0 {
+        return Err(io_failed("soffice produced an empty PDF"))
+    }
+    if meta.len() > MAX_OFFICE_PDF_BYTES {
+        return Err(
+            io_failed(
+                &format(
+                    "soffice produced {} bytes, past the {MAX_OFFICE_PDF_BYTES}-byte conversion ceiling",
+                    meta.len(),
+                ),
+            ),
+        )
+    }
+    // Copy into the cache under a temporary name, then rename: a reader that
+    // opened the cache between these two steps must never see a half-written
+    // PDF. Copy rather than a cross-filesystem-unsafe rename, because `workdir`
+    // and the thumbnail cache are not guaranteed to share a filesystem.
+    let tmp_target = format("{pdfpath}.tmp")
+    if let Err(why) = fs::copy_file(&producedpath, &tmp_target, false) {
+        return Err(io_failed(&format("could not stage the converted PDF: {why}")))
+    }
+    match fs::rename(&tmp_target, pdfpath) {
+        Ok(_) => Ok(())
+        Err(why) => Err(io_failed(&format("could not write {pdfpath}: {why}")))
+    }
+}
+
+/// `path` as a `file:` URL, which is what `-env:UserInstallation` takes.
+///
+/// A Windows path becomes `file:///C:/Users/...`: forward slashes, three slashes
+/// before the drive. Spliced in raw, `file://C:\Users...` is not a URL at all,
+/// and `soffice` reports that as a corrupt `bootstrap.ini` in a GUI dialog.
+fn file_url(path: &str) -> String {
+    let windows = std::env::consts::OS == "windows"
+    let mut slashed = if windows {
+        path.replace('\\', "/")
+    } else {
+        path.to_string()
+    }
+    if !slashed.starts_with('/') {
+        slashed = format("/{slashed}")
+    }
+    // Each segment is escaped on its own; the drive's `:` is kept as is.
+    let mut out = String::from("file://")
+    let mut first = true
+    for part in slashed.split('/') {
+        if !first {
+            out.push('/')
+        }
+        first = false
+        let is_drive = part.len() == 2 && part.ends_with(':')
+        if is_drive {
+            out.push_str(part)
+        } else {
+            out.push_str(&percent::encode_component(part))
+        }
+    }
+    out
+}
+
+/// A private directory name under the system temp dir.
+fn unique_workdir() -> String {
+    format("{}/sfs-office-{}-{}", fs::temp_dir(), std::process::id(), time::now_ns())
+}
+
+/// The directory part of `path`.
+fn parent_of(path: &str) -> Option<String> {
+    match std::path::Path::new(path).parent() {
+        Some(found) => Some(found.as_str().to_string())
+        None => None
+    }
+}
+
+/// An `io-failed` error carrying `message`.
+fn io_failed(message: &str) -> SfsError {
+    SfsError::new("io-failed", message.to_string())
+}
+
+/// Logs a conversion failure, which is never a response of its own.
+pub fn log_failure(source: &str, why: &str) {
+    log::write_line(&format("!!! [docpreview] {source}: {why}"))
+}
+
+#[test]
+fn a_profile_path_becomes_a_file_url() {
+    if std::env::consts::OS == "windows" {
+        assert(
+            file_url(r"C:\Users\a b\Temp/sfs/profile") == "file:///C:/Users/a%20b/Temp/sfs/profile",
+            "a Windows path gets three slashes, forward separators and escapes",
+        )
+    } else {
+        assert(
+            file_url("/tmp/a b/profile") == "file:///tmp/a%20b/profile",
+            "a POSIX path keeps its root",
+        )
+    }
+}

@@ -1,0 +1,13 @@
+[
+  {"json": {"canadmin": false, "canmanage": false, "canread": true, "canshell": false, "canwrite": true}, "status": 200},
+  {"body": "{\"token\":\"TOKEN\",\"url\":\"http://HOST:PORT/s/TOKEN\"}", "status": 200},
+  {"body": "hello\n", "header Content-Disposition": "inline; filename=\"a.txt\"", "header Content-Type": "text/plain; charset=utf-8", "status": 200},
+  {"body": "Not found", "status": 404},
+  {"body": "{\"shares\":[{\"created\":TS,\"downloads\":0,\"expires\":TS,\"haspassword\":false,\"maxdownloads\":0,\"path\":\"/a.txt\",\"readonly\":true,\"token\":\"TOKEN\",\"uploadedbytes\":0,\"uploadonly\":false,\"url\":\"http://HOST:PORT/s/TOKEN\",\"writable\":false}]}", "status": 200},
+  {"body": "{\"token\":\"TOKEN\",\"url\":\"http://HOST:PORT/s/TOKEN\"}", "status": 200},
+  {"body": "{\"code\":\"not-found\",\"errors\":[\"Could not find the file or folder to share\"]}", "status": 404},
+  {"body": "{\"code\":\"invalid-request\",\"errors\":[\"expiresdays must be 0 (never) or a positive number of days\"]}", "status": 400},
+  {"body": "{\"code\":\"invalid-request\",\"errors\":[\"Invalid request: unknown variant `bogus`, expected one of `create`, `list`, `revoke`\"]}", "status": 400},
+  {"body": "{\"revoked\":\"TOKEN\"}", "status": 200},
+  {"body": "Share not found", "status": 404}
+]

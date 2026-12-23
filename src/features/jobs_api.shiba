@@ -1,0 +1,173 @@
+//! `/_fileapi/jobs` and `/_fileapi/jobwatch`.
+//!
+//! Two routes rather than one because they answer in different shapes, and the
+//! difference is not cosmetic: `jobs` is an ordinary JSON request/response
+//! while `jobwatch` is a long-lived NDJSON stream that may stay open for the
+//! length of a transcode.
+use std::json
+
+use pkg::auth::scope
+use pkg::features::page
+use pkg::httpcore::app::Context
+use pkg::httpcore::ndjson
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::jobs
+use pkg::util::error::SfsError
+
+/// Refuses a body naming a field the endpoint does not take.
+fn refuse_unknown_keys(body: &json::Value, known: &[&str]) -> Result<(), SfsError> {
+    let Some(object) = body.as_object() else {
+        return Ok(())
+    }
+    for (key, _value) in object.iter() {
+        if key == "csrf_token" {
+            continue
+        }
+        let mut found = false
+        for name in known {
+            if key == *name {
+                found = true
+                break
+            }
+        }
+        if !found {
+            return Err(
+                SfsError::invalid_request(&format("unknown field `{key}` in the request body")),
+            )
+        }
+    }
+    Ok(())
+}
+
+/// A string field the request must carry.
+///
+/// The refusal names a missing field.
+fn required_text(body: &json::Value, key: &str) -> Result<String, SfsError> {
+    match body.get(key) {
+        Some(found) => match found.as_str() {
+            Some(text) => Ok(text.to_string())
+            None => {
+                Err(
+                    SfsError::invalid_request(
+                        &format("invalid type for `{key}`: expected a string"),
+                    ),
+                )
+            }
+        }
+        None => {
+            Err(SfsError::invalid_request(&format("missing field `{key}`")))
+        }
+    }
+}
+
+/// A string field of `body`, or empty.
+fn text_of(body: &json::Value, key: &str) -> String {
+    match body.get(key) {
+        Some(found) => match found.as_str() {
+            Some(text) => text.to_string()
+            None => String::new()
+        }
+        None => String::new()
+    }
+}
+
+/// An integer field of `body`, or 0.
+fn int_of(body: &json::Value, key: &str) -> i64 {
+    match body.get(key) {
+        Some(found) => found.as_i64().unwrap_or(0)
+        None => 0
+    }
+}
+
+/// `POST /_fileapi/jobs`: list, inspect, cancel and clear background jobs.
+///
+/// A job list names files being compressed and transcoded across the served
+/// tree, and `cancel` stops someone else's work — both are more than a reader
+/// should hold, which is why the policy row is WRITE.
+pub fn jobs_api(context: &Context, request: &mut Request) -> Response {
+    let body = request.read_json_default().or_code("invalid-request")?
+    refuse_unknown_keys(&body, &["action", "id"]).or_code("invalid-request")?
+    let action = required_text(&body, "action").or_code("invalid-request")?
+    let id = text_of(&body, "id")
+    let root = page::served_root(context, request)
+    let visible = jobs::visible_to(&id, &root)
+    match action {
+        "list" => {
+            let document = json!({"jobs": jobs::list_visible(&root)})
+            Response::json(200, &document)
+        }
+        "get" => {
+            let found = if visible {
+                jobs::get(&id)
+            } else {
+                None
+            }
+            match found {
+                Some((job, dropped)) => {
+                    let document = json!({"job": job, "dropped": dropped})
+                    Response::json(200, &document)
+                }
+                None => Response::error("not-found", "No such job")
+            }
+        }
+        "cancel" => {
+            if visible && jobs::cancel(&id) {
+                let principal = request.principal.clone()
+                let mut paths: Vec<String> = Vec::new()
+                paths.push(id)
+                scope::audit(&principal, "cancelled a job", &paths)
+                let document = json!({"cancelled": true})
+                return Response::json(200, &document)
+            }
+            // Not an error worth a red toast: the usual reason is that the job
+            // finished between the list render and the click, which is a race
+            // the user cannot avoid.
+            let document = json!({"cancelled": false})
+            Response::json(200, &document)
+        }
+        "clear" => {
+            let removed = jobs::clear_finished(&root)
+            let document = json!({"removed": removed})
+            Response::json(200, &document)
+        }
+        _ => {
+            Response::error(
+                "invalid-request",
+                &format("Unknown jobs action \"{action}\" — expected list, get, cancel or clear"),
+            )
+        }
+    }
+}
+
+/// `POST /_fileapi/jobwatch`: attach to a job's output, replaying what it
+/// missed.
+///
+/// A refusal here is a STREAM, not a buffered error: the client is a stream
+/// reader, and a bare 403 would surface to it as a network error rather than as
+/// a message.
+pub fn jobwatch(context: &Context, request: &mut Request) -> Response {
+    let body = request.read_json_default().map_err(
+        fn(why) { ndjson::stream_refusal(context, &why.message) },
+    )?
+    if let Err(why) = refuse_unknown_keys(&body, &["id", "offset"]) {
+        return ndjson::stream_refusal(context, &why.message)
+    }
+    let id = required_text(&body, "id").map_err(
+        fn(why) { ndjson::stream_refusal(context, &why.message) },
+    )?
+    let offset = int_of(&body, "offset")
+    let root = page::served_root(context, request)
+    // Someone else's job answers exactly like a missing one.
+    let target = if jobs::visible_to(&id, &root) {
+        id
+    } else {
+        String::new()
+    }
+    let start = if offset < 0 {
+        0
+    } else {
+        usize::saturating_from(offset)
+    }
+    ndjson::watch_job_response(context, &target, start)
+}

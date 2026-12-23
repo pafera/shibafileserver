@@ -1,0 +1,183 @@
+//! A case-insensitive, order-preserving header multimap.
+//!
+//! HTTP header names are case-insensitive but their order is not free: a
+//! `Set-Cookie` pair must go out in the order it was added, and the conformance
+//! harness compares responses field by field, so the original spelling of each
+//! name is kept and returned as it was written.
+/// One stored field, with the name spelled as its first writer wrote it.
+struct Field {
+    name: String
+    value: String
+}
+
+pub struct Headers { fields: Vec<Field> }
+
+impl Headers {
+    pub fn new() -> Headers {
+        Headers { fields: Vec::new() }
+    }
+    /// The number of stored fields, counting repeats separately.
+    pub fn len(&self) -> usize {
+        self.fields.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty()
+    }
+    /// The first value for `name`, if any.
+    pub fn get(&self, name: &str) -> Option<&str> {
+        for field in &self.fields {
+            if eq_ignore_case(&field.name, name) {
+                return Some(&field.value)
+            }
+        }
+        None
+    }
+    /// Every value for `name`, in the order they were added.
+    pub fn get_all(&self, name: &str) -> Vec<&str> {
+        let mut found = Vec::new()
+        for field in &self.fields {
+            if eq_ignore_case(&field.name, name) {
+                found.push(field.value.as_str())
+            }
+        }
+        found
+    }
+    pub fn contains(&self, name: &str) -> bool {
+        self.get(name).is_some()
+    }
+    /// Whether `name` names a comma-separated list holding `token`, which is
+    /// how `Connection: keep-alive, Upgrade` and `Transfer-Encoding` read.
+    pub fn has_token(&self, name: &str, token: &str) -> bool {
+        for value in self.get_all(name) {
+            for part in value.split(',') {
+                if eq_ignore_case(part.trim(), token) {
+                    return true
+                }
+            }
+        }
+        false
+    }
+    /// Appends `value` under `name`, keeping any existing ones. A name already
+    /// present keeps the spelling it was first added with.
+    pub fn add(&mut self, name: &str, value: &str) {
+        let spelled = match self.get(name) {
+            Some(_) => self.spelling_of(name).unwrap_or_else(fn() { name.to_string() })
+            None => name.to_string()
+        }
+        self.fields.push(
+            Field {
+                name: spelled,
+                value: value.to_string(),
+            },
+        )
+    }
+    /// Replaces every value for `name` with `value`, appending the field when
+    /// none was present.
+    pub fn set(&mut self, name: &str, value: &str) {
+        let spelled = self.spelling_of(name).unwrap_or_else(fn() { name.to_string() })
+        let mut kept = Vec::new()
+        let mut placed = false
+        for field in &self.fields {
+            if eq_ignore_case(&field.name, name) {
+                if !placed {
+                    kept.push(
+                        Field {
+                            name: spelled.clone(),
+                            value: value.to_string(),
+                        },
+                    )
+                    placed = true
+                }
+            } else {
+                kept.push(
+                    Field {
+                        name: field.name.clone(),
+                        value: field.value.clone(),
+                    },
+                )
+            }
+        }
+        if !placed {
+            kept.push(
+                Field {
+                    name: spelled,
+                    value: value.to_string(),
+                },
+            )
+        }
+        self.fields = kept
+    }
+    /// Drops every field named `name`, reporting whether any was there.
+    pub fn remove(&mut self, name: &str) -> bool {
+        let mut kept = Vec::new()
+        let mut dropped = false
+        for field in &self.fields {
+            if eq_ignore_case(&field.name, name) {
+                dropped = true
+            } else {
+                kept.push(
+                    Field {
+                        name: field.name.clone(),
+                        value: field.value.clone(),
+                    },
+                )
+            }
+        }
+        self.fields = kept
+        dropped
+    }
+    /// Every field in order, as `(name, value)` with the name as spelled.
+    pub fn entries(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new()
+        for field in &self.fields {
+            out.push((field.name.clone(), field.value.clone()))
+        }
+        out
+    }
+    fn spelling_of(&self, name: &str) -> Option<String> {
+        for field in &self.fields {
+            if eq_ignore_case(&field.name, name) {
+                return Some(field.name.clone())
+            }
+        }
+        None
+    }
+}
+
+/// `a` and `b` match ignoring ASCII case.
+pub fn eq_ignore_case(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let left = a.as_bytes()
+    let right = b.as_bytes()
+    for (index, &item) in left.iter().enumerate() {
+        if lower_byte(item) != lower_byte(right[index]) {
+            return false
+        }
+    }
+    true
+}
+
+/// The ASCII lowercase of one byte, which is the only case folding HTTP allows
+/// in a header name.
+fn lower_byte(byte: u8) -> u8 {
+    if byte >= b'A' && byte <= b'Z' {
+        return byte + 32
+    }
+    byte
+}
+
+/// Whether `value` is a legal field value: no control characters but tab, and
+/// no stray CR or LF that would split the response.
+pub fn is_legal_value(value: &str) -> bool {
+    for byte in value.as_bytes() {
+        if *byte < b' ' && *byte != b'\t' {
+            return false
+        }
+        if *byte == 127 {
+            return false
+        }
+    }
+    true
+}

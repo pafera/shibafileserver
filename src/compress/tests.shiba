@@ -1,0 +1,73 @@
+//! Tests for the codecs: the round trips the wire depends on, and gzip output
+//! the system `gzip` reads.
+use std::process::Command
+use std::time::Duration
+
+use pkg::compress
+use pkg::crypto
+use pkg::sys
+
+/// A scratch directory for one test.
+fn scratch(name: &str) -> String {
+    let directory = format("/tmp/sfs-test-{}-{name}", std::process::id())
+    let _cleared = sys::fs::remove_tree(&directory)
+    sys::fs::mkdir(&directory, 493).unwrap()
+    directory
+}
+
+#[test]
+fn deflate_round_trips_every_shape() {
+    let empty: [u8; 0] = [0u8; 0]
+    let packed = compress::deflate(&empty, compress::DEFAULT_LEVEL)
+    assert(compress::inflate(&packed, 1024).unwrap().len() == 0, "empty")
+    let one = [65u8; 1]
+    let packed = compress::deflate(&one, compress::DEFAULT_LEVEL)
+    let back = compress::inflate(&packed, 1024).unwrap()
+    assert(back.len() == 1 && back[0] == b'A', "one byte")
+    let zeros = vec![0u8; 1048576]
+    let packed = compress::deflate(zeros.as_slice(), compress::DEFAULT_LEVEL)
+    assert(packed.len() < 65536, "a megabyte of zeros packs small")
+    let back = compress::inflate(&packed, 4194304).unwrap()
+    assert(back.len() == 1048576, "a megabyte of zeros comes back")
+    assert(crypto::ct_eq(back.as_slice(), zeros.as_slice()), "the same bytes")
+    let random = sys::rand::bytes(1048576)
+    let packed = compress::deflate(random.as_slice(), 1)
+    let back = compress::inflate(&packed, 4194304).unwrap()
+    assert(back.len() == random.len(), "a megabyte of noise comes back")
+    assert(crypto::ct_eq(back.as_slice(), random.as_slice()), "the same bytes")
+}
+
+#[test]
+fn zlib_round_trips() {
+    let text = "the quick brown fox jumps over the lazy dog\n".repeat(100)
+    let packed = compress::zlib_compress(text.as_bytes(), compress::DEFAULT_LEVEL)
+    let back = compress::zlib_decompress(packed.as_slice(), 1048576).unwrap()
+    assert(String::from_utf8_lossy(&back) == text, "the same text")
+}
+
+#[test]
+fn gzip_round_trips_and_the_system_gzip_reads_it() {
+    let text = "the quick brown fox jumps over the lazy dog\n".repeat(200)
+    let packed = compress::gzip_encode(text.as_bytes(), compress::DEFAULT_LEVEL)
+    let back = compress::gzip_decode(packed.as_slice(), 1048576).unwrap()
+    assert(String::from_utf8_lossy(&back) == text, "our own decoder")
+    let directory = scratch("gzip")
+    let path = format("{directory}/out.gz")
+    sys::fs::write_file(&path, packed.as_slice(), 420).unwrap()
+    let script = format("gzip -dc {path}")
+    let mut command = Command::new("sh")
+    command.arg("-c")
+    command.arg(&script)
+    let output = sys::proc::run_capture(&mut command, Duration::from_secs(30), 4194304).unwrap()
+    assert(output.code == 0, "gzip -dc exits 0")
+    assert(String::from_utf8_lossy(&output.stdout) == text, "gzip -dc reproduces the bytes")
+    let _cleared = sys::fs::remove_tree(&directory)
+}
+
+#[test]
+fn crc32_matches_the_published_values() {
+    let empty: [u8; 0] = [0u8; 0]
+    assert(compress::crc32(&empty) == 0, "the empty message")
+    assert(compress::crc32(b"123456789") == 3421780262, "the check value")
+    assert(compress::adler32(b"Wikipedia") == 300286872, "adler-32")
+}

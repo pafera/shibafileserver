@@ -1,0 +1,52 @@
+use std::sync::sync_channel
+//! A bounded worker pool: `Box<dyn FnOnce() + Send>` jobs over a
+//! `sync_channel`, which is the shape the PaferaFileServer plan's background
+//! jobs and NDJSON streams use.
+use std::sync::{Arc, Mutex}
+use std::sync::{Receiver, Sender}
+use std::thread
+use std::thread::JoinHandle
+
+pub type Job = Box<dyn FnOnce() + Send>
+
+pub struct Pool {
+    sender: Sender<Job>
+    workers: Vec<JoinHandle<()>>
+}
+
+impl Pool {
+    pub fn new(size: usize) -> Pool {
+        let (sender, receiver) = sync_channel::<Job>(64)
+        let shared = Arc::new(Mutex::new(receiver))
+        let mut workers = Vec::new()
+        for started in 0..size {
+            let queue: Arc<Mutex<Receiver<Job>>> = Arc::clone(&shared)
+            workers.push(
+                thread::spawn(
+                    move fn() -> () {
+                        loop {
+                            let job = {
+                                let guard = queue.lock()
+                                guard.recv()
+                            }
+                            let Ok(run) = job else {
+                                return
+                            }
+                            run()
+                        }
+                    },
+                ),
+            )
+        }
+        Pool {
+            sender,
+            workers,
+        }
+    }
+    pub fn submit(&self, job: Job) {
+        match self.sender.send(job) {
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+}

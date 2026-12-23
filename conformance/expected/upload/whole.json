@@ -1,0 +1,15 @@
+[
+  {"status": 200},
+  {"json": {"sha256": "993a327368cc9a443f6d9a11d146da9e9ba2d561a8ef1e9190d119b2b1a002e0", "size": 13}, "status": 200},
+  {"content": "hello upload\n", "exists": true},
+  {"json": {"sha256": "a6ed8c4527f2a53baa8332869ddda3f7c23c76e37fb9c01250c09e7dcbcb169e", "size": 13}, "status": 200},
+  {"content": "into a folder", "exists": true},
+  {"json": {"sha256": "25beba99cafff85aec535232df9d7754e1e2aa3b841e5a3b56fc68ed51dff43b", "size": 24}, "status": 200},
+  {"content": "one name, another folder", "exists": true},
+  {"json": {"code": "unspecified", "errors": ["Invalid request: .shibapolicy is a name this server reserves for its own files"]}, "status": 400},
+  {"json": {"code": "unspecified", "errors": ["Invalid upload filename"]}, "status": 400},
+  {"json": {"code": "unspecified", "errors": ["Invalid upload filename"]}, "status": 400},
+  {"json": {"code": "unspecified", "errors": ["nosuchdir was not found"]}, "status": 400},
+  {"json": {"code": "unspecified", "errors": ["a.txt was not found"]}, "status": 400},
+  {"listing": [".hidden", "a.txt", "b", "doc.pdf", "page.html", "secret", "trash.txt.deleted", "up1.txt", "upload.shiba-part", "z10.txt", "z9.txt", "Ünïcode name.txt"]}
+]

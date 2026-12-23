@@ -1,0 +1,9 @@
+[
+  {"status": 200},
+  {"header Content-Type": "application/json", "json": {"mtime": "<now>", "size": 5}, "status": 200},
+  {"content": "hello"},
+  {"json": {"code": "file-changed", "errors": ["The file changed on disk since you opened it"]}, "status": 409},
+  {"content": "hello"},
+  {"json": {"code": "unspecified", "errors": ["/b is not a file"]}, "status": 400},
+  {"json": {"code": "unspecified", "errors": ["Could not find /nope.txt"]}, "status": 400}
+]

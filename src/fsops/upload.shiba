@@ -1,0 +1,801 @@
+//! Upload staging: the names an in-flight transfer uses, the slice arithmetic
+//! a resumable one is checked with, and the two writers every upload path
+//! publishes through.
+//!
+//! Two properties are load-bearing, and both are unit-tested here rather than
+//! through a socket:
+//!
+//! - A whole-body upload stages into a name of its OWN, so two clients sending
+//!   `report.pdf` at once cannot truncate each other's staging file. Sharing
+//!   one name meant the published file was a mix of both bodies while each
+//!   client was told a digest of its own bytes.
+//! - A `Content-Range` append is verified against the file's real length,
+//!   never trusted as a seek target, and a slice whose body overruns its own
+//!   declared length is rolled back to where that slice started.
+use std::fs::File
+use std::io
+use std::io::Write
+use std::sync::atomic::AtomicI64
+
+use pkg::config::paths
+use pkg::crypto
+use pkg::fsops::names
+use pkg::fsops::naming
+use pkg::fsops::resolve
+use pkg::fsops::trash
+use pkg::fsops::undo
+use pkg::sys::fs
+use pkg::sys::rand
+use pkg::sys::time
+use pkg::util::error::SfsError
+
+/// The suffix every staging file carries. The abandoned-upload sweep looks for
+/// exactly this, so a new staging scheme has to keep it.
+pub const PART_SUFFIX: &str = ".shiba-part"
+
+/// mtime of the oldest staging file that may exist, or `i64::MAX` when none is known.
+///
+/// The sweep's gate, armed by the code that MINTS a staging name rather than by
+/// a sweep that guesses: a part that is merely slow would otherwise make the
+/// whole served tree walkable every minute.
+static PARTS_OLDEST: AtomicI64 = AtomicI64::new(i64::MAX)
+
+/// Records that a staging file may exist from now.
+fn mark_parts_dirty() {
+    let now = time::now_unix()
+    let _ = PARTS_OLDEST.fetch_min(now)
+}
+
+/// The oldest mtime a staging file may have, or 0 when none was ever minted.
+pub fn parts_oldest() -> i64 {
+    let oldest = PARTS_OLDEST.load()
+    if oldest == i64::MAX {
+        return 0
+    }
+    oldest
+}
+
+/// The permission bits a staging file is created with.
+pub const STAGING_MODE: u32 = 0o644
+
+/// How many times a publish displaces an occupant and retries, and how many
+/// staging names are tried before giving up.
+const PUBLISH_TRIES: usize = 64
+
+const NAME_TRIES: usize = 8
+
+/// A parsed `Content-Range: bytes <start>-<end>/<total>` header.
+///
+/// `end` is inclusive, per RFC 9110, so a five-byte first chunk is `0-4`. An
+/// exclusive reading loses one byte per chunk and produces a file of the right
+/// size only by accident.
+pub struct UploadRange {
+    pub start: u64
+    pub end: u64
+    pub total: u64
+}
+
+impl UploadRange {
+    /// How many bytes this slice should carry.
+    pub fn byte_count(&self) -> u64 {
+        self.end - self.start + 1
+    }
+    /// Whether this slice finishes the file.
+    pub fn is_final(&self) -> bool {
+        self.end + 1 >= self.total
+    }
+}
+
+/// Parses a `Content-Range` upload header, refusing anything it cannot act on
+/// unambiguously.
+///
+/// Deliberately strict: `bytes */1234`, an unknown total, a reversed range and
+/// an end past the total each have a plausible-looking interpretation, and
+/// every one of them would silently produce the wrong file.
+pub fn parse_content_range(raw: &str) -> Option<UploadRange> {
+    let Some(found) = raw.trim().strip_prefix("bytes") else {
+        return None
+    }
+    let spec = found.trim_start()
+    let slash = spec.find('/')?
+    let range = &spec[..slash]
+    let totaltext = &spec[slash + 1..]
+    let dash = range.find('-')?
+    let start = parse_u64(range[..dash].trim())?
+    let end = parse_u64(range[dash + 1..].trim())?
+    let total = parse_u64(totaltext.trim())?
+    if total == 0 || start > end || end >= total {
+        return None
+    }
+    Some(
+        UploadRange {
+            start,
+            end,
+            total,
+        },
+    )
+}
+
+/// A `u64` from decimal text, refusing an empty string, a sign or a stray byte.
+///
+/// Overflow is checked by hand rather than left to the arithmetic: this parses
+/// a header a client controls, and `value * 10` on twenty digits is a panic.
+fn parse_u64(text: &str) -> Option<u64> {
+    if text.is_empty() || text.len() > 20 {
+        return None
+    }
+    let mut value = 0u64
+    for byte in text.as_bytes() {
+        if *byte < b'0' || *byte > b'9' {
+            return None
+        }
+        let digit = (*byte - 48) as u64
+        if value > 1844674407370955161u64 {
+            return None
+        }
+        value *= 10
+        if value > 18446744073709551615u64 - digit {
+            return None
+        }
+        value += digit
+    }
+    Some(value)
+}
+
+/// Whether `name` is one plain filename an upload may publish as.
+///
+/// Asked of the DECODED name, after the URL was split on `/`: an encoded `%2F`
+/// would otherwise smuggle a traversal into the name.
+pub fn is_safe_upload_filename(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false
+    }
+    if name.contains('/') {
+        return false
+    }
+    // On Windows `\` separates too, so `..\..\x` would land outside the
+    // folder, and a `:` names a drive or an alternate data stream.
+    if paths::backslash_separates() && (name.contains('\\') || name.contains(':')) {
+        return false
+    }
+    // A leading dash is an argument to any tool this server shells out to
+    // later, and a control character forges a log line.
+    if names::dash_prefixed_name_error(name).is_some() {
+        return false
+    }
+    if names::control_char_name_error(name).is_some() {
+        return false
+    }
+    true
+}
+
+/// The first 8 bytes of `name`'s SHA-256, as hex: a staging name's
+/// fixed-length stand-in for the destination's name, so a long name cannot
+/// push the staging file past `NAME_MAX`.
+pub fn name_hash(name: &str) -> String {
+    let hex = crypto::to_hex(&crypto::sha256(name.as_bytes()))
+    String::from(&hex[..16])
+}
+
+/// The staging-name key for one resumable transfer: a digest of who is
+/// uploading, the client's upload id and the declared total.
+///
+/// The principal keeps another account from resetting or splicing into this
+/// part file; the id separates two transfers of one name by one principal; the
+/// total makes a slice declaring a different size land in a different file
+/// rather than extend this one.
+pub fn resumable_key(principal: &str, uploadid: &str, total: u64) -> String {
+    let mut bytes: Vec<u8> = Vec::new()
+    bytes.extend_from_slice(principal.as_bytes())
+    bytes.push(0)
+    bytes.extend_from_slice(uploadid.as_bytes())
+    bytes.push(0)
+    bytes.extend_from_slice(&total.to_le_bytes())
+    let hex = crypto::to_hex(&crypto::sha256(&bytes))
+    String::from(&hex[..16])
+}
+
+/// The directory part of `path`, or empty.
+fn parent_of(path: &str) -> String {
+    match paths::last_separator(path) {
+        Some(0) => "/"
+        Some(at) => String::from(&path[..at])
+        None => String::new()
+    }
+}
+
+/// The **stable** staging file a resumable transfer's bytes accumulate in.
+///
+/// One function rather than two `format!` sites, because the `Content-Range`
+/// append and the `HEAD` offset probe have to agree on this name exactly: if
+/// they disagreed, a resumed upload would append to a file the publisher never
+/// renames, and the user would see a transfer that "succeeded" with nothing at
+/// the destination.
+pub fn staging_path(destpath: &str, key: &str) -> Option<String> {
+    let name = naming::file_name_of(destpath)
+    if name.is_empty() {
+        return None
+    }
+    mark_parts_dirty()
+    let parent = parent_of(destpath)
+    Some(resolve::join(&parent, &format("{}.{key}{PART_SUFFIX}", name_hash(&name))))
+}
+
+/// A staging path no other in-flight whole-body upload can be using.
+///
+/// The name is hashed rather than embedded raw — it was never the uniqueness
+/// source, only free padding, and stacking an unbounded client-supplied name
+/// onto the suffix could push the file name past `NAME_MAX`. Uniqueness comes
+/// from the random tag; `create_new` turns the remaining sliver of chance into
+/// a retry rather than a truncated file.
+pub fn unique_staging_path(destpath: &str) -> Option<String> {
+    let name = naming::file_name_of(destpath)
+    if name.is_empty() {
+        return None
+    }
+    mark_parts_dirty()
+    let parent = parent_of(destpath)
+    Some(resolve::join(&parent, &format("{}.{}{PART_SUFFIX}", name_hash(&name), rand::hex_text(8))))
+}
+
+/// Bytes already staged for `destpath`, or 0 when nothing is.
+///
+/// Falls back to the PUBLISHED file's length when the staging file is absent.
+/// Publishing is a rename, so the instant it succeeds the staging name stops
+/// existing at all: a client that sent the final slice but lost the response
+/// would otherwise probe this, see nothing, and restart the whole transfer
+/// even though the file is already complete on disk.
+///
+/// An empty `key` means the probe did not say which transfer it means, so no
+/// part file is consulted.
+pub fn staged_offset(destpath: &str, key: &str) -> u64 {
+    if !key.is_empty() {
+        if let Some(partpath) = staging_path(destpath, key) {
+            if let Ok(meta) = fs::stat(&partpath) {
+                if meta.is_file() {
+                    return meta.len()
+                }
+            }
+        }
+    }
+    match fs::stat(destpath) {
+        Ok(meta) => if meta.is_file() {
+            meta.len()
+        } else {
+            0
+        }
+        Err(_) => 0
+    }
+}
+
+/// Publishes `partpath` onto `destpath`, trashing (never destroying) whatever
+/// occupies it.
+///
+/// "Exists? back it up, then rename over it" races: concurrent overwrites of
+/// one path pick the same trash name or find the occupant already moved. The
+/// publish is a no-replace rename, an occupant is trashed, and the publish is
+/// retried — so every version displaced by a concurrent writer lands in the
+/// trash too.
+pub fn publish_replacing(partpath: &str, destpath: &str, root: &str) -> Result<(), SfsError> {
+    for attempt in 0..PUBLISH_TRIES {
+        let Err(why) = fs::rename_noreplace(partpath, destpath) else {
+            return Ok(())
+        }
+        if *why.kind() != io::ErrorKind::AlreadyExists {
+            return Err(io_failure(&why))
+        }
+        if let Err(why) = soft_delete_for_overwrite(destpath, root) {
+            // Moved away by a concurrent writer since the rename above.
+            if *why.kind() != io::ErrorKind::NotFound {
+                return Err(io_failure(&why))
+            }
+        }
+    }
+    Err(SfsError::new("io-failed", "Upload aborted: destination kept being replaced"))
+}
+
+/// Trashes the occupant of `path` and records it as an overwrite, so the
+/// displaced version is recoverable and shows up in the trash listing.
+pub fn soft_delete_for_overwrite(path: &str, root: &str) -> Result<String, io::Error> {
+    // Read before the rename: afterwards `path` is gone and the size and mtime
+    // this records are gone with it.
+    let meta = fs::lstat(path)?
+    let trashed = naming::move_to_trash(path)?
+    trash::record_delete(
+        &trashed,
+        path,
+        fs::mtime_secs(&meta),
+        meta.len(),
+        "<overwritten>",
+        root,
+        trash::TrashKind::Overwritten,
+    )
+    undo::record("delete", &trashed, "")
+    Ok(trashed)
+}
+
+/// Removes staging files older than `max_age` seconds under `root`, answering
+/// how many went.
+///
+/// An abandoned transfer otherwise occupies its disk until somebody notices.
+/// The scheduler calls this on its 60 s tick; it is a plain function so it can
+/// be tested directly instead of through a thread.
+///
+/// No symlink is followed: a link named like a staging file is unlinked, never
+/// walked through.
+pub fn sweep_parts(root: &str, now: u64, max_age: u64) -> usize {
+    let mut removed = 0
+    let mut pending: Vec<String> = Vec::new()
+    pending.push(root.to_string())
+    while pending.len() > 0 {
+        let current = pending.pop().unwrap()
+        let Ok(entries) = fs::read_dir(&current) else {
+            continue
+        }
+        for entry in &entries {
+            let Ok(name) = String::from_utf8(entry.name.clone()) else {
+                continue
+            }
+            let child = resolve::join(&current, &name)
+            if entry.kind == 2 {
+                pending.push(child)
+                continue
+            }
+            if !name.ends_with(PART_SUFFIX) {
+                continue
+            }
+            let Ok(meta) = fs::lstat(&child) else {
+                continue
+            }
+            let written = u64::saturating_from(fs::mtime_secs(&meta))
+            let age = if now > written {
+                now - written
+            } else {
+                0
+            }
+            if age < max_age {
+                continue
+            }
+            if let Ok(_) = fs::unlink(&child) {
+                removed += 1
+            }
+        }
+    }
+    removed
+}
+
+/// An I/O failure as the wire error it maps to.
+pub fn io_failure(why: &io::Error) -> SfsError {
+    let code = match *why.kind() {
+        io::ErrorKind::NotFound => "not-found"
+        io::ErrorKind::PermissionDenied => "permission-denied"
+        io::ErrorKind::AlreadyExists => "destination-exists"
+        _ => "io-failed"
+    }
+    SfsError::new(code, format("Upload aborted: {}", why.message()))
+}
+
+/// The message a body that passes its cap is refused with.
+pub fn size_ceiling_message(cap: u64) -> String {
+    format("Upload aborted: exceeded maximum size of {cap} bytes")
+}
+
+/// Streams one whole request body into a staging file of its own.
+///
+/// The file is created with `create_new`, so anything already at the staging
+/// name — including a planted symlink, which `File::create` would follow —
+/// fails the open instead of being written through.
+pub struct WholeWriter {
+    path: String
+    destpath: String
+    root: String
+    cap: u64
+    written: u64
+    file: File
+}
+
+impl WholeWriter {
+    /// Opens a staging file beside `destpath`, refusing a body past `cap`.
+    pub fn open(destpath: &str, root: &str, cap: u64) -> Result<WholeWriter, SfsError> {
+        for attempt in 0..NAME_TRIES {
+            let Some(path) = unique_staging_path(destpath) else {
+                return Err(SfsError::new("invalid-path", "Invalid upload destination"))
+            }
+            match fs::create_new(&path, STAGING_MODE) {
+                Ok(file) => {
+                    return Ok(
+                        WholeWriter {
+                            path,
+                            destpath: destpath.to_string(),
+                            root: root.to_string(),
+                            cap,
+                            written: 0,
+                            file,
+                        },
+                    )
+                }
+                Err(why) => {
+                    if *why.kind() == io::ErrorKind::AlreadyExists {
+                        continue
+                    }
+                    return Err(io_failure(&why))
+                }
+            }
+        }
+        Err(SfsError::new("io-failed", "Upload aborted: could not open a staging file"))
+    }
+    /// Writes one chunk, refusing a body that passes the cap.
+    pub fn write(&mut self, chunk: &[u8]) -> Result<(), SfsError> {
+        self.written += chunk.len() as u64
+        if self.written > self.cap {
+            self.abort()
+            return Err(SfsError::new("too-large", size_ceiling_message(self.cap)))
+        }
+        match self.file.write_all(chunk) {
+            Ok(_) => Ok(())
+            Err(why) => {
+                self.abort()
+                Err(io_failure(&why))
+            }
+        }
+    }
+    /// Flushes, fsyncs and publishes, answering the size that landed.
+    ///
+    /// The flush comes before the rename for a reason: a rename that publishes
+    /// an unflushed file can survive a crash while its contents do not.
+    pub fn finish(mut self) -> Result<u64, SfsError> {
+        if let Err(why) = self.file.flush() {
+            self.abort()
+            return Err(io_failure(&why))
+        }
+        if let Err(why) = self.file.sync_all() {
+            self.abort()
+            return Err(io_failure(&why))
+        }
+        let size = self.written
+        let published = publish_replacing(&self.path, &self.destpath, &self.root)
+        match published {
+            Ok(_) => Ok(size)
+            Err(why) => {
+                self.abort()
+                Err(why)
+            }
+        }
+    }
+    /// Removes the staging file, for a transfer that will not finish.
+    pub fn abort(&mut self) {
+        let _ = fs::unlink(&self.path)
+    }
+}
+
+/// How a `Content-Range` slice ended.
+pub enum SliceEnd {
+    /// The slice landed; this is the staging file's length now.
+    Written(u64)
+    /// The body was shorter than the range declared; the true offset.
+    Short(u64)
+}
+
+/// One slice of a resumable upload, appended to its transfer's staging file.
+///
+/// The sink enforces two rules the handler cannot be trusted to remember: a
+/// body that overruns the slice's own declared length is discarded whole, and
+/// a body shorter than the slice reports where the file really is rather than
+/// the offset the client expected.
+pub struct SliceSink {
+    path: String
+    start: u64
+    limit: u64
+    written: u64
+    file: File
+}
+
+impl SliceSink {
+    /// Opens the staging file for appending.
+    pub fn open(path: &str, start: u64, limit: u64) -> Result<SliceSink, SfsError> {
+        match fs::open_append(path, STAGING_MODE) {
+            Ok(file) => Ok(
+                SliceSink {
+                    path: path.to_string(),
+                    start,
+                    limit,
+                    written: 0,
+                    file,
+                },
+            )
+            Err(why) => Err(io_failure(&why))
+        }
+    }
+    /// Writes one chunk of the slice.
+    pub fn write(&mut self, chunk: &[u8]) -> Result<(), SfsError> {
+        self.written += chunk.len() as u64
+        // Bounded by THIS SLICE's declared length, not by the file's total: a
+        // body that keeps sending past `end` used to be allowed through as long
+        // as it stayed under `total`, leaving the staging file at `len == total`
+        // with nothing ever published.
+        if self.written > self.limit {
+            self.rollback()
+            return Err(
+                SfsError::new(
+                    "invalid-request",
+                    "Upload aborted: chunk body is longer than the range it declared",
+                ),
+            )
+        }
+        match self.file.write_all(chunk) {
+            Ok(_) => Ok(())
+            Err(why) => {
+                self.rollback()
+                Err(io_failure(&why))
+            }
+        }
+    }
+    /// Flushes and fsyncs this slice, then reports where the file actually is.
+    ///
+    /// Every slice is fsynced, not just the last one: the bytes this call
+    /// acknowledges are bytes the client will never send again.
+    pub fn finish(mut self) -> Result<SliceEnd, SfsError> {
+        if let Err(why) = self.file.flush() {
+            self.rollback()
+            return Err(io_failure(&why))
+        }
+        if let Err(why) = self.file.sync_all() {
+            self.rollback()
+            return Err(io_failure(&why))
+        }
+        let offset = self.start + self.written
+        // A short slice is not an error — the connection may simply have ended
+        // early — but it is not the offset the client expected either.
+        if self.written != self.limit {
+            return Ok(SliceEnd::Short(offset))
+        }
+        Ok(SliceEnd::Written(offset))
+    }
+    /// Drops whatever this slice wrote, back to where the slice started.
+    pub fn rollback(&mut self) {
+        let _ = fs::truncate_to(&self.path, self.start)
+    }
+}
+
+#[test]
+fn well_formed_content_ranges_parse() {
+    let range = parse_content_range("bytes 0-4/10").unwrap()
+    assert(range.start == 0 && range.end == 4 && range.total == 10, "an ordinary first slice")
+    assert(range.byte_count() == 5, "0-4 is five bytes, not four")
+    assert(!range.is_final(), "and it does not finish a ten-byte file")
+    let last = parse_content_range("bytes 5-9/10").unwrap()
+    assert(last.byte_count() == 5, "the last slice is five bytes too")
+    assert(last.is_final(), "and it finishes the file")
+    let spaced = parse_content_range("bytes  5 - 9 / 10 ").unwrap()
+    assert(spaced.start == 5 && spaced.end == 9 && spaced.total == 10, "whitespace is tolerated")
+}
+
+#[test]
+fn ambiguous_or_impossible_content_ranges_are_rejected() {
+    assert(
+        parse_content_range("bytes 0-4/*").is_none(),
+        "an unknown total cannot say when to publish",
+    )
+    assert(parse_content_range("bytes */1234").is_none(), "the size-only form names no range")
+    assert(parse_content_range("bytes 9-4/10").is_none(), "a reversed range has a negative length")
+    assert(parse_content_range("bytes 0-10/10").is_none(), "an end past the total is a lie")
+    assert(parse_content_range("bytes 0-0/0").is_none(), "a zero-length file has no range")
+    assert(parse_content_range("items 0-4/10").is_none(), "not a unit we implement")
+    assert(parse_content_range("0-4/10").is_none(), "the unit is mandatory")
+    assert(parse_content_range("bytes 0/10").is_none(), "no dash, no range")
+    assert(parse_content_range("").is_none(), "nothing at all")
+}
+
+#[test]
+fn an_enormous_number_is_refused_rather_than_overflowing() {
+    assert(
+        parse_content_range("bytes 0-4/99999999999999999999999999").is_none(),
+        "a total past u64 is refused, not wrapped",
+    )
+    assert(
+        parse_content_range("bytes 0-4/18446744073709551615").is_some(),
+        "u64::MAX itself is still a number",
+    )
+}
+
+#[test]
+fn safe_upload_filenames_are_the_ones_a_file_may_be_called() {
+    assert(is_safe_upload_filename("file.txt"), "an ordinary name")
+    assert(is_safe_upload_filename("space bar.txt"), "a space is ordinary")
+    assert(is_safe_upload_filename("my-file.txt"), "a dash mid-name is ordinary")
+    assert(is_safe_upload_filename("Ünïcode name.txt"), "so is any non-ASCII text")
+    assert(!is_safe_upload_filename("../evil"), "traversal is not a name")
+    assert(!is_safe_upload_filename("a/b"), "a separator is not a name")
+    assert(!is_safe_upload_filename(".."), "the parent is not a name")
+    assert(!is_safe_upload_filename("."), "nor is the current directory")
+    assert(!is_safe_upload_filename(""), "nor is nothing")
+    assert(!is_safe_upload_filename("-rf"), "a leading dash is an argument to a tool")
+    assert(!is_safe_upload_filename("a\nb.txt"), "a newline forges a log line")
+    assert(!is_safe_upload_filename("tab\there"), "and so does a tab")
+}
+
+#[test]
+fn a_whole_body_upload_gets_its_own_staging_name() {
+    let dest = "/srv/docs/report.pdf"
+    let first = unique_staging_path(dest).unwrap()
+    let second = unique_staging_path(dest).unwrap()
+    assert(first != second, "two uploads of one name stage apart")
+    assert(first.starts_with("/srv/docs/"), "beside the destination, so the publish is a rename")
+    assert(first.ends_with(PART_SUFFIX), "and still matched by the abandoned-upload sweep")
+    let longname = format("{}.txt", "a".repeat(246))
+    let staged = unique_staging_path(&format("/srv/docs/{longname}")).unwrap()
+    assert(
+        naming::file_name_of(&staged).len() <= 64,
+        "a long destination name does not push the staging name past NAME_MAX",
+    )
+}
+
+#[test]
+fn the_resumable_staging_name_is_stable_and_per_transfer() {
+    let dest = "/srv/docs/movie.mp4"
+    let key = resumable_key("sam", "id1", 10)
+    assert(key == resumable_key("sam", "id1", 10), "one name per transfer")
+    let staged = staging_path(dest, &key).unwrap()
+    assert(
+        staged == format("/srv/docs/{}.{key}.shiba-part", name_hash("movie.mp4")),
+        "named from the destination's hash and the transfer key",
+    )
+    assert(resumable_key("eve", "id1", 10) != key, "another principal names another part")
+    assert(resumable_key("sam", "id2", 10) != key, "another transfer id names another part")
+    assert(resumable_key("sam", "id1", 11) != key, "and so does another declared total")
+}
+
+#[test]
+fn a_staged_offset_prefers_the_part_file_and_falls_back_to_the_published_one() {
+    let base = scratch("offset")
+    let dest = resolve::join(&base, "report.bin")
+    let key = resumable_key("sam", "id", 6)
+    let part = staging_path(&dest, &key).unwrap()
+    assert(staged_offset(&dest, &key) == 0, "nothing staged, nothing published")
+    write(&part, "abc")
+    assert(staged_offset(&dest, &key) == 3, "the part file's length is the offset")
+    assert(staged_offset(&dest, "") == 0, "no key consults no part file")
+    let _ = fs::unlink(&part)
+    write(&dest, "abcdef")
+    assert(
+        staged_offset(&dest, &key) == 6,
+        "a published file answers the resume probe, so a lost response does not restart",
+    )
+}
+
+#[test]
+fn publishing_replaces_the_occupant_into_the_trash() {
+    let base = scratch("publish")
+    let dest = resolve::join(&base, "notes.txt")
+    let part = resolve::join(&base, "notes.shiba-part")
+    write(&dest, "old")
+    write(&part, "new")
+    if let Err(why) = publish_replacing(&part, &dest, &base) {
+        assert(false, &why.message)
+    }
+    assert(read(&dest) == "new", "the new bytes are published")
+    assert(!fs::exists(&part), "the staging file is gone")
+    assert(
+        read(&resolve::join(&base, "notes.txt.deleted")) == "old",
+        "and the displaced version is recoverable",
+    )
+}
+
+#[test]
+fn slices_append_and_report_the_offset() {
+    let base = scratch("slice")
+    let dest = resolve::join(&base, "movie.bin")
+    let key = resumable_key("sam", "id", 10)
+    let part = staging_path(&dest, &key).unwrap()
+    let first = parse_content_range("bytes 0-4/10").unwrap()
+    let mut sink = SliceSink::open(&part, first.start, first.byte_count()).unwrap()
+    if let Err(why) = sink.write(b"01234") {
+        assert(false, &why.message)
+    }
+    let offset = match sink.finish() {
+        Ok(SliceEnd::Written(at)) => at
+        Ok(SliceEnd::Short(at)) => at
+        Err(why) => return assert(false, &why.message)
+    }
+    assert(offset == 5, "the offset is the file's length after the slice")
+    assert(read(&part) == "01234", "and the bytes are on disk")
+    let last = parse_content_range("bytes 5-9/10").unwrap()
+    let mut sink = SliceSink::open(&part, last.start, last.byte_count()).unwrap()
+    if let Err(why) = sink.write(b"56789") {
+        assert(false, &why.message)
+    }
+    match sink.finish() {
+        Ok(SliceEnd::Written(at)) => assert(at == 10, "the last slice finishes the file")
+        _ => assert(false, "the last slice must land")
+    }
+    assert(read(&part) == "0123456789", "the two slices make the whole file")
+}
+
+#[test]
+fn an_over_long_slice_is_rolled_back_to_where_it_started() {
+    let base = scratch("overlong")
+    let dest = resolve::join(&base, "video.bin")
+    let key = resumable_key("sam", "id", 10)
+    let part = staging_path(&dest, &key).unwrap()
+    let range = parse_content_range("bytes 0-4/10").unwrap()
+    let mut sink = SliceSink::open(&part, range.start, range.byte_count()).unwrap()
+    assert(sink.write(b"0123456789").is_err(), "a body longer than the slice is refused")
+    assert(
+        !fs::exists(&part),
+        "and rolled back to the slice's start, so no probe believes it complete",
+    )
+    // A correctly-sized retry is accepted, and the transfer can still finish.
+    let mut retry = SliceSink::open(&part, range.start, range.byte_count()).unwrap()
+    if let Err(why) = retry.write(b"01234") {
+        assert(false, &why.message)
+    }
+    match retry.finish() {
+        Ok(SliceEnd::Written(at)) => assert(at == 5, "the retry lands")
+        _ => assert(false, "the retry must land")
+    }
+}
+
+#[test]
+fn a_short_slice_reports_where_the_file_really_is() {
+    let base = scratch("short")
+    let dest = resolve::join(&base, "video.bin")
+    let key = resumable_key("sam", "id", 10)
+    let part = staging_path(&dest, &key).unwrap()
+    let range = parse_content_range("bytes 0-4/10").unwrap()
+    let mut sink = SliceSink::open(&part, range.start, range.byte_count()).unwrap()
+    if let Err(why) = sink.write(b"012") {
+        assert(false, &why.message)
+    }
+    match sink.finish() {
+        Ok(SliceEnd::Short(at)) => assert(at == 3, "the offset is what actually arrived")
+        _ => assert(false, "a short slice is reported, not accepted as the slice")
+    }
+    assert(read(&part) == "012", "the bytes that did arrive are kept")
+}
+
+#[test]
+fn the_sweep_removes_only_stale_staging_files() {
+    let base = scratch("sweep")
+    let stale = resolve::join(&base, "abc.def.shiba-part")
+    let fresh = resolve::join(&base, "abc.ghi.shiba-part")
+    let keep = resolve::join(&base, "notes.txt")
+    write(&stale, "old")
+    write(&fresh, "new")
+    write(&keep, "keep")
+    if let Err(why) = fs::set_mtime(&stale, pkg::sys::time::from_unix(1000)) {
+        return assert(false, &why.message())
+    }
+    let removed = sweep_parts(&base, u64::saturating_from(pkg::sys::time::now_unix()), 86400)
+    assert(removed == 1, "only the stale staging file goes")
+    assert(!fs::exists(&stale), "the abandoned transfer's bytes are gone")
+    assert(fs::exists(&fresh), "a live transfer is left alone")
+    assert(fs::exists(&keep), "and so is everything that is not a staging file")
+}
+
+/// A fresh directory under the system temp dir.
+fn scratch(tag: &str) -> String {
+    format("{}", std::fs::TempDir::with_prefix(&format("sfs-upload-{tag}-")).unwrap().keep())
+}
+
+fn write(path: &str, text: &str) {
+    if let Err(why) = fs::write_file(path, text.as_bytes(), 0o644) {
+        assert(false, &why.message())
+    }
+}
+
+fn read(path: &str) -> String {
+    match fs::read_file(path) {
+        Ok(bytes) => String::from_utf8(bytes).unwrap_or_default()
+        Err(_) => String::new()
+    }
+}
+
+#[test]
+fn a_backslashed_upload_name_is_refused_on_windows() {
+    if !paths::backslash_separates() {
+        return
+    }
+    assert(!is_safe_upload_filename(r"..\..\evil.exe"), "a backslash traversal")
+    assert(!is_safe_upload_filename("a.txt:stream"), "an alternate data stream")
+    assert(is_safe_upload_filename("a.txt"), "an ordinary name")
+}

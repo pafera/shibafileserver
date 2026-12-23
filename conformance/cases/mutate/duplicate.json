@@ -1,0 +1,36 @@
+{
+  "fixture": "listing",
+  "config": {"writepassword": "w"},
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/duplicate",
+      "json": {"files": ["/a.txt"]},
+      "compare": ["status", "body"]
+    },
+    {"fs": "/a (Copy).txt", "compare": ["exists", "content"]},
+    {"fs": "/a.txt", "compare": ["exists", "content"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/duplicate",
+      "json": {"files": ["/a.txt"]},
+      "compare": ["status", "body"]
+    },
+    {"fs": "/a (Copy 2).txt", "compare": ["exists", "content"]},
+    {"fs": "/a (Copy).txt", "compare": ["exists", "content"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/duplicate",
+      "json": {"files": ["/doc.pdf"]},
+      "compare": ["status", "body"]
+    },
+    {"fs": "/doc (Copy).pdf", "compare": ["exists", "content"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/duplicate",
+      "json": {"files": ["/nope.txt"]},
+      "compare": ["status", "body"]
+    }
+  ]
+}

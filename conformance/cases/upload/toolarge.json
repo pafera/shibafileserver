@@ -1,0 +1,22 @@
+{
+  "fixture": "listing",
+  "config": {"writepassword": "w", "maxuploadbytes": 10},
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/upload/big.bin/%2F",
+      "body": "0123456789012345678901234567890",
+      "compare": ["status", "json"]
+    },
+    {"fs": "/big.bin", "compare": ["exists"]},
+    {"fs": "/", "compare": ["listing"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/upload/big.bin/%2F",
+      "headers": {"Content-Range": "bytes 0-19/20", "X-Shiba-Upload-Id": "big"},
+      "body": "01234567890123456789",
+      "compare": ["status", "json"]
+    }
+  ]
+}

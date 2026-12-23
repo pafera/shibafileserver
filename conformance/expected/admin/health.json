@@ -1,0 +1,6 @@
+[
+  {"json": {"service": "shibafileserver", "status": "ok", "uptime": "<masked>", "version": "<masked>"}, "status": 200},
+  {"json": {"canadmin": false, "canmanage": false, "canread": true, "canshell": false, "canwrite": false}, "status": 200},
+  {"status": 200},
+  {"header Content-Type": "text/plain; version=0.0.4; charset=utf-8", "status": 200}
+]

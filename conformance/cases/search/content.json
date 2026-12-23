@@ -1,0 +1,26 @@
+{
+  "fixture": "listing",
+  "config": {"writepassword": "w"},
+  "normalize": [["\"source\":\"(index|scan)\"", "\"source\":\"walk\""]],
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/search",
+      "json": {"foldername": "/", "searchterm": "hello", "content": 1},
+      "compare": ["status", "json_sorted"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/search",
+      "json": {"foldername": "/", "searchterm": "hello"},
+      "compare": ["status", "json_sorted"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/search",
+      "json": {"foldername": "/", "searchterm": "a", "content": 1},
+      "compare": ["status", "json_sorted"]
+    }
+  ]
+}

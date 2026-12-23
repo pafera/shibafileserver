@@ -1,0 +1,59 @@
+//! The signals the server cares about.
+use std::io
+use std::signal
+use std::signal::Signal
+use std::sync::Notify
+use std::sync::atomic::AtomicBool
+use std::thread
+
+/// Set once `SIGINT` or `SIGTERM` has arrived.
+static TERM: AtomicBool = AtomicBool::new(false)
+
+/// Wakes `wait_term` once `TERM` is set.
+static STOP: Notify = Notify::new()
+
+/// Nothing to do: the runtime ignores `SIGPIPE` for the whole process, so a
+/// write to a closed socket is an error rather than a dead process.
+pub fn ignore_sigpipe() {}
+
+/// Catch `SIGINT` and `SIGTERM` on a thread of their own, so the accept loop
+/// can wait in `wait_term`.
+pub fn install_term_handlers() -> Result<(), io::Error> {
+    let caught = signal::catch(&[Signal::Interrupt, Signal::Terminate])?
+    thread::spawn(
+        move fn() -> () {
+            loop {
+                let _signal = caught.wait()
+                TERM.store(true)
+                STOP.notify_one()
+            }
+        },
+    )
+    Ok(())
+}
+
+/// Whether a shutdown signal has arrived.
+pub fn term_requested() -> bool {
+    TERM.load()
+}
+
+/// Asks the accept loop to stop, the same way a signal would.
+///
+/// Raised by `shutdown` rather than by signalling the process: the listener
+/// loop wakes in `wait_term` and returns, which is the path that runs the
+/// child cleanup, the job save and the state flush; `exit` would skip all
+/// three.
+pub fn request_term() {
+    TERM.store(true)
+    STOP.notify_one()
+}
+
+/// Blocks until `SIGINT`, `SIGTERM` or `request_term`.
+///
+/// Not `Signals::wait` directly: `request_term` raises no signal, so it must
+/// wake this too. The permit `notify_one` stores covers a wake before the wait.
+pub fn wait_term() {
+    while !TERM.load() {
+        STOP.notified()
+    }
+}

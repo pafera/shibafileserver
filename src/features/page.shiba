@@ -1,0 +1,500 @@
+//! The browse page: the shell every directory renders, and the bootstrap
+//! island `index.js` reads its state from.
+//!
+//! `src/js/` depends on this markup. The theme script has to run inline in
+//! `<head>` (an external script would paint first and flash the default theme),
+//! which is what forces a per-response nonce and the strict `script-src` below.
+use std::fs
+use std::json
+
+use pkg::auth::access
+use pkg::auth::scope::AccessLevel
+use pkg::auth::session
+use pkg::auth::session::Session
+use pkg::config::flags
+use pkg::features::assets
+use pkg::features::downloadlinks
+use pkg::features::serve
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::httpcore::unmatched
+use pkg::media::discover
+use pkg::media::tools
+use pkg::sys::rand
+use pkg::sys::time
+use pkg::util::html
+use pkg::util::percent
+
+/// `HEAD|GET /{tail:.*}`: the browse page for a directory, a file body for a
+/// file, or the styled 404.
+pub fn catch_all(context: &Context, request: &mut Request) -> Response {
+    // An API path that reached the browse catch-all is no route. It is decided
+    // on the RAW path, before decoding: `%5f` is not the start of `_fileapi`.
+    if request.path.starts_with("/_fileapi/") {
+        return unmatched::response(&request.method, &request.path)
+    }
+    let Ok(path) = percent::decode_lenient(&request.path) else {
+        return Response::text(400, "Invalid path encoding")
+    }
+    // A signed `?dl=` download link, if this request carries one. Resolved
+    // BEFORE the root is chosen, because a token names the tree it was minted
+    // in: an anonymous request carrying a scoped account's link has no session
+    // and no header, so it would otherwise resolve against the global root.
+    request.download_root = downloadlinks::authorized_root(context, request, &path)
+    // The root itself always renders the shell: an account whose root cannot be
+    // opened still needs the toolbar and its Logout button.
+    if path != "/" {
+        let root = match &request.download_root {
+            Some(found) => found.clone()
+            None => served_root(context, request)
+        }
+        let Some(resolved) = resolve::read_with_flags(
+            &root,
+            &path,
+            context.config().flags,
+            Audience::Served,
+        ) else {
+            return not_found_response(&path, &context.basepath())
+        }
+        let Ok(metadata) = fs::metadata(resolved.as_str()) else {
+            return not_found_response(&path, &context.basepath())
+        }
+        if metadata.is_file() {
+            return serve::serve_file(context, request, &resolved, &path)
+        }
+    }
+    render_page(context, &path, request)
+}
+
+/// The styled 404: the app stylesheet plus a way back, instead of a bare line
+/// of text. `path` is request text and is escaped.
+pub fn not_found_response(path: &str, basepath: &str) -> Response {
+    let mut body = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <meta name=\"color-scheme\" content=\"light dark\">\n  <title>Not found</title>\n  <link rel=\"stylesheet\" href=\"".to_string()
+    body.push_str(basepath)
+    body.push_str(
+        "/_static/index.css\">\n</head>\n<body>\n  <main class=\"EmptyState Pad50 Center\">\n    <h1>Not found</h1>\n    <p><code>",
+    )
+    body.push_str(&html::escape(path))
+    body.push_str("</code> does not exist on this server.</p>\n    <p><a class=\"Color3\" href=\"")
+    body.push_str(basepath)
+    body.push_str("/\">Back to files</a></p>\n  </main>\n</body>\n</html>")
+    Response::html(404, &body)
+}
+
+/// The page shell, with a fresh nonce and a fresh CSRF token.
+fn render_page(context: &Context, path: &str, request: &Request) -> Response {
+    let basepath = context.basepath()
+    // A predictable or reused nonce is worth no more than `unsafe-inline`: an
+    // injected script could simply carry it.
+    let nonce = rand::hex_text(16)
+    // The CSRF token belongs to the session, not to the render: the browser
+    // echoes it back on every mutating request, so it has to survive a reload.
+    let now = time::now_unix()
+    let config = context.config()
+    let session = match access::cookie_session(context, request) {
+        Some(found) => found
+        None => Session::visitor(now, config.passwordepoch)
+    }
+    let csrf_token = session.csrf_token.clone()
+    let customcsslink = if fs::exists(custom_css_path().as_str()) {
+        format("<link rel=\"stylesheet\" href=\"{basepath}/_static/custom.css\">")
+    } else {
+        String::new()
+    }
+    let uploadform = if can_write(request) {
+        UPLOAD_FORM
+    } else {
+        ""
+    }
+    let title = title_for(path, &context.config().hostname)
+    let manifest_url = format(
+        "{basepath}/_static/manifest.webmanifest?v={}",
+        assets::version_of("/_static/manifest.webmanifest"),
+    )
+    let icon_url = format("{basepath}/_static/icon.svg")
+    let css_url = format(
+        "{basepath}/_static/index.css?v={}",
+        assets::version_of("/_static/index.css"),
+    )
+    let qrcode_url = format(
+        "{basepath}/_static/qrcode.min.js?v={}",
+        assets::version_of("/_static/qrcode.min.js"),
+    )
+    let js_url = format("{basepath}/_static/index.js?v={}", assets::version_of("/_static/index.js"))
+    let bootstrap = bootstrap_json(context, request)
+    let mut body = String::with_capacity(8192)
+    body.push_str(PAGE_HEAD)
+    body.push_str(&csrf_token)
+    body.push_str(PAGE_AFTER_CSRF)
+    body.push_str(&html::escape(&title))
+    body.push_str(PAGE_AFTER_TITLE)
+    body.push_str(&nonce)
+    body.push_str(PAGE_AFTER_NONCE)
+    body.push_str(&manifest_url)
+    body.push_str(PAGE_AFTER_MANIFEST)
+    body.push_str(&icon_url)
+    body.push_str(PAGE_AFTER_ICON)
+    body.push_str(&icon_url)
+    body.push_str(PAGE_AFTER_TOUCH_ICON)
+    body.push_str(&css_url)
+    body.push_str(PAGE_AFTER_CSS)
+    body.push_str(&customcsslink)
+    body.push_str(PAGE_BODY)
+    body.push_str(uploadform)
+    body.push_str(PAGE_BEFORE_ISLAND)
+    body.push_str(&nonce)
+    body.push_str(PAGE_AFTER_ISLAND_NONCE)
+    body.push_str(&bootstrap)
+    body.push_str(PAGE_AFTER_ISLAND)
+    body.push_str(&qrcode_url)
+    body.push_str(PAGE_AFTER_QRCODE)
+    body.push_str(&js_url)
+    body.push_str(PAGE_TAIL)
+    let mut response = Response::bytes(200, body.into_bytes())
+    response.set_header("Content-Type", "text/html")
+    response.set_header("Content-Security-Policy", &page_csp(&nonce))
+    // A visitor with no cookie yet gets one here: it carries the CSRF token
+    // the page just embedded, and without it the first mutation would be
+    // refused by a check the page itself invited.
+    let cookie = session::set_cookie(
+        &session,
+        &config.sessionkey,
+        &session::cookie_name(config.port),
+        &cookie_path(&config.basepath),
+        access::max_age_secs(config.sessionmaxagehours),
+        session::secure_cookie(),
+    )
+    response.set_header("Set-Cookie", &cookie)
+    response
+}
+
+/// The `Path` a cookie is scoped to: the basepath, or `/` at the root.
+fn cookie_path(basepath: &str) -> String {
+    if basepath.is_empty() {
+        "/"
+    } else {
+        basepath.to_string()
+    }
+}
+
+/// The browse page's own complete `Content-Security-Policy`.
+///
+/// `script-src 'self' 'nonce-…'` is the strongest mitigation the platform
+/// offers, and it is possible only because the frontend has no inline `on*=`
+/// handler left. It matters here more than anywhere else: the UI serves
+/// user-supplied files from its own origin, so one missed escape would be
+/// script execution with the victim's ambient session.
+///
+/// Two relaxations, both deliberate: `style-src … 'unsafe-inline'` because the
+/// UI carries ~90 `style="…"` attributes, and `img-src … data:` because
+/// `qrcode.min.js` renders through a canvas and hands back a `data:` URL.
+pub fn page_csp(script_nonce: &str) -> String {
+    format(
+        "default-src 'self'; script-src 'self' 'nonce-{script_nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+    )
+}
+
+/// The `<title>` text: the folder's own name and the server that serves it.
+///
+/// The raw request path used to be the title, which left every tab reading
+/// `/Photos/2024` — indistinguishable from the same folder on another server,
+/// and useless with a dozen tabs open.
+pub fn title_for(path: &str, hostname: &str) -> String {
+    let trimmed = path.trim_start_matches('/').trim_end_matches('/')
+    let mut label = "Home".to_string()
+    if let Some(name) = trimmed.rsplit('/').next() {
+        if !name.is_empty() {
+            label = name.to_string()
+        }
+    }
+    if hostname.is_empty() {
+        return label
+    }
+    format("{label} — {hostname}")
+}
+
+/// The bootstrap state, as the body of the JSON island.
+fn bootstrap_json(context: &Context, request: &Request) -> String {
+    let config = context.config()
+    let canread = may_read(context, request)
+    let principal = &request.principal
+    let canwrite = principal.allows(&AccessLevel::Write)
+    let canadmin = principal.allows(&AccessLevel::Admin)
+    let canshell = principal.allows(&AccessLevel::Shell)
+    let canmanage = canadmin && !principal.is_confined(&config.serverroot)
+    let loggedin = principal.level.is_some()
+    let private_files = if (config.flags & flags::ENABLE_PRIVATE_FILES) != 0 {
+        1
+    } else {
+        0
+    }
+    let urldownload = (config.flags & flags::ENABLE_URL_DOWNLOAD) != 0 &&
+        (config.flags & flags::DISABLE_UPLOAD) == 0
+    let passkeys = json!({"built": false, "offered": false})
+    // The probe's result, or null until it finishes (and for a caller who may
+    // not read, since it only describes what this machine can show).
+    let mediaformats = if canread {
+        match discover::discovered() {
+            Some(found) => discover::to_json(found)
+            None => json::Value::Null
+        }
+    } else {
+        json::Value::Null
+    }
+    // Only a caller who could act on the answer is told: the report names the
+    // features this machine cannot offer, and an anonymous visitor has no way
+    // to install anything.
+    let missingtools = if canwrite {
+        tools::missing_report()
+    } else {
+        Vec::new()
+    }
+    let value = json!({
+        "basepath": config.basepath,
+        "canadmin": canadmin,
+        "canmanage": canmanage,
+        "canread": canread,
+        "canshell": canshell,
+        "canwrite": canwrite,
+        "codemirrorversion": assets::version_of("/_static/codemirror.js"),
+        // Kept as empty arrays rather than removed: a browser holding a stale
+        // cached `index.js` reads `data.currentdirs` directly, and an array
+        // renders as an empty folder where `undefined` throws.
+        "currentdirs": [],
+        "currentfiles": [],
+        "currentsort": "filename",
+        "enableprivatefiles": private_files,
+        "firstrun": !config.is_secured(),
+        "fontsize": 0.8,
+        // `getfolders` returns the real figure alongside a listing; emitting 0
+        // keeps the key present for a stale cached script, and the folder stats
+        // bar already hides the figure when it is 0.
+        "freespace": 0,
+        "hostname": config.hostname,
+        "indexstatus": index_status(canread),
+        "lastusedfolders": [],
+        "lastusedservers": {},
+        "lazyversion": assets::version_of("/_static/lazy.js"),
+        "localsetup": is_local_first_run(context, request),
+        "loggedin": loggedin,
+        "maxsearchseconds": max_search_seconds(config.number("maxsearchseconds", 300)),
+        "mediaformats": mediaformats,
+        "missingtools": missingtools,
+        "oneclickdownload": 0,
+        "oneclickopen": 0,
+        "passkeys": passkeys,
+        "rooterror": "",
+        "semanticsearch": (config.flags & flags::ENABLE_SEMANTIC_SEARCH) != 0,
+        "showhiddenfiles": 0,
+        "urldownload": urldownload,
+        "writepossible": config.write_credential_exists(),
+    })
+    json_island_escape(&json::to_string(&value))
+}
+
+/// The search index's status, or `null` for a caller who may not read.
+///
+/// A caller who may read gets the state `/_fileapi/health` reports.
+fn index_status(canread: bool) -> json::Value {
+    if !canread {
+        return json::Value::Null
+    }
+    pkg::index::searchindex::status()
+}
+
+/// `maxsearchseconds`, falling back to the default when it is not positive.
+fn max_search_seconds(value: i64) -> i64 {
+    if value > 0 {
+        return value
+    }
+    300
+}
+
+/// Whether this caller may read the served tree.
+///
+/// An unsecured server is readable by anyone; once a credential exists or
+/// `enableprivatefiles` is set, the principal needs a READ tier.
+pub fn may_read(context: &Context, request: &Request) -> bool {
+    request.principal.can_read(context.reads_require_auth())
+}
+
+/// Whether this caller can reach the WRITE tier.
+pub fn can_write(request: &Request) -> bool {
+    request.principal.allows(&AccessLevel::Write)
+}
+
+/// The root this request's paths resolve under: the principal's, which is the
+/// server's own for every caller whose account is not folder-scoped.
+pub fn served_root(context: &Context, request: &Request) -> String {
+    if request.principal.root.is_empty() {
+        return context.serverroot()
+    }
+    request.principal.root.clone()
+}
+
+/// The operator's override stylesheet, in the config directory.
+pub fn custom_css_path() -> String {
+    pkg::config::paths::state_path("shibafileserver.css")
+}
+
+/// `json` with every `</` escaped, for a `<script type="application/json">`
+/// island. `</` terminates a script element in HTML5 even inside a typed-data
+/// block; `<\/` is valid JSON and decodes back to `/`.
+pub fn json_island_escape(text: &str) -> String {
+    text.replace("</", "<\\/")
+}
+
+/// Whether this request is the operator at the console of an unconfigured
+/// server: no credential yet, a direct loopback connection, and no header a
+/// proxy could have added.
+pub fn is_local_first_run(context: &Context, request: &Request) -> bool {
+    if context.config().is_secured() {
+        return false
+    }
+    if !is_loopback_peer(&request.peer) {
+        return false
+    }
+    if carries_forwarding_headers(request) {
+        return false
+    }
+    local_host_headers(request)
+}
+
+/// Whether the peer address is this machine.
+pub fn is_loopback_peer(peer: &str) -> bool {
+    let host = match peer.rfind(':') {
+        Some(at) => &peer[..at]
+        None => peer
+    }
+    let bare = host.trim_start_matches('[').trim_end_matches(']')
+    if bare == "::1" {
+        return true
+    }
+    bare.starts_with("127.")
+}
+
+/// Whether a proxy header is present, which makes a loopback peer remote: a
+/// same-host reverse proxy delivers every remote client from loopback.
+pub fn carries_forwarding_headers(request: &Request) -> bool {
+    for (name, _value) in request.headers.entries() {
+        let lower = name.to_lowercase()
+        if lower.starts_with("x-forwarded-") {
+            return true
+        }
+        if lower == "forwarded" || lower == "via" || lower == "x-real-ip" ||
+            lower == "x-client-ip" ||
+            lower == "true-client-ip" {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `Host` is an IP literal or `localhost`, and any `Origin`/`Referer`
+/// is local. A bare same-host proxy sends no forwarding header, so this is the
+/// only signal left that the caller is not sitting at the console.
+fn local_host_headers(request: &Request) -> bool {
+    if let Some(text) = request.header("Host") {
+        let host = host_part(text)
+        if !is_local_host(host) {
+            return false
+        }
+    }
+    for name in ["Origin", "Referer"] {
+        if let Some(text) = request.header(name) {
+            if !is_local_host(host_part(text)) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// `localhost`, or an IP literal that is loopback.
+fn is_local_host(host: &str) -> bool {
+    if host.to_lowercase() == "localhost" {
+        return true
+    }
+    is_loopback_peer(host)
+}
+
+/// The host part of a `host[:port]` or URL string.
+fn host_part(text: &str) -> &str {
+    let mut rest = text
+    if let Some(at) = text.find("://") {
+        rest = &text[at + 3..]
+    }
+    let mut end = rest.len()
+    for stop in ['/', '?', '#'] {
+        if let Some(at) = rest.find(stop) {
+            if at < end {
+                end = at
+            }
+        }
+    }
+    rest = &rest[..end]
+    if let Some(at) = rest.rfind('@') {
+        rest = &rest[at + 1..]
+    }
+    if let Some(after) = rest.strip_prefix('[') {
+        return match after.find(']') {
+            Some(at) => &after[..at]
+            None => after
+        }
+    }
+    match rest.find(':') {
+        Some(at) => &rest[..at]
+        None => rest
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The template, in the order it is assembled. Each constant ends where a
+// substituted value begins, so the concatenation reads as one document.
+/// The document up to the CSRF token's value.
+const PAGE_HEAD: &str = "\n<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"UTF-8\">\n  <meta name=\"apple-mobile-web-app-capable\" content=\"yes\" />\n  <meta name=\"mobile-web-app-capable\" content=\"yes\" />\n  <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n  <meta name=\"csrf-token\" content=\""
+
+/// `">` then the `<title>` opening tag.
+const PAGE_AFTER_CSRF: &str = "\">\n\n  <title>"
+
+/// The inline theme script's opening tag.
+const PAGE_AFTER_TITLE: &str = "</title>\n\n  <script nonce=\""
+
+/// The theme script, the manifest comment, and the manifest URL's opening.
+const PAGE_AFTER_NONCE: &str = "\">\n  // Apply the saved colour theme before any paint to avoid a flash of\n  // the default theme. Mirrors ApplyTheme() in index.js but runs\n  // synchronously in <head> with no dependencies.\n  (function() {\n    try {\n      var raw = window.localStorage.getItem('shiba.ui.theme');\n      var id;\n      if (raw) {\n        id = JSON.parse(raw);\n      } else {\n        id = window.matchMedia('(prefers-color-scheme: dark)').matches\n          ? 'dark-cobalt' : 'light-sapphire';\n      }\n      if (typeof id !== 'string' || !id) { id = 'dark-cobalt'; }\n      document.documentElement.setAttribute('data-theme', id);\n    } catch (e) {\n      document.documentElement.setAttribute('data-theme', 'dark-cobalt');\n    }\n  })();\n  </script>\n\n  <!-- Installable-app metadata. `theme_color` here rather than only in\n       the manifest because Android reads the tag for the status bar\n       before the manifest is fetched, and the icon is named for iOS,\n       which does not read a manifest at all. -->\n  <link rel=\"manifest\" href=\""
+
+/// The icon link's opening.
+const PAGE_AFTER_MANIFEST: &str = "\">\n  <link rel=\"icon\" type=\"image/svg+xml\" href=\""
+
+/// The apple-touch-icon link's opening.
+const PAGE_AFTER_ICON: &str = "\">\n  <link rel=\"apple-touch-icon\" href=\""
+
+/// The theme-colour tag and the stylesheet link's opening.
+const PAGE_AFTER_TOUCH_ICON: &str = "\">\n  <meta name=\"theme-color\" content='#1d4ed8'>\n\n  <link rel=\"stylesheet\" href=\""
+
+/// The two spaces that indent the optional custom stylesheet link.
+const PAGE_AFTER_CSS: &str = "\">\n  "
+
+/// The body, up to the upload form container's content.
+const PAGE_BODY: &str = "\n</head>\n<body>\n  <a class=\"SkipLink\" href='#maincontent'>Skip to content</a>\n\n  <noscript>\n    This server uses JavaScript for quick sorting and input dialogs. Please enable JavaScript to use this site.\n  </noscript>\n\n  <!-- Interrupted uploads the server still holds bytes for. Populated by\n       CheckInterruptedUploads() on load and empty otherwise, so it costs\n       one empty div on a page that has none. A banner rather than the\n       toast it replaced: a resumable upload is a standing condition, and\n       a notice that fades after fifteen seconds is one the user has to\n       have been looking at the screen to see. -->\n  <div class=\"ResumeUploadBanner\" hidden></div>\n\n  <div class=\"SimpleModeQRCode\"></div>\n\n  <div class=\"SimpleModeUpload\"></div>\n\n  <!-- Landmarks, not decoration. axe reported `region` on every UI state\n       — every element on the page sat outside any landmark, so a screen\n       reader user had nothing to jump between — and `page-has-heading-one`\n       for a document with no h1 at all. The h1 is visually hidden (`.sr-only`, already in the stylesheet) rather\n       than drawn: the breadcrumb inside the toolbar already tells a\n       sighted user where they are, and adding a second title would change\n       the layout to fix something they cannot see. -->\n  <h1 class=\"sr-only\">ShibaFileServer</h1>\n\n  <nav class=\"ActionToolbar ButtonBar\" aria-label=\"Folder and actions\"></nav>\n\n  <main class=\"FileList\" id=\"maincontent\"></main>\n\n  <div class=\"SelectionBottomBar ButtonBar\" role=\"toolbar\" aria-label=\"Selection\"></div>\n\n  <div class=\"UploadFormContainer\">"
+
+/// The bootstrap island's opening tag.
+const PAGE_BEFORE_ISLAND: &str = "</div>\n\n  <script type=\"application/json\" id=\"shiba-bootstrap\" nonce=\""
+
+/// The newline that ends the island's nonce attribute.
+const PAGE_AFTER_ISLAND_NONCE: &str = "\">\n"
+
+/// The island's closing tag and the QR library's `src` opening.
+const PAGE_AFTER_ISLAND: &str = "\n  </script>\n\n  <script src=\""
+
+/// The main script's `src` opening.
+const PAGE_AFTER_QRCODE: &str = "\"></script>\n  <!-- Reads #shiba-bootstrap itself (src/js/state.js). -->\n  <script src=\""
+
+/// The document's end, including the trailing indentation.
+const PAGE_TAIL: &str = "\"></script>\n\n</body>\n</html>\n\n    "
+
+/// The upload form, rendered only for a caller who can write.
+const UPLOAD_FORM: &str = "\n<h2>Upload Files Here</h2>\n\n<form class=\"UploadForm\">\n  <div class=\"UploadFormRow\">\n    <input type=\"file\" class=\"filetoupload\" multiple hidden aria-label=\"Upload Files Here\">\n    <button type=\"button\" class=\"Color3 Raised Rounded Pad50 LinkButton ChooseFilesButton\" data-action=\"upload.choose\">📤 Choose files</button>\n    <span class=\"Dim\">or drop files anywhere on this page</span>\n    <input type=\"file\" class=\"filetouploadfolder\" webkitdirectory directory multiple style=\"display:none\">\n    <button type=\"button\" class=\"Color3 Raised Rounded Pad50 UploadFolderButton LinkButton\" data-action=\"upload.choosefolder\">📁 Upload folder</button>\n    <span class=\"FolderStats\"></span>\n  </div>\n  <div class=\"UploadedFiles\"></div>\n</form>\n"

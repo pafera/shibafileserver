@@ -1,0 +1,148 @@
+//! Every top-level configuration key this build reads, and the shape each takes.
+//!
+//! One table, three consumers: the command line, the config file's wrong-type
+//! check, and the "did you mean" list in `cli`. The boolean flags are not here —
+//! they are bare arguments, and `config::flags` states them once.
+use std::json
+
+/// The shape a config value has, which also decides whether a `key=value`
+/// argument for it can be parsed at all.
+pub enum Kind {
+    /// A string.
+    Text
+    /// An integer.
+    Number
+    /// An array of strings; comma-separated on the command line.
+    List
+    /// Read from the config file only: an object, an array of objects, or a
+    /// secret that has no business in `argv` where `ps` shows it.
+    FileOnly
+}
+
+/// Every top-level key some part of this build reads.
+///
+/// The keys are PaferaFileServer's, so its config file loads here. Some of them
+/// have no effect in this build: see `docs/configuration.md`.
+pub const CONFIG_KEYS: [(&str, Kind); 82] = [
+    ("adminpassword", Kind::Text),
+    ("adminpasswordfile", Kind::Text),
+    ("alertrepeathours", Kind::Number),
+    ("allowed_commands", Kind::List),
+    ("backupstalealertdays", Kind::Number),
+    ("basepath", Kind::Text),
+    ("contentindex", Kind::Number),
+    ("contentindexmaxmb", Kind::Number),
+    ("contentindexmaxtotalmb", Kind::Number),
+    ("cors_origin", Kind::Text),
+    ("disallowuploadtypes", Kind::List),
+    ("diskalertpercent", Kind::Number),
+    ("favorites", Kind::FileOnly),
+    ("flags", Kind::Number),
+    ("fswatch", Kind::Number),
+    ("hostname", Kind::Text),
+    ("imageeditor", Kind::Text),
+    ("imageeditorargs", Kind::List),
+    ("ip", Kind::Text),
+    ("keepversions", Kind::Number),
+    ("logformat", Kind::Text),
+    ("maxcontentsearchbytes", Kind::Number),
+    ("maxdownloadrate", Kind::Number),
+    ("maxdownloadrateperconn", Kind::Number),
+    ("maxduplicategroups", Kind::Number),
+    ("maxduplicateseconds", Kind::Number),
+    ("maxextractbytes", Kind::Number),
+    ("maxsearchresults", Kind::Number),
+    ("maxsearchseconds", Kind::Number),
+    ("maxthumbnailbytes", Kind::Number),
+    ("maxuploadbytes", Kind::Number),
+    ("maxuploadrate", Kind::Number),
+    ("nearbyservers", Kind::FileOnly),
+    ("passkeyorigin", Kind::Text),
+    ("passwordepoch", Kind::Number),
+    ("port", Kind::Number),
+    ("readpassword", Kind::Text),
+    ("readpasswordfile", Kind::Text),
+    ("rsyncport", Kind::Number),
+    ("rsyncuser", Kind::Text),
+    ("searchindex", Kind::Number),
+    ("searchindexmaxentries", Kind::Number),
+    ("searchindexrewalkminutes", Kind::Number),
+    ("semanticincludedatasets", Kind::Number),
+    ("semanticindexcode", Kind::Number),
+    ("semanticindexhours", Kind::Text),
+    ("semanticmaxfilemb", Kind::Number),
+    ("semanticocrlangs", Kind::Text),
+    ("semanticonbattery", Kind::Number),
+    ("semanticsearchurl", Kind::Text),
+    ("serverroot", Kind::Text),
+    ("servertasks", Kind::FileOnly),
+    ("sessionkey", Kind::FileOnly),
+    ("sessionmaxagehours", Kind::Number),
+    ("shapeloopback", Kind::Number),
+    ("sharemaxconcurrentdownloads", Kind::Number),
+    ("sharemaxdownloadbytes", Kind::Number),
+    ("sharemaxuploadbytes", Kind::Number),
+    ("shareuploadquotabytes", Kind::Number),
+    ("shellpassword", Kind::Text),
+    ("shellpasswordfile", Kind::Text),
+    ("systemtype", Kind::Text),
+    ("tasks", Kind::FileOnly),
+    ("thumbdir", Kind::Text),
+    ("thumbnailformat", Kind::Text),
+    ("tokens", Kind::FileOnly),
+    ("totpscope", Kind::Text),
+    ("totpsecret", Kind::Text),
+    ("trashmaxbytes", Kind::Number),
+    ("trashminfreepercent", Kind::Number),
+    ("trashretentiondays", Kind::Number),
+    ("trustedproxies", Kind::List),
+    ("updatecheck", Kind::Number),
+    ("updatecheckurl", Kind::Text),
+    ("urldownloadallowhosts", Kind::List),
+    ("urldownloadallowprivate", Kind::Number),
+    ("urldownloadmaxbytes", Kind::Number),
+    ("urldownloadtimeoutseconds", Kind::Number),
+    ("users", Kind::FileOnly),
+    ("webhooks", Kind::FileOnly),
+    ("writepassword", Kind::Text),
+    ("writepasswordfile", Kind::Text),
+]
+
+/// What a `key=value` argument for `key` may set, if anything.
+pub fn kind_of(key: &str) -> Option<Kind> {
+    for index in 0..CONFIG_KEYS.len() {
+        let (name, kind) = CONFIG_KEYS[index]
+        if name == key {
+            return Some(kind)
+        }
+    }
+    None
+}
+
+/// Turns the text after the `=` into the value that key expects.
+///
+/// A list is comma-separated, which is the only separator that works unquoted
+/// in every shell this runs under.
+pub fn parse_cli_value(kind: Kind, text: &str) -> Option<json::Value> {
+    match kind {
+        Kind::Text => Some(text.to_json())
+        Kind::Number => {
+            match text.parse::<i64>() {
+                Ok(number) => Some(number.to_json())
+                Err(_) => None
+            }
+        }
+        Kind::List => {
+            let mut items: Vec<json::Value> = Vec::new()
+            let mut parts = text.split(',')
+            for part in parts {
+                let trimmed = part.trim()
+                if !trimmed.is_empty() {
+                    items.push(trimmed.to_json())
+                }
+            }
+            Some(json::Value::Array(items))
+        }
+        Kind::FileOnly => None
+    }
+}

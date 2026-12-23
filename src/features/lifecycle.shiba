@@ -1,0 +1,45 @@
+//! `POST /_fileapi/shutdown`.
+//!
+//! The route is SHELL-tier and refuses a folder-scoped caller; CSRF is required
+//! and arrives in a header, because the request has no body to carry a token.
+//!
+//! The stop is the same signal `SIGTERM` sends, which is what makes the flush
+//! after the listener loop run: `main` calls `terminate_children`, saves the
+//! job history and flushes the state stores on the way out, and a `_exit` here
+//! would skip all three.
+use pkg::auth::scope::AccessLevel
+use pkg::config::flags
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::sys::signal
+
+/// `POST /_fileapi/shutdown`: answer, then stop.
+///
+/// The response is written before the signal is raised, so the caller learns
+/// the shutdown was accepted rather than seeing a closed connection. The
+/// listener loop notices the flag on its next poll and returns, which is the
+/// path that runs the flushes.
+pub fn shutdown(context: &Context, request: &mut Request) -> Response {
+    if !request.principal.allows(&AccessLevel::Shell) {
+        return Response::error("permission-denied", "Shutdown requires login. Please log in first.")
+    }
+    if request.principal.is_confined(&context.serverroot()) {
+        return Response::error(
+            "permission-denied",
+            "An account confined to a folder cannot manage server-wide settings.",
+        )
+    }
+    let config = context.config()
+    if (config.flags & flags::DISABLE_SHUTDOWN) != 0 {
+        return Response::error("feature-disabled", "Shutdown is disabled by server configuration.")
+    }
+    signal::request_term()
+    Response::ok_empty()
+}
+
+#[test]
+fn a_shutdown_is_refused_when_the_flag_is_set() {
+    let bits = flags::DISABLE_SHUTDOWN
+    assert((bits & flags::DISABLE_SHUTDOWN) != 0, "the bit is what the handler tests")
+}

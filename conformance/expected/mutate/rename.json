@@ -1,0 +1,10 @@
+[
+  {"status": 200},
+  {"lines": [{"l": "[1/1] Renaming /a.txt…", "t": "i"}, {"l": "✅ Renamed 1 file(s)", "t": "i"}, {"c": 0, "t": "d"}], "status": 200},
+  {"content": "hello\n", "exists": true},
+  {"exists": false},
+  {"lines": [{"l": "[1/1] Renaming /renamed.txt…", "t": "i"}, {"l": "✅ Renamed 1 file(s)", "t": "i"}, {"c": 0, "t": "d"}], "status": 200},
+  {"lines": [{"l": "No files were specified.", "t": "x"}, {"c": -1, "t": "d"}], "status": 200},
+  {"lines": [{"l": "[1/1] Renaming /nope.txt…", "t": "i"}, {"k": "not-found", "l": "Could not find the file to rename", "p": "/nope.txt", "t": "x"}, {"c": 1, "t": "d"}], "status": 200},
+  {"json": null, "status": 200}
+]

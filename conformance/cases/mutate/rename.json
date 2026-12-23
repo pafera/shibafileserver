@@ -1,0 +1,39 @@
+{
+  "fixture": "listing",
+  "config": {"writepassword": "w"},
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/rename",
+      "json": {"filemap": {"/a.txt": "/renamed.txt"}},
+      "compare": ["status", "body"]
+    },
+    {"fs": "/renamed.txt", "compare": ["exists", "content"]},
+    {"fs": "/a.txt", "compare": ["exists"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/rename",
+      "json": {"filemap": {"/renamed.txt": "/Renamed.txt"}},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/rename",
+      "json": {"filemap": {}},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/rename",
+      "json": {"filemap": {"/nope.txt": "/x.txt"}},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/rename",
+      "json": {"files": ["/a.txt"]},
+      "compare": ["status", "json"]
+    }
+  ]
+}

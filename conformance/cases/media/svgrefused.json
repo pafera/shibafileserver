@@ -1,0 +1,14 @@
+{
+  "fixture": "media",
+  "requires": ["magick"],
+  "steps": [
+    {
+      "path": "/_thumbnailer/logo.svg",
+      "compare": ["status", "body"]
+    },
+    {
+      "path": "/_thumbnailer/logo.svg",
+      "compare": ["status", "headers:Content-Type"]
+    }
+  ]
+}

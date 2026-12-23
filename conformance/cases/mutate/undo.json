@@ -1,0 +1,83 @@
+{
+  "fixture": "listing",
+  "config": {"writepassword": "w"},
+  "normalize": [
+    ["\"id\":\"[^\"]*\"", "\"id\":\"ID\""],
+    ["\"timestamp\":[0-9]+", "\"timestamp\":N"],
+    ["\"when\":[0-9]+", "\"when\":N"]
+  ],
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/delete",
+      "json": {"files": ["/a.txt"]},
+      "compare": ["status", "body"]
+    },
+    {"fs": "/a.txt.deleted", "compare": ["exists"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/undolog",
+      "json": {},
+      "compare": ["status"],
+      "capture": {"name": "id", "pattern": "\"id\":\"([^\"]+)\""}
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/undo",
+      "json": {"id": "{{id}}"},
+      "compare": ["status", "body"]
+    },
+    {"fs": "/a.txt", "compare": ["exists", "content"]},
+    {"fs": "/a.txt.deleted", "compare": ["exists"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/undo",
+      "json": {"id": "{{id}}"},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/rename",
+      "json": {"filemap": {"/a.txt": "/moved.txt"}},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/undolog",
+      "json": {},
+      "compare": ["status"],
+      "capture": {"name": "rid", "pattern": "\"id\":\"([^\"]+)\""}
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/undo",
+      "json": {"id": "{{rid}}"},
+      "compare": ["status", "body"]
+    },
+    {"fs": "/a.txt", "compare": ["exists", "content"]},
+    {"fs": "/moved.txt", "compare": ["exists"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/duplicate",
+      "json": {"files": ["/a.txt"]},
+      "compare": ["status", "body"]
+    },
+    {"fs": "/a (Copy).txt", "compare": ["exists"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/undolog",
+      "json": {},
+      "compare": ["status"],
+      "capture": {"name": "did", "pattern": "\"id\":\"([^\"]+)\""}
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/undo",
+      "json": {"id": "{{did}}"},
+      "compare": ["status", "body"]
+    },
+    {"fs": "/a (Copy).txt", "compare": ["exists"]},
+    {"fs": "/a.txt", "compare": ["exists", "content"]}
+  ]
+}

@@ -1,0 +1,874 @@
+//! Transcode, Convert and the image editor: three routes over one request shape.
+//!
+//! Transcode and Convert take the same body (`filepaths`, `format`,
+//! `resolution`, `quality`, `background`) because the browser's two dialogs are
+//! the same dialog over different file kinds, and both narrate themselves as
+//! NDJSON: a nine-file conversion that reports nothing until the end is
+//! indistinguishable from a hang.
+//!
+//! The file LIST is the contract that matters. It used to be a loop in the page,
+//! one request per file, so minimizing a ten-file conversion and then opening a
+//! folder left file one running and silently dropped the other nine — the loop
+//! that would have asked for them no longer existed. The loop lives here now.
+use std::json
+use std::path::Path
+use std::process::Command
+
+use pkg::features::page
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::httpcore::app::Context
+use pkg::httpcore::ndjson
+use pkg::httpcore::ndjson::Emitter
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::media::classify
+use pkg::media::discover
+use pkg::media::generate
+use pkg::media::slots
+use pkg::media::tools
+use pkg::media::transcode
+use pkg::sys::fs
+use pkg::util::error::SfsError
+use pkg::util::percent
+
+/// The body both conversion routes take.
+#[derive(Deserialize)]
+pub struct ConvertRequest {
+    /// From `filepaths` or a single-file key, read by hand.
+    #[json(skip)]
+    pub files: Vec<String>
+    #[json(default, error = "invalid type for `format`: expected a string")]
+    pub format: String
+    #[json(default, error = "invalid type for `resolution`: expected a string")]
+    pub resolution: String
+    #[json(default, error = "invalid type for `quality`: expected a string")]
+    pub quality: String
+    /// An integer flag: nonzero is on, anything else off.
+    #[json(default, with = "nonzero")]
+    pub background: bool
+}
+
+mod nonzero {
+    use std::json
+
+    pub fn to_json(value: &bool) -> json::Value {
+        value.to_json()
+    }
+
+    pub fn from_json(value: &json::Value) -> Result<bool, json::JsonError> {
+        Ok(value.as_i64().unwrap_or(0) != 0)
+    }
+}
+
+/// Every key a conversion body may carry.
+///
+/// The single-file spellings are aliases rather than a migration: the browser
+/// bundle is cached, and a tab loaded before the list existed must not start
+/// failing.
+const KNOWN_KEYS: [&'static str; 10] = [
+    "filepath",
+    "filepaths",
+    "dirname",
+    "foldername",
+    "filename",
+    "path",
+    "format",
+    "resolution",
+    "quality",
+    "background",
+]
+
+/// `POST /_fileapi/transcode`.
+pub fn transcode(context: &Context, request: &mut Request) -> Response {
+    let parsed = parse_convert_request(request).map_err(
+        fn(why) { ndjson::stream_refusal(context, &why.message) },
+    )?
+    if parsed.files.is_empty() || parsed.format.is_empty() {
+        return ndjson::stream_refusal(context, "Missing params")
+    }
+    let serverroot = page::served_root(context, request)
+    let flags = context.config().flags
+    let audience = request.principal.audience()
+    let title = job_title(&parsed.files)
+    let work_files = parsed.files.clone()
+    let format = parsed.format.clone()
+    let resolution = parsed.resolution.clone()
+    let quality = parsed.quality.clone()
+    let work = Box::new(
+        move fn(emitter: Emitter) {
+            let mut codes: Vec<i32> = Vec::new()
+            for (index, work_file) in work_files.iter().enumerate() {
+                if emitter.is_closed() {
+                    emitter.info("⛔ Cancelled — remaining files skipped")
+                    emitter.done(-2 as i64)
+                    return
+                }
+                let filepath = work_file.clone()
+                emitter.file_start(index, &filepath)
+                let code = transcode_one(
+                    &emitter,
+                    &serverroot,
+                    flags,
+                    audience,
+                    &filepath,
+                    &format,
+                    &resolution,
+                    &quality,
+                )
+                emitter.file_done(index, &filepath, code as i64)
+                codes.push(code)
+            }
+            emitter.done(transcode::multi_item_exit_code(&codes) as i64)
+        },
+    )
+    finish(context, parsed.background, "transcode", &title, work)
+}
+
+/// `POST /_fileapi/convertimage`.
+pub fn convertimage(context: &Context, request: &mut Request) -> Response {
+    let parsed = parse_convert_request(request).map_err(
+        fn(why) { ndjson::stream_refusal(context, &why.message) },
+    )?
+    if parsed.files.is_empty() || parsed.format.is_empty() || parsed.resolution.is_empty() {
+        return ndjson::stream_refusal(context, "Missing params")
+    }
+    let serverroot = page::served_root(context, request)
+    let flags = context.config().flags
+    let audience = request.principal.audience()
+    let title = job_title(&parsed.files)
+    let work_files = parsed.files.clone()
+    let format = parsed.format.clone()
+    let resolution = parsed.resolution.clone()
+    let quality = parsed.quality.clone()
+    let work = Box::new(
+        move fn(emitter: Emitter) {
+            let mut codes: Vec<i32> = Vec::new()
+            for (index, work_file) in work_files.iter().enumerate() {
+                if emitter.is_closed() {
+                    emitter.info("⛔ Cancelled — remaining files skipped")
+                    emitter.done(-2 as i64)
+                    return
+                }
+                let filepath = work_file.clone()
+                emitter.file_start(index, &filepath)
+                let code = convert_image_one(
+                    &emitter,
+                    &serverroot,
+                    flags,
+                    audience,
+                    &filepath,
+                    &format,
+                    &resolution,
+                    &quality,
+                )
+                emitter.file_done(index, &filepath, code as i64)
+                codes.push(code)
+            }
+            emitter.done(transcode::multi_item_exit_code(&codes) as i64)
+        },
+    )
+    finish(context, parsed.background, "convertimage", &title, work)
+}
+
+/// Answers a streaming or a background response, as the request asked.
+fn finish(
+    context: &Context,
+    background: bool,
+    kind: &str,
+    title: &str,
+    work: Box<dyn FnOnce(Emitter) + Send>,
+) -> Response {
+    if background {
+        return ndjson::job_response(context, kind, title, Vec::new(), "", work)
+    }
+    ndjson::streaming_response(context, work)
+}
+
+/// The title a job covering `files` is listed under.
+fn job_title(files: &[String]) -> String {
+    if files.len() > 1 {
+        return format("Converting {} files", files.len())
+    }
+    let first = match files.first() {
+        Some(found) => found.as_str()
+        None => ""
+    }
+    format("Converting {first}")
+}
+
+/// Transcodes one file and answers its exit code.
+fn transcode_one(
+    emitter: &Emitter,
+    serverroot: &str,
+    flags: i64,
+    audience: Audience,
+    filepath: &str,
+    outformat: &str,
+    resolution: &str,
+    quality: &str,
+) -> i32 {
+    let Ok(decoded) = percent::decode(filepath) else {
+        emitter.err(&format("Invalid path encoding for {filepath}"))
+        return -1
+    }
+    let Some(fullfilepath) = resolve::read_with_flags(serverroot, &decoded, flags, audience) else {
+        emitter.err(&format("Could not find {filepath}"))
+        return -1
+    }
+    let (filestem, extension) = transcode::split_extension(&fullfilepath)
+    let extension = extension.to_lowercase()
+    if !transcode::is_media_source(&extension) {
+        emitter.err(&format("{fullfilepath} is not an audio or video file."))
+        return -1
+    }
+    let mut source = fullfilepath.clone()
+    let discovered = discover::ffmpeg_output(outformat)
+    let mut args: Vec<String> = Vec::new()
+    let mut outpath = String::new()
+    if transcode::is_audio_format(outformat) {
+        // MIDI files require an extra conversion to WAV first.
+        if extension == "mid" || extension == "midi" {
+            emitter.info(&format("🎹 Converting {filepath} to WAV…"))
+            let wavfile = format("{fullfilepath}.wav")
+            let mut command = Command::new("timidity")
+            command.arg(&fullfilepath)
+            command.arg("-Ow")
+            command.arg("-o")
+            command.arg(&wavfile)
+            let _code = emitter.run_command("timidity", &mut command)
+            if fs::exists(&wavfile) {
+                source = wavfile
+            } else {
+                emitter.err(&format("Could not convert {fullfilepath} to WAV"))
+                return -1
+            }
+        }
+        let strip_video = classify::transcodable_video(&extension)
+        let built = match &discovered {
+            Some((output, _)) => {
+                transcode::build_discovered_audio(output, quality, &source, &filestem)
+            }
+            None => {
+                transcode::build_audio_transcode(
+                    outformat,
+                    quality,
+                    strip_video,
+                    &source,
+                    &filestem,
+                )
+            }
+        }
+        match built {
+            Ok((found, out)) => {
+                args = found
+                outpath = out
+            }
+            Err(why) => {
+                emitter.err(&why)
+                return -1
+            }
+        }
+    } else if transcode::is_video_format(outformat) {
+        if !classify::transcodable_video(&extension) {
+            emitter.err("Video output can only be produced from a video source.")
+            return -1
+        }
+        let spec = match transcode::video_output_spec(outformat, resolution, quality) {
+            Ok(found) => found
+            Err(why) => {
+                emitter.err(&why)
+                return -1
+            }
+        }
+        emitter.info("📐 Probing video dimensions…")
+        let size = match probe_dimensions(&source) {
+            Ok(found) => found
+            Err(why) => {
+                emitter.err(&format("Cannot read the video size of {filepath}: {why}"))
+                return -1
+            }
+        }
+        let (sourcewidth, sourceheight) = size
+        // tohevc's two rules, and they only work as a pair: `-pix_fmt yuv420p`
+        // is what makes the output play anywhere but a desktop player, and
+        // 4:2:0 has no chroma sample for an odd dimension.
+        let mut scalefilter = String::new()
+        let mut has_filter = false
+        match spec.height {
+            Some(height) => {
+                let newwidth = transcode::scaled_width(sourcewidth, sourceheight, height)
+                emitter.info(
+                    &format("📐 Source {sourcewidth}x{sourceheight} → {newwidth}x{height}"),
+                )
+                scalefilter = format("scale={newwidth}:{height}")
+                has_filter = true
+            }
+            None => {
+                if sourcewidth % 2 != 0 || sourceheight % 2 != 0 {
+                    emitter.info(
+                        &format(
+                            "📐 Source {sourcewidth}x{sourceheight} → even dimensions for 4:2:0",
+                        ),
+                    )
+                    scalefilter = transcode::EVEN_DIMENSION_FILTER.to_string()
+                    has_filter = true
+                }
+            }
+        }
+        args.push("-i")
+        args.push(source.clone())
+        // Carry over subtitles: every embedded stream, plus an external sidecar
+        // beside the file if present. The sidecar becomes input index 1.
+        let assfile = format("{filestem}.ass")
+        let srtfile = format("{filestem}.srt")
+        let mut has_external_sub = false
+        if fs::exists(&assfile) {
+            args.push("-i")
+            args.push(assfile)
+            has_external_sub = true
+        } else if fs::exists(&srtfile) {
+            args.push("-i")
+            args.push(srtfile)
+            has_external_sub = true
+        }
+        // The `?` suffixes make audio and subtitles optional, so a file without
+        // them still transcodes.
+        let mut maps: Vec<&str> = vec!["-map", "0:v:0", "-map", "0:a:0?", "-map", "0:s?"]
+        if has_external_sub {
+            maps.push("-map")
+            maps.push("1:0?")
+        }
+        for one in maps {
+            args.push(one.to_string())
+        }
+        // Pick a subtitle codec compatible with the output container: MP4 can
+        // only hold `mov_text`, and Matroska cannot store it, so an MP4/MOV
+        // source re-encodes to SubRip while a Matroska-native one copies.
+        let source_is_mp4like = extension == "mp4" || extension == "m4v" || extension == "mov" ||
+            extension == "3gp" ||
+            extension == "3g2"
+        let subcodec = if spec.is_mp4 {
+            "mov_text"
+        } else if source_is_mp4like {
+            "srt"
+        } else {
+            "copy"
+        }
+        let fixed = [
+            "-c:v",
+            spec.vcodec,
+            "-crf",
+            quality,
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-c:s",
+            subcodec,
+            "-af",
+            transcode::CHANNEL_LAYOUT_FILTER,
+        ]
+        for one in fixed {
+            args.push(one.to_string())
+        }
+        if spec.is_mp4 {
+            args.push("-movflags")
+            args.push("+faststart")
+        }
+        if has_filter {
+            args.push("-vf")
+            args.push(scalefilter)
+        }
+        outpath = format("{filestem} - {}.{}", spec.label, spec.ext)
+        args.push(outpath.clone())
+    } else {
+        let Some((output, false)) = &discovered else {
+            emitter.err(&format("Unsupported format {outformat}"))
+            return -1
+        }
+        if !classify::transcodable_video(&extension) {
+            emitter.err("Video output can only be produced from a video source.")
+            return -1
+        }
+        match transcode::build_discovered_video(output, resolution, &source, &filestem) {
+            Ok((found, out)) => {
+                args = found
+                outpath = out
+            }
+            Err(why) => {
+                emitter.err(&why)
+                return -1
+            }
+        }
+    }
+    let validated = match transcode::validate_convert_output(
+        &filestem,
+        &outpath,
+        serverroot,
+        &decoded,
+        audience,
+    ) {
+        Ok(found) => found
+        Err(why) => {
+            emitter.item_err(filepath, why.code, &why.message)
+            return -1
+        }
+    }
+    // The output path is the last argument in every branch above.
+    let last = args.len() - 1
+    args[last] = validated.clone()
+    let mut views: Vec<&str> = Vec::new()
+    for one in &args {
+        views.push(one)
+    }
+    let safe = match classify::ffmpeg_safe_args(&views[..]) {
+        Ok(found) => found
+        Err(why) => {
+            emitter.err(&why)
+            return -1
+        }
+    }
+    emitter.info(&format("🔁 Transcoding {filepath} → {outformat}"))
+    let mut command = Command::new("ffmpeg")
+    for one in &safe {
+        command.arg(one)
+    }
+    let _slot = slots::acquire(true)
+    let code = emitter.run_command("ffmpeg", &mut command)
+    if extension == "mid" || extension == "midi" {
+        let wavfile = format("{fullfilepath}.wav")
+        let _ = fs::unlink(&wavfile)
+    }
+    code
+}
+
+/// Converts one image and answers its exit code.
+fn convert_image_one(
+    emitter: &Emitter,
+    serverroot: &str,
+    flags: i64,
+    audience: Audience,
+    filepath: &str,
+    outformat: &str,
+    resolution: &str,
+    quality: &str,
+) -> i32 {
+    let Ok(decoded) = percent::decode(filepath) else {
+        emitter.err(&format("Invalid path encoding for {filepath}"))
+        return -1
+    }
+    let Some(fullfilepath) = resolve::read_with_flags(serverroot, &decoded, flags, audience) else {
+        emitter.err(&format("Could not find {filepath}"))
+        return -1
+    }
+    let (filestem, extension) = transcode::split_extension(&fullfilepath)
+    let extension = extension.to_lowercase()
+    // The same delegate refusal `/_thumbnailer` applies, and for the same reason:
+    // ImageMagick picks its input coder by sniffing the bytes, so an SVG saved as
+    // `holiday.png` still reaches rsvg and resolves any `file:///…` href written
+    // inside it — an arbitrary local file read through this WRITE-tier route.
+    let refusal = SfsError::unsupported(
+        &format(
+            "{filepath} is a format ImageMagick renders through an external delegate and cannot be converted.",
+        ),
+    )
+    if !classify::thumbnailable_image(&extension) {
+        emitter.item_err(filepath, refusal.code, &refusal.message)
+        return -1
+    }
+    let head = generate::read_file_head(&fullfilepath)
+    if classify::looks_like_delegated_format(&head) {
+        emitter.item_err(filepath, refusal.code, &refusal.message)
+        return -1
+    }
+    let Some(decoder) = classify::magick_input_decoder(&extension, &head) else {
+        emitter.item_err(filepath, refusal.code, &refusal.message)
+        return -1
+    }
+    let built = transcode::build_image_convert(
+        outformat,
+        resolution,
+        quality,
+        &fullfilepath,
+        &filestem,
+    )
+    let (mut args, outpath) = match built {
+        Ok(found) => found
+        Err(why) => {
+            emitter.err(&why)
+            return -1
+        }
+    }
+    // Force the decoder on the input argument the builder put first, leaving its
+    // options and output path untouched.
+    args[0] = format("{decoder}:{fullfilepath}")
+    let validated = match transcode::validate_convert_output(
+        &filestem,
+        &outpath,
+        serverroot,
+        &decoded,
+        audience,
+    ) {
+        Ok(found) => found
+        Err(why) => {
+            emitter.item_err(filepath, why.code, &why.message)
+            return -1
+        }
+    }
+    let last = args.len() - 1
+    args[last] = validated.clone()
+    emitter.info(&format("🖼️ Converting {filepath} → {outformat} {resolution}"))
+    let mut command = Command::new("magick")
+    command.args(&generate::MAGICK_LIMITS)
+    if let Some(dir) = generate::magick_configure_path() {
+        let _set = command.env("MAGICK_CONFIGURE_PATH", &dir)
+    }
+    for one in &args {
+        command.arg(one)
+    }
+    let _slot = slots::acquire(false)
+    let code = emitter.run_command("magick", &mut command)
+    if code == 0 {
+        let shown = resolve::display_path(serverroot, &validated)
+        emitter.info(&format("✅ Wrote {shown}"))
+    }
+    code
+}
+
+/// `POST /_fileapi/editimage`: hand each file to the configured editor.
+pub fn editimage(context: &Context, request: &mut Request) -> Response {
+    let body = request.read_json_default()?
+    let files = parse_edit_request(&body).or_code("invalid-request")?
+    if files.is_empty() {
+        return Response::error("invalid-request", "Missing params")
+    }
+    let config = context.config()
+    let program = config.text("imageeditor", "")
+    let args = text_array(&config.document, "imageeditorargs")
+    let serverroot = page::served_root(context, request)
+    let flags = config.flags
+    let audience = request.principal.audience()
+    let mut errors: Vec<String> = Vec::new()
+    if program.is_empty() {
+        errors.push("No image editor set in the configuration file!")
+    } else {
+        for entry in &files {
+            let Ok(filepath) = percent::decode(entry) else {
+                errors.push(format("Skipping invalid path entry: {entry}"))
+                continue
+            }
+            let Some(fromfile) = resolve::read_with_flags(
+                &serverroot,
+                &filepath,
+                flags,
+                audience,
+            ) else {
+                errors.push(format("{filepath} was not found"))
+                continue
+            }
+            let mut command = Command::new(&program)
+            for one in &args {
+                command.arg(one)
+            }
+            command.arg(&fromfile)
+            command.stdin(std::process::Stdio::null())
+            command.stdout(std::process::Stdio::null())
+            command.stderr(std::process::Stdio::null())
+            if let Err(why) = command.spawn() {
+                if let std::io::ErrorKind::NotFound = why.kind() {
+                    tools::note_missing(&program)
+                }
+                errors.push(format("Could not start {program}: {why}"))
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return errors_response(errors.as_slice())
+    }
+    Response::ok_empty()
+}
+
+/// The files an edit request names.
+fn parse_edit_request(body: &json::Value) -> Result<Vec<String>, String> {
+    let Some(object) = body.as_object() else {
+        return Err("the request body was empty or unreadable")
+    }
+    let mut known = 0
+    if object.contains_key("files") {
+        known += 1
+    }
+    if object.contains_key("csrf_token") {
+        known += 1
+    }
+    if object.len() > known {
+        return Err("the request body names a field this endpoint does not take")
+    }
+    let mut files: Vec<String> = Vec::new()
+    if let Some(value) = object.get("files") {
+        let Some(items) = value.as_array() else {
+            return Err("invalid type for `files`: expected an array")
+        }
+        for item in items {
+            let Some(text) = item.as_str() else {
+                return Err("invalid type for `files[]`: expected a string")
+            }
+            files.push(text.to_string())
+        }
+    }
+    Ok(files)
+}
+
+/// Every failure in one body.
+fn errors_response(errors: &[String]) -> Response {
+    let mut array: Vec<json::Value> = Vec::new()
+    for one in errors {
+        array.push(json::Value::text(one))
+    }
+    let object = json!({"errors": array})
+    Response::json(400, &object)
+}
+
+/// A text-array config key, ignoring entries that are not strings.
+fn text_array(document: &json::Value, key: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    let Some(value) = document.get(key) else {
+        return out
+    }
+    let Some(items) = value.as_array() else {
+        return out
+    }
+    for item in items {
+        if let Some(text) = item.as_str() {
+            out.push(text.to_string())
+        }
+    }
+    out
+}
+
+/// Parses the body both conversion routes take.
+fn parse_convert_request(request: &mut Request) -> Result<ConvertRequest, SfsError> {
+    let body = request.read_json_default()?
+    let Some(object) = body.as_object() else {
+        return Err(
+            SfsError::new("invalid-request", "the request body was empty, too large, or unreadable"),
+        )
+    }
+    parse_convert_object(object)
+}
+
+/// The body parser over an already-extracted object, so a test can drive it.
+fn parse_convert_object(object: &json::Object) -> Result<ConvertRequest, SfsError> {
+    let mut known = 0
+    for &known_key in &KNOWN_KEYS {
+        if object.contains_key(known_key) {
+            known += 1
+        }
+    }
+    // `csrf_token` is allowed in every body and ignored.
+    if object.contains_key("csrf_token") {
+        known += 1
+    }
+    if object.len() > known {
+        return Err(
+            SfsError::new(
+                "invalid-request",
+                "the request body names a field this endpoint does not take",
+            ),
+        )
+    }
+    let mut files: Vec<String> = Vec::new()
+    if let Some(value) = object.get("filepaths") {
+        let Some(items) = value.as_array() else {
+            return Err(
+                SfsError::new("invalid-request", "invalid type for `filepaths`: expected an array"),
+            )
+        }
+        for item in items {
+            let Some(text) = item.as_str() else {
+                return Err(
+                    SfsError::new(
+                        "invalid-request",
+                        "invalid type for `filepaths[]`: expected a string",
+                    ),
+                )
+            }
+            if !text.is_empty() {
+                files.push(text.to_string())
+            }
+        }
+    }
+    if files.is_empty() {
+        // The single-file spelling, and its aliases, in order.
+        let single_keys = ["filepath", "dirname", "foldername", "filename", "path"]
+        let mut at = 0
+        while at < single_keys.len() {
+            match object.get(single_keys[at]) {
+                Some(value) => {
+                    let Some(text) = value.as_str() else {
+                        return Err(
+                            SfsError::new(
+                                "invalid-request",
+                                format("invalid type for `{}`: expected a string", single_keys[at]),
+                            ),
+                        )
+                    }
+                    if !text.is_empty() {
+                        files.push(text.to_string())
+                    }
+                    at = single_keys.len()
+                }
+                None => at += 1
+            }
+        }
+    }
+    let body = json::Value::Object(object.clone())
+    let mut parsed: ConvertRequest = json::from_value(&body).map_err(
+        fn(why) { SfsError::new("invalid-request", why.message().to_string()) },
+    )?
+    parsed.files = files
+    Ok(parsed)
+}
+
+/// Reads a video stream's pixel dimensions with `ffprobe`.
+///
+/// `ffprobe` rather than a regex over `ffmpeg -i`'s banner: the banner is prose
+/// that changes shape between releases, and the answer to "why did this fail"
+/// lives in the tool's stderr when a file cannot be read at all.
+fn probe_dimensions(src: &str) -> Result<(i32, i32), String> {
+    let args = [
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height",
+        "-of",
+        "csv=p=0",
+        src,
+    ]
+    let Some(found) = tools::run_bounded(
+        "ffprobe",
+        &args,
+        std::time::Duration::from_secs(30),
+    ) else {
+        return Err("could not run ffprobe")
+    }
+    let (out, err) = found
+    let text = String::from_utf8_lossy(&out)
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        let message = String::from_utf8_lossy(&err).trim().to_string()
+        if message.is_empty() {
+            return Err("ffprobe produced no dimensions")
+        }
+        return Err(message)
+    }
+    let mut fields = trimmed.split(',')
+    let width = match fields.next() {
+        Some(found) => found.trim().parse::<i32>().unwrap_or(0)
+        None => 0
+    }
+    let height = match fields.next() {
+        Some(found) => found.trim().parse::<i32>().unwrap_or(0)
+        None => 0
+    }
+    if width > 0 && height > 0 {
+        return Ok((width, height))
+    }
+    Err("the file has no readable video stream")
+}
+
+#[test]
+fn a_list_is_taken_whole_and_empties_dropped() {
+    let body = json::from_str::<json::Value>(
+        "{\"filepaths\":[\"/a.mp4\",\"\",\"/b.mp4\"],\"format\":\"hevc\",\"resolution\":\"1080\",\"quality\":\"18\",\"background\":1}",
+    ).unwrap_or(json::Value::Null)
+    match parse_convert_request_body(&body) {
+        Ok(found) => {
+            assert(found.files.len() == 2, "empty entries are dropped")
+            assert(found.files[1] == "/b.mp4", "and the order is kept")
+            assert(found.background, "background is an integer flag")
+            assert(found.format == "hevc", "the format survives")
+        }
+        Err(_) => assert(false, "a valid body was refused")
+    }
+}
+
+#[test]
+fn the_single_file_spelling_still_resolves() {
+    let body = json::from_str::<json::Value>("{\"filepath\":\"/only.mp4\"}").unwrap_or(
+        json::Value::Null,
+    )
+    match parse_convert_request_body(&body) {
+        Ok(found) => assert(found.files.len() == 1, "the one-file spelling works")
+        Err(_) => assert(false, "a valid body was refused")
+    }
+}
+
+#[test]
+fn an_unknown_field_is_refused() {
+    let body = json::from_str::<json::Value>("{\"filepath\":\"/a.mp4\",\"bogus\":1}").unwrap_or(
+        json::Value::Null,
+    )
+    assert(parse_convert_request_body(&body).is_err(), "an unknown field is a 400")
+    let csrf = json::from_str::<json::Value>(
+        "{\"filepath\":\"/a.mp4\",\"csrf_token\":\"x\"}",
+    ).unwrap_or(json::Value::Null)
+    assert(
+        parse_convert_request_body(&csrf).is_ok(),
+        "csrf_token is allowed in every body and ignored",
+    )
+}
+
+#[test]
+fn the_job_title_counts_files_rather_than_naming_one() {
+    assert(job_title(&["/a.mp4"]) == "Converting /a.mp4", "one file is named")
+    assert(job_title(&["/a.mp4", "/b.mp4"]) == "Converting 2 files", "several are counted")
+}
+
+/// The body parser without a `Request`, for the tests above.
+fn parse_convert_request_body(body: &json::Value) -> Result<ConvertRequest, SfsError> {
+    let Some(object) = body.as_object() else {
+        return Err(SfsError::new("invalid-request", "not an object"))
+    }
+    parse_convert_object(object)
+}
+
+#[test]
+fn each_key_is_read_or_refused() {
+    let cases: [(&str, &str); 9] = [
+        ("{}", "||||false"),
+        (
+            "{\"filepath\":\"/a\",\"format\":\"f\",\"resolution\":\"r\",\"quality\":\"q\",\"background\":-1}",
+            "/a|f|r|q|true",
+        ),
+        ("{\"background\":\"1\",\"format\":null}", "invalid type for `format`: expected a string"),
+        ("{\"background\":\"1\"}", "||||false"),
+        ("{\"background\":2.0,\"quality\":\"\"}", "||||false"),
+        (
+            "{\"background\":1.5,\"resolution\":5,\"quality\":5}",
+            "invalid type for `resolution`: expected a string",
+        ),
+        ("{\"quality\":[]}", "invalid type for `quality`: expected a string"),
+        ("{\"filepaths\":[1],\"format\":1}", "invalid type for `filepaths[]`: expected a string"),
+        ("{\"dirname\":2,\"format\":1}", "invalid type for `dirname`: expected a string"),
+    ]
+    for case in &cases {
+        let body = json::from_str::<json::Value>(case.0).unwrap()
+        let got = match parse_convert_request_body(&body) {
+            Ok(found) => format(
+                "{}|{}|{}|{}|{}",
+                found.files.join(","),
+                found.format,
+                found.resolution,
+                found.quality,
+                found.background,
+            )
+            Err(why) => format("{}", why.message)
+        }
+        assert_eq(got.as_str(), case.1)
+    }
+}

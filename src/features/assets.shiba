@@ -1,0 +1,359 @@
+//! The bundled frontend: the eight `/_static/*` assets and the cache headers
+//! that keep a browser from fetching them twice.
+//!
+//! The bytes are this repository's own build output, embedded with
+//! `include_bytes` so each asset is an incremental dependency of this binary and
+//! a build needs no JavaScript toolchain. `assets/` is generated: `npm run
+//! build:js` writes `index.js` and `lazy.js` from `src/js/`, and
+//! `scripts/sync-assets.sh` stages the hand-maintained files (`index.css`,
+//! `sw.js`, the manifest, the icon, the vendored scripts) beside them and writes
+//! every `.gz`. Edit the sources under `src/`, never `assets/`.
+//!
+//! All eight ship a gzip copy. Re-deflating 470 KiB of JavaScript on every
+//! request is the cost that copy exists to remove, and doing all eight keeps one
+//! code path and one header rule instead of two.
+use std::fs
+use std::sync::Mutex
+use std::sync::OnceLock
+
+use pkg::config::paths
+use pkg::crypto
+use pkg::httpcore::app::Context
+use pkg::httpcore::headers::eq_ignore_case
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+
+/// One bundled asset.
+pub struct Asset {
+    /// The path it is served at, which is also how a handler finds it.
+    pub path: &'static str
+    pub content_type: &'static str
+    /// The identity bytes.
+    pub body: &'static [u8]
+    /// A precompressed copy, served to a caller that offers gzip.
+    pub gzip: Option<&'static [u8]>
+    /// What the asset answers with in `Cache-Control`.
+    pub cache_control: &'static str
+    /// Whether this is the service worker, which needs its scope announced.
+    pub service_worker: bool
+    /// Whether `Vary: Accept-Encoding` is sent even for an identity response.
+    ///
+    /// True for the three large assets, which answer `Vary` on every response
+    /// including the 304.
+    pub vary_always: bool
+}
+
+/// A week, which is how long a browser may keep a bundled asset.
+const WEEK: &str = "public, max-age=604800"
+
+/// Every bundled asset, in the order the page references them.
+pub const ASSETS: [Asset; 8] = [
+    Asset {
+        path: "/_static/index.css",
+        content_type: "text/css; charset=utf-8",
+        body: include_bytes("../../assets/index.css"),
+        gzip: Some(include_bytes("../../assets/index.css.gz")),
+        cache_control: WEEK,
+        service_worker: false,
+        vary_always: true,
+    },
+    Asset {
+        path: "/_static/index.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_bytes("../../assets/index.js"),
+        gzip: Some(include_bytes("../../assets/index.js.gz")),
+        cache_control: WEEK,
+        service_worker: false,
+        vary_always: true,
+    },
+    Asset {
+        path: "/_static/lazy.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_bytes("../../assets/lazy.js"),
+        gzip: Some(include_bytes("../../assets/lazy.js.gz")),
+        cache_control: WEEK,
+        service_worker: false,
+        vary_always: true,
+    },
+    Asset {
+        path: "/_static/qrcode.min.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_bytes("../../assets/qrcode.min.js"),
+        gzip: Some(include_bytes("../../assets/qrcode.min.js.gz")),
+        cache_control: WEEK,
+        service_worker: false,
+        vary_always: false,
+    },
+    Asset {
+        path: "/_static/codemirror.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_bytes("../../assets/codemirror.min.js"),
+        gzip: Some(include_bytes("../../assets/codemirror.min.js.gz")),
+        cache_control: WEEK,
+        service_worker: false,
+        vary_always: false,
+    },
+    Asset {
+        path: "/_static/manifest.webmanifest",
+        content_type: "application/manifest+json; charset=utf-8",
+        body: include_bytes("../../assets/manifest.webmanifest"),
+        gzip: Some(include_bytes("../../assets/manifest.webmanifest.gz")),
+        cache_control: WEEK,
+        service_worker: false,
+        vary_always: false,
+    },
+    Asset {
+        path: "/_static/icon.svg",
+        content_type: "image/svg+xml; charset=utf-8",
+        body: include_bytes("../../assets/icon.svg"),
+        gzip: Some(include_bytes("../../assets/icon.svg.gz")),
+        cache_control: WEEK,
+        service_worker: false,
+        vary_always: false,
+    },
+    Asset {
+        path: "/_static/sw.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_bytes("../../assets/sw.js"),
+        gzip: Some(include_bytes("../../assets/sw.js.gz")),
+        // A week-long `max-age` is how a service worker with a bug in its
+        // fetch handler becomes one you cannot replace: it is the layer that
+        // would serve the stale copy of its own replacement.
+        cache_control: "no-cache",
+        service_worker: true,
+        vary_always: false,
+    },
+]
+
+/// The first 128 bits of each asset's SHA-256, as lowercase hex.
+///
+/// Content-derived rather than version-derived, so an `ETag` is precise about
+/// what changed and a release that touched only the JavaScript does not
+/// re-send the stylesheet. Computed once: the bytes cannot change without a
+/// restart.
+static TAGS: OnceLock<Vec<String>> = OnceLock::new()
+
+fn tags() -> &'static Vec<String> {
+    TAGS.get_or_init(make_tags)
+}
+
+fn make_tags() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    for asset in &ASSETS {
+        let digest = crypto::sha256(asset.body)
+        let mut text = String::with_capacity(32)
+        for index in 0..16 {
+            text.push_str(&format("{:02x}", digest[index]))
+        }
+        out.push(text)
+    }
+    out
+}
+
+/// The index of the asset served at `path`, if there is one.
+pub fn index_of(path: &str) -> Option<usize> {
+    for index in 0..ASSETS.len() {
+        if ASSETS[index].path == path {
+            return Some(index)
+        }
+    }
+    None
+}
+
+/// The quoted strong `ETag` of the asset at `index`.
+pub fn etag(index: usize) -> String {
+    format("\"{}\"", tags()[index])
+}
+
+/// The unquoted `?v=` cache-busting token of the asset at `index`.
+///
+/// The same content hash the `ETag` carries, without quotes so it is safe in a
+/// query string. `Cache-Control` says a week, so a browser does not revalidate
+/// inside that window and the `ETag` is never consulted — the URL is the only
+/// thing that can bust the cache, and keying it on the bytes is what makes an
+/// edited stylesheet arrive.
+pub fn version(index: usize) -> &'static str {
+    &tags()[index]
+}
+
+/// The `?v=` token of the asset served at `path`, or `""` when there is none.
+pub fn version_of(path: &str) -> &'static str {
+    match index_of(path) {
+        Some(index) => version(index)
+        None => ""
+    }
+}
+
+/// Whether the client already holds this exact representation.
+///
+/// Handles the comma-separated list form and the `W/` weak prefix an
+/// intermediary adds, rather than only an exact match, so a proxy in the path
+/// cannot silently defeat revalidation. `*` matches anything, per RFC 9110.
+pub fn if_none_match_hit(header: Option<&str>, etag: &str) -> bool {
+    let Some(value) = header else {
+        return false
+    }
+    for candidate in value.split(',') {
+        let trimmed = candidate.trim()
+        if trimmed == "*" {
+            return true
+        }
+        let strong = trimmed.strip_prefix("W/").unwrap_or_else(fn() { trimmed })
+        if strong == etag {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the caller offered `gzip` with a nonzero preference.
+///
+/// `q=0` explicitly declines it, which is the one form a client uses to say no.
+pub fn accepts_gzip(header: Option<&str>) -> bool {
+    let Some(value) = header else {
+        return false
+    }
+    for token in value.split(',') {
+        let mut parts = token.split(';')
+        let name = match parts.next() {
+            Some(found) => found.trim()
+            None => ""
+        }
+        if !eq_ignore_case(name, "gzip") {
+            continue
+        }
+        for part in parts {
+            if let Some(value) = part.trim().strip_prefix("q=") {
+                return match value.trim().parse::<f64>() {
+                    Ok(weight) => weight > 0.0
+                    Err(_) => true
+                }
+            }
+        }
+        return true
+    }
+    false
+}
+
+/// `GET|HEAD /_static/<asset>`: the bundled asset at `request.path`.
+pub fn serve_static(context: &Context, request: &mut Request) -> Response {
+    let Some(index) = index_of(&request.path) else {
+        return Response::error("not-found", &format("{} not found", request.path))
+    }
+    serve(index, request, &context.basepath())
+}
+
+/// The response for asset `index`, honouring `If-None-Match` and gzip.
+fn serve(index: usize, request: &Request, basepath: &str) -> Response {
+    let asset = &ASSETS[index]
+    let tag = etag(index)
+    if if_none_match_hit(request.header("If-None-Match"), &tag) {
+        let mut response = Response::new(304)
+        response.set_header("ETag", &tag)
+        response.set_header("Cache-Control", asset.cache_control)
+        if asset.vary_always {
+            response.set_header("Vary", "Accept-Encoding")
+        }
+        if asset.service_worker {
+            response.set_header("Service-Worker-Allowed", &scope_of(basepath))
+        }
+        return response
+    }
+    let compressed = accepts_gzip(request.header("Accept-Encoding"))
+    let body = match asset.gzip {
+        Some(bytes) => {
+            if compressed {
+                bytes.to_vec()
+            } else {
+                asset.body.to_vec()
+            }
+        }
+        None => asset.body.to_vec()
+    }
+    let mut response = Response::bytes(200, body)
+    response.set_header("Content-Type", asset.content_type)
+    response.set_header("Cache-Control", asset.cache_control)
+    response.set_header("ETag", &tag)
+    if asset.vary_always || compressed {
+        response.set_header("Vary", "Accept-Encoding")
+    }
+    if compressed {
+        // Set here rather than by a compression middleware: a body that
+        // already carries the header is one nothing re-encodes.
+        response.set_header("Content-Encoding", "gzip")
+    }
+    if asset.service_worker {
+        response.set_header("Service-Worker-Allowed", &scope_of(basepath))
+    }
+    response
+}
+
+/// The app root the service worker is allowed to control: `/`, or `/files/`
+/// under a basepath.
+///
+/// A worker's default scope is the directory it was served from, so without
+/// this it would control `/_static/` and nothing else — it could not answer
+/// the share target nor fall back for the app shell.
+fn scope_of(basepath: &str) -> String {
+    if basepath.is_empty() {
+        return "/"
+    }
+    format("{basepath}/")
+}
+
+/// What a memoized `shibafileserver.css` was read from.
+struct CssMemo {
+    /// The file's (mtime seconds, length), which is what "changed" means here.
+    stamp: (i64, u64)
+    body: String
+}
+
+/// The last `shibafileserver.css` read, so the per-page-load fetch of a file
+/// that changes only when an operator edits it costs a `stat`.
+static CUSTOM_CSS: Mutex<Option<CssMemo>> = Mutex::new(None)
+
+/// `GET|HEAD /_static/custom.css`: the operator's override stylesheet.
+///
+/// Read from `<configdir>/shibafileserver.css`, `no-cache` so an edit shows on
+/// the next reload, and an empty 404 when the file is absent — the page only
+/// links it when it exists, so the 404 is for a stale link, not the common case.
+pub fn serve_custom_css(_context: &Context, _request: &mut Request) -> Response {
+    let path = paths::state_path("shibafileserver.css")
+    let Ok(metadata) = fs::metadata(path.as_str()) else {
+        return Response::bytes(404, Vec::new())
+    }
+    let stamp = (mtime_secs(&metadata), metadata.len())
+    {
+        let guard = CUSTOM_CSS.lock()
+        if let Some(entry) = guard.as_ref() {
+            if entry.stamp == stamp {
+                return css_response(entry.body.clone())
+            }
+        }
+    }
+    let Ok(body) = fs::read_to_string(path.as_str()) else {
+        return Response::bytes(404, Vec::new())
+    }
+    {
+        let mut guard = CUSTOM_CSS.lock()
+        *guard = Some(
+            CssMemo {
+                stamp,
+                body: body.clone(),
+            },
+        )
+    }
+    css_response(body)
+}
+
+fn css_response(body: String) -> Response {
+    let mut response = Response::bytes(200, body.into_bytes())
+    response.set_header("Content-Type", "text/css; charset=utf-8")
+    response.set_header("Cache-Control", "no-cache")
+    response
+}
+
+/// `metadata`'s modification time in whole unix seconds, or 0.
+pub fn mtime_secs(metadata: &std::fs::Metadata) -> i64 {
+    i64::saturating_from(metadata.modified().duration_since_epoch().as_secs())
+}

@@ -1,0 +1,62 @@
+//! The byte stream the HTTP layer talks to.
+//!
+//! A connection is either plain TCP or TLS. Everything above this module —
+//! `http::conn`, the request parser, the response writer — is written against
+//! the trait, so none of it knows which one it holds.
+use std::io
+use std::io::Read
+use std::io::Write
+use std::net::Shutdown
+use std::net::TcpStream
+use std::time::Duration
+
+/// A socket with the options the connection loop sets on it.
+///
+/// `read` answering 0 is end of stream; every failure is an error, including a
+/// timeout, because a connection whose read timed out cannot be reused.
+pub trait Stream: Send {
+    fn read(&mut self, buffer: &mut [u8]) -> Result<usize, io::Error>
+    fn write(&mut self, buffer: &[u8]) -> Result<usize, io::Error>
+    fn flush(&mut self) -> Result<(), io::Error>
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<(), io::Error>
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> Result<(), io::Error>
+    fn shutdown(&self)
+}
+
+/// A plain TCP connection.
+pub struct PlainStream { socket: TcpStream }
+
+impl PlainStream {
+    pub fn new(socket: TcpStream) -> PlainStream {
+        PlainStream { socket }
+    }
+    /// The socket underneath, for the options the trait does not carry.
+    pub fn socket(&self) -> &TcpStream {
+        &self.socket
+    }
+    /// Turns Nagle off, which a request/response protocol wants.
+    pub fn set_nodelay(&self) -> bool {
+        self.socket.set_nodelay(true).is_ok()
+    }
+}
+
+impl Stream for PlainStream {
+    fn read(&mut self, buffer: &mut [u8]) -> Result<usize, io::Error> {
+        self.socket.read(buffer)
+    }
+    fn write(&mut self, buffer: &[u8]) -> Result<usize, io::Error> {
+        self.socket.write(buffer)
+    }
+    fn flush(&mut self) -> Result<(), io::Error> {
+        self.socket.flush()
+    }
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<(), io::Error> {
+        self.socket.set_read_timeout(timeout)
+    }
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> Result<(), io::Error> {
+        self.socket.set_write_timeout(timeout)
+    }
+    fn shutdown(&self) {
+        let _ = self.socket.shutdown(Shutdown::Both)
+    }
+}

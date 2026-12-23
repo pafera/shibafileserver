@@ -1,0 +1,21 @@
+{
+  "fixture": "basic",
+  "steps": [
+    {
+      "method": "GET",
+      "path": "/_fileapi/watch?path=/",
+      "sse": {"frames": 2, "seconds": 25, "touch": "watched.txt"},
+      "compare": ["status", "headers:Content-Type,Cache-Control,X-Accel-Buffering", "sse"]
+    },
+    {
+      "method": "GET",
+      "path": "/_fileapi/watch?path=/missing",
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "GET",
+      "path": "/_fileapi/watch?path=a.txt",
+      "compare": ["status", "body"]
+    }
+  ]
+}

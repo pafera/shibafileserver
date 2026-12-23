@@ -1,0 +1,11 @@
+{
+  "fixture": "basic",
+  "config": {"adminpassword": "a"},
+  "steps": [
+    {"login": "a", "compare": ["status", "json"]},
+    {"method": "POST", "path": "/_fileapi/revokesessions", "json": {},
+     "compare": ["status", "json"]},
+    {"method": "POST", "path": "/_fileapi/getfolders", "json": {"dirname": "/"},
+     "compare": ["status"]}
+  ]
+}

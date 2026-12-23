@@ -1,0 +1,608 @@
+//! Where the server's persistent state lives, and how a state file is written.
+//!
+//! Every persistent file used to be opened by bare relative name, i.e. against
+//! the process's working directory. Launching from elsewhere did not error: it
+//! silently created a fresh, empty config, and a server the operator believed
+//! was password-protected came up with none.
+//!
+//! Resolution order:
+//! 1. `config=<path>` on the command line, or `SHIBAFILESERVER_CONFIG`.
+//! 2. The working directory, if `shibafileserver.cfg` already exists there.
+//! 3. The executable's own directory, if the config exists there.
+//! 4. `$XDG_CONFIG_HOME/shibafileserver`, else `~/.config/shibafileserver`.
+//! 5. The working directory — a genuine first run.
+use std::env
+use std::fs
+use std::fs::{OpenOptions, Permissions}
+use std::io
+use std::io::Write
+use std::path::Path
+use std::process
+use std::sync::Mutex
+use std::sync::atomic::AtomicU64
+
+use pkg::sys::time
+use pkg::util::log
+
+/// Name of the main configuration file.
+pub const MAIN_CONFIG_FILE: &str = "shibafileserver.cfg"
+
+/// The name of the configuration folder below the user's.
+const PREFIX: &str = "shibafileserver"
+
+fn has_main_config(dir: &str) -> bool {
+    is_file(&join(dir, MAIN_CONFIG_FILE))
+}
+
+/// Unix mode for every persistent state file: owner read/write only.
+pub const STATE_FILE_MODE: u32 = 0o600
+
+/// What `stage_state_file` inserts between a state file's name and its unique
+/// suffix.
+const STAGING_INFIX: &str = ".tmp."
+
+static NEXT_STAGE: AtomicU64 = AtomicU64::new(0)
+
+static RESOLVED: Mutex<Option<Resolved>> = Mutex::new(None)
+
+/// The state files this server owns, for the startup permission repair.
+///
+/// An explicit list rather than a glob over the config directory: that
+/// directory is often the operator's CWD, and tightening files we did not write
+/// would be a surprising thing for a file server to do. `shibafileserver.css`
+/// is absent because it is a user-authored display override, not a secret.
+pub const STATE_FILES: [&str; 18] = [
+    MAIN_CONFIG_FILE,
+    "shibafileservertasks.cfg",
+    "shibafileserverfavorites.cfg",
+    "shibafileservershares.cfg",
+    "shibafileserverundolog.cfg",
+    "shibafileserverjobs.cfg",
+    "shibafileserverindex.cfg",
+    "shibafileservercontentindex.cfg",
+    "shibafileserversemanticindex.cfg",
+    "shibafileserverchecksums.cfg",
+    "shibafileservertags.cfg",
+    "shibafileserveraudit.cfg",
+    "shibafileservertrash.cfg",
+    "shibafileserverpeerpins.cfg",
+    "shibafileserverpasskeys.cfg",
+    "shibafileserverrevoked.cfg",
+    "shibafileserver.crt",
+    "shibafileserver.key",
+]
+
+/// Which rule in the resolution order picked the directory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// `config=<path>` on the command line, or `SHIBAFILESERVER_CONFIG`.
+    Explicit
+    /// An existing config was found in the working directory.
+    WorkingDirectory
+    /// … in the directory holding the executable (the portable layout).
+    ExecutableDirectory
+    /// … in `$XDG_CONFIG_HOME/shibafileserver`.
+    XdgConfigHome
+    /// Nothing was found anywhere: a genuine first run.
+    FirstRun
+}
+
+impl Origin {
+    /// One clause completing "chosen because …", for the operator.
+    pub fn describe(&self) -> &'static str {
+        match self {
+            Origin::Explicit => "config=<path> or SHIBAFILESERVER_CONFIG named it"
+            Origin::WorkingDirectory => {
+                "the working directory already held a configuration file"
+            }
+            Origin::ExecutableDirectory => {
+                "the executable's own directory already held a configuration file"
+            }
+            Origin::XdgConfigHome => {
+                "the XDG config directory already held a configuration file"
+            }
+            Origin::FirstRun => {
+                "no configuration file was found anywhere — this is a first run"
+            }
+        }
+    }
+}
+
+/// Where the config directory was resolved to, and why.
+#[derive(Clone)]
+pub struct Resolved {
+    /// The directory holding every state file.
+    pub dir: String
+    /// The main config's file name, which `config=` may have renamed.
+    pub mainname: String
+    pub origin: Origin
+}
+
+/// The inputs resolution reads, split out so a test can drive the real rules
+/// instead of a pasted copy of them.
+pub struct Sources {
+    pub explicit: Option<String>
+    pub cwd: String
+    pub exe_dir: Option<String>
+    pub xdg: Option<String>
+    /// `doctor` only reports; it must not create anything.
+    pub doctor: bool
+}
+
+impl Sources {
+    /// The inputs this process was started with.
+    pub fn from_env() -> Sources {
+        Sources {
+            explicit: explicit_override(),
+            cwd: current_dir_text(),
+            exe_dir: exe_dir(),
+            xdg: xdg_dir(),
+            doctor: false,
+        }
+    }
+}
+
+/// Reads the `config=<path>` argument or the `SHIBAFILESERVER_CONFIG` variable.
+fn explicit_override() -> Option<String> {
+    let all = env::args()
+    for item in &all {
+        let arg = item.as_str()
+        if arg.starts_with("config=") {
+            let value = &arg[7..]
+            if !value.is_empty() {
+                return Some(value.to_string())
+            }
+        }
+    }
+    match env::var("SHIBAFILESERVER_CONFIG") {
+        Ok(value) => {
+            if value.is_empty() {
+                return None
+            }
+            Some(value)
+        }
+        Err(_) => None
+    }
+}
+
+fn current_dir_text() -> String {
+    match env::current_dir() {
+        Ok(path) => path.to_string_lossy()
+        Err(_) => "."
+    }
+}
+
+fn exe_dir() -> Option<String> {
+    match env::current_exe() {
+        Ok(path) => {
+            match path.parent() {
+                Some(parent) => Some(parent.to_string_lossy())
+                None => None
+            }
+        }
+        Err(_) => None
+    }
+}
+
+fn xdg_dir() -> Option<String> {
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return Some(join(&xdg, PREFIX))
+        }
+    }
+    let home = match env::var("HOME") {
+        Ok(found) => found
+        Err(_) => {
+            let Ok(found) = env::var("USERPROFILE") else {
+                return None
+            }
+            found
+        }
+    }
+    if home.is_empty() {
+        return None
+    }
+    Some(join(&join(&home, ".config"), PREFIX))
+}
+
+/// `dir` joined with `name`.
+pub fn join(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        return name.to_string()
+    }
+    if dir.ends_with('/') {
+        return format("{dir}{name}")
+    }
+    format("{dir}/{name}")
+}
+
+/// Whether `\` separates path components here, as well as `/`.
+///
+/// On Windows the resolver hands back `C:\Users\u\a.png`, and [`join`] adds
+/// `/`, so one path can carry both. Elsewhere `\` is an ordinary name
+/// character and must never be treated as a separator.
+pub fn backslash_separates() -> bool {
+    std::env::consts::OS == "windows"
+}
+
+/// Where the last path separator in `path` is.
+pub fn last_separator(path: &str) -> Option<usize> {
+    separator_in(path, backslash_separates())
+}
+
+fn separator_in(path: &str, windows: bool) -> Option<usize> {
+    let slash = path.rfind('/')
+    if !windows {
+        return slash
+    }
+    match (slash, path.rfind('\\')) {
+        (Some(a), Some(b)) => Some(a.max(b))
+        (None, found) => found
+        (found, None) => found
+    }
+}
+
+/// The final component of `path`, or `path` itself when it has no separator.
+pub fn base_name(path: &str) -> &str {
+    match last_separator(path) {
+        Some(at) => &path[at + 1..]
+        None => path
+    }
+}
+
+/// `path` with `\` turned into `/` where `\` is a separator, so prefix
+/// comparisons and `/`-keyed maps see one spelling.
+pub fn slashed(path: &str) -> String {
+    slashed_on(path, backslash_separates())
+}
+
+fn slashed_on(path: &str, windows: bool) -> String {
+    if windows {
+        path.replace('\\', "/")
+    } else {
+        path.to_string()
+    }
+}
+
+/// The components of `path` as the OS will read them: split on `/`, and on
+/// `\` too where that separates. A `..` check over a client-supplied path
+/// must use this, or `a\..\..\x` slips past it on Windows.
+pub fn segments(path: &str) -> Vec<String> {
+    segments_on(path, backslash_separates())
+}
+
+fn segments_on(path: &str, windows: bool) -> Vec<String> {
+    let flat = slashed_on(path, windows)
+    let mut out: Vec<String> = Vec::new()
+    for part in flat.split('/') {
+        out.push(part.to_string())
+    }
+    out
+}
+
+#[test]
+fn a_windows_path_splits_at_its_last_backslash() {
+    let path = "C:\\Users\\ann\\Pictures/Shots\\a b.png"
+    assert(separator_in(path, true) == Some(27), "the last `\\` wins over an earlier `/`")
+    assert(separator_in(path, false) == Some(21), "off Windows only `/` separates")
+    assert(separator_in("C:\\a.png", true) == Some(2), "a bare drive path")
+    assert(separator_in("a.png", true) == None, "no separator")
+}
+
+#[test]
+fn a_backslash_is_a_separator_only_on_windows() {
+    let on = segments_on("a\\..\\..\\x/y", true)
+    assert(on.len() == 5 && on[1] == ".." && on[2] == "..", "Windows sees the `..`s")
+    let off = segments_on("a\\..\\..\\x/y", false)
+    assert(off.len() == 2 && off[0] == "a\\..\\..\\x", "elsewhere `\\` is part of a name")
+    assert(slashed_on("C:\\a\\b", true) == "C:/a/b", "slashed on Windows")
+    assert(slashed_on("a\\b", false) == "a\\b", "untouched elsewhere")
+}
+
+fn is_dir(path: &str) -> bool {
+    match fs::metadata(path) {
+        Ok(meta) => meta.is_dir()
+        Err(_) => false
+    }
+}
+
+fn is_file(path: &str) -> bool {
+    match fs::metadata(path) {
+        Ok(meta) => meta.is_file()
+        Err(_) => false
+    }
+}
+
+fn parent_dir(path: &str) -> String {
+    match Path::new(path).parent() {
+        Some(found) => {
+            let text = found.as_str()
+            if text.is_empty() {
+                "."
+            } else {
+                text.to_string()
+            }
+        }
+        None => "."
+    }
+}
+
+/// Splits an operator-supplied `config=` path into the directory holding every
+/// state file and, when the path names a file, that file's own name.
+///
+/// A path is a file if it exists as one, or if its last component has an
+/// extension and does not end with `/`. A directory to create is the remaining
+/// case.
+pub fn split_explicit(path: &str) -> (String, Option<String>) {
+    if is_dir(path) {
+        return (path.to_string(), None)
+    }
+    let names_a_file = is_file(path) ||
+        (Path::new(path).extension().is_some() && !path.ends_with('/'))
+    if !names_a_file {
+        return (path.to_string(), None)
+    }
+    let dir = parent_dir(path)
+    match Path::new(path).file_name() {
+        Some(name) => {
+            if name == MAIN_CONFIG_FILE {
+                (dir, None)
+            } else {
+                (dir, Some(name.to_string()))
+            }
+        }
+        None => (dir, None)
+    }
+}
+
+/// The resolution described above, over explicit inputs.
+pub fn resolve_from(sources: &Sources) -> Resolved {
+    if let Some(raw) = &sources.explicit {
+        let (dir, name) = split_explicit(raw)
+        let mainname = name.unwrap_or_else(fn() { MAIN_CONFIG_FILE.to_string() })
+        // An explicit path is authoritative, so create it rather than
+        // silently falling through to some other directory.
+        if !is_dir(&dir) && !sources.doctor {
+            if let Err(why) = fs::create_dir_all(dir.as_str()) {
+                log::write_line(
+                    &format("Could not create configured directory {dir}: {}", why.message()),
+                )
+            }
+        }
+        return Resolved {
+            dir,
+            mainname,
+            origin: Origin::Explicit,
+        }
+    }
+    // Prefer wherever an existing config already lives, so an install never
+    // gets silently repointed at a different state directory.
+    let mut candidates: Vec<(String, Origin)> = Vec::new()
+    candidates.push((sources.cwd.clone(), Origin::WorkingDirectory))
+    if let Some(dir) = &sources.exe_dir {
+        candidates.push((dir.clone(), Origin::ExecutableDirectory))
+    }
+    if let Some(dir) = &sources.xdg {
+        candidates.push((dir.clone(), Origin::XdgConfigHome))
+    }
+    for candidate in &candidates {
+        let dir = candidate.0.clone()
+        if has_main_config(&dir) {
+            return Resolved {
+                dir,
+                mainname: MAIN_CONFIG_FILE.to_string(),
+                origin: candidate.1,
+            }
+        }
+    }
+    Resolved {
+        dir: sources.cwd.clone(),
+        mainname: MAIN_CONFIG_FILE.to_string(),
+        origin: Origin::FirstRun,
+    }
+}
+
+/// Resolves and caches the config directory for this process.
+pub fn resolved() -> Resolved {
+    let mut guard = RESOLVED.lock()
+    if let Some(found) = &*guard {
+        return found.clone()
+    }
+    let found = resolve_from(&Sources::from_env())
+    *guard = Some(found.clone())
+    found
+}
+
+/// Points this process at `dir` without consulting the environment.
+///
+/// The test harness's way in: the real rules are in `resolve_from`, and a test
+/// that needs a state directory must not depend on the machine's `$HOME`.
+pub fn assign(dir: &str) {
+    let mut guard = RESOLVED.lock()
+    *guard = Some(
+        Resolved {
+            dir: dir.to_string(),
+            mainname: MAIN_CONFIG_FILE.to_string(),
+            origin: Origin::Explicit,
+        },
+    )
+}
+
+/// The directory holding every state file.
+pub fn config_dir() -> String {
+    resolved().dir
+}
+
+/// The name of the main config file in the config directory, which `config=`
+/// may have changed.
+pub fn main_config_file_name() -> String {
+    resolved().mainname
+}
+
+/// Absolute path to `name` inside the config directory.
+pub fn state_path(name: &str) -> String {
+    join(&config_dir(), name)
+}
+
+/// Absolute path to the main configuration file.
+pub fn main_config_path() -> String {
+    state_path(&main_config_file_name())
+}
+
+/// Creates `path`, which must not exist, with `STATE_FILE_MODE` already in
+/// effect, so no window exists in which the content is on disk at a looser
+/// mode.
+fn create_state_file(path: &str) -> Result<fs::File, io::Error> {
+    let mut options = OpenOptions::new()
+    options.write(true)
+    options.create_new(true)
+    options.mode(STATE_FILE_MODE)
+    let file = options.open(path)?
+    // Belt and braces against an odd umask, before any content.
+    fs::set_permissions(path, Permissions::from_mode(STATE_FILE_MODE))?
+    Ok(file)
+}
+
+/// Writes `contents` to a fresh, uniquely named `0600` sibling of `path` and
+/// fsyncs it, returning the staging path for the caller to rename.
+///
+/// Unique (`<name>.tmp.<pid>.<n>`, created `O_EXCL`) so two concurrent writers
+/// of one file never share a staging file, and a stale `<name>.tmp`, even a
+/// directory, is never in the way.
+pub fn stage_state_file(path: &str, contents: &[u8]) -> Result<String, io::Error> {
+    let mut attempt = 0
+    let mut chosen = String::new()
+    let mut handle: Option<fs::File> = None
+    while attempt < 8 {
+        let unique = NEXT_STAGE.fetch_add(1)
+        let candidate = format("{path}{STAGING_INFIX}{}.{unique}", process::id())
+        match create_state_file(&candidate) {
+            Ok(file) => {
+                chosen = candidate
+                handle = Some(file)
+                break
+            }
+            Err(why) => {
+                if why.kind() == &io::ErrorKind::AlreadyExists {
+                    attempt += 1
+                } else {
+                    return Err(why)
+                }
+            }
+        }
+    }
+    let mut file = handle.ok_or_else(fn() { io::Error::other("could not stage a state file") })?
+    let written = write_and_sync(&mut file, contents)
+    match written {
+        Ok(_) => Ok(chosen)
+        Err(why) => {
+            let _ = fs::remove_file(chosen.as_str())
+            Err(why)
+        }
+    }
+}
+
+fn write_and_sync(file: &mut fs::File, contents: &[u8]) -> Result<(), io::Error> {
+    file.write_all(contents)?
+    file.flush()?
+    // Ensure the bytes reach the disk before the rename publishes them.
+    file.sync_all()
+}
+
+/// Writes `contents` to `path` atomically: write to a `.tmp` sibling, flush,
+/// then rename over the target.
+///
+/// A rename within a directory is atomic, so a crash mid-write leaves either
+/// the old file or the new one — never a truncated mixture. That matters most
+/// for the credential store: a bare create truncates first, so a crash between
+/// truncate and write left an empty config, which reads exactly like "no
+/// passwords are set".
+pub fn write_atomic(path: &str, contents: &[u8]) -> Result<(), io::Error> {
+    let staged = stage_state_file(path, contents)?
+    match fs::rename(staged.as_str(), path) {
+        Ok(_) => Ok(())
+        Err(why) => {
+            let _ = fs::remove_file(staged.as_str())
+            Err(why)
+        }
+    }
+}
+
+/// Tightens any pre-existing state file readable or writable beyond its owner,
+/// and sweeps staging files a crash left behind.
+pub fn tighten_state_file_permissions() {
+    tighten_state_files_in(&config_dir())
+    sweep_stale_staging(&config_dir())
+}
+
+/// `tighten_state_file_permissions` against an explicit directory, so a test
+/// can exercise the repair without reassigning the process-global directory.
+pub fn tighten_state_files_in(dir: &str) {
+    for &name in &STATE_FILES {
+        let path = join(dir, name)
+        let Ok(meta) = fs::metadata(path.as_str()) else {
+            continue
+        }
+        let mode = meta.permissions().mode() & 0o777
+        if (mode & 0o077) == 0 {
+            continue
+        }
+        match fs::set_permissions(path.as_str(), Permissions::from_mode(STATE_FILE_MODE)) {
+            Ok(_) => {
+                log::write_line(
+                    &format(
+                        "Tightened permissions on {path} from {mode:o} to {STATE_FILE_MODE:o} — server state is owner-only; it was readable by other local users",
+                    ),
+                )
+            }
+            Err(why) => {
+                log::write_line(
+                    &format(
+                        "WARNING: could not tighten permissions on {path} (currently {mode:o}): {}",
+                        why.message(),
+                    ),
+                )
+            }
+        }
+    }
+}
+
+/// Removes staging files a crash left beside the state files in `dir`: the
+/// fixed `<name>.tmp` and `stage_state_file`'s unique ones. Only regular
+/// files over a minute old, so a live writer in another process is not raced.
+pub fn sweep_stale_staging(dir: &str) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return
+    }
+    let now = time::now_unix()
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue
+        }
+        let name = entry.file_name().to_string_lossy().to_string()
+        let mut staged = false
+        for &state in &STATE_FILES {
+            if let Some(rest) = name.strip_prefix(state) {
+                if rest == ".tmp" || rest.starts_with(STAGING_INFIX) {
+                    staged = true
+                }
+            }
+        }
+        if !staged {
+            continue
+        }
+        let Ok(meta) = fs::metadata(entry.path().as_str()) else {
+            continue
+        }
+        if !meta.is_file() {
+            continue
+        }
+        let modified = i64::saturating_from(meta.modified().duration_since_epoch().as_secs())
+        if now - modified <= 60 {
+            continue
+        }
+        if let Ok(_) = fs::remove_file(entry.path().as_str()) {
+            log::write_line(&format("Removed stale staging file {}", entry.path().as_str()))
+        }
+    }
+}

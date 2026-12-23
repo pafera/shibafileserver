@@ -1,0 +1,656 @@
+//! The `doctor` subcommand: what this install actually holds, then exit.
+//!
+//! Almost every support question about this server is really a question about
+//! state the process computes at startup and then keeps to itself: which of the
+//! candidate directories the config came from, whether the `enableprivatefiles`
+//! written in the file actually reached the effective flag set, whether a state
+//! file is world-readable.
+//!
+//! Two rules the module is built around:
+//!
+//! - **It runs the real loader.** The report shares `config::load` with a
+//!   genuine startup and reads the resulting snapshot; it does not parse the
+//!   config itself. A diagnostic with its own resolution path is a second
+//!   representation of the very rules it is meant to explain, and it would
+//!   eventually report a state the server never has — which is worse than no
+//!   diagnostic, because it is believed.
+//! - **It runs before the repair.** `paths::tighten_state_file_permissions`
+//!   fixes any state file looser than `0600`. Had the report run after it, the
+//!   permissions section would print `0600` unconditionally and the one thing
+//!   it most needed to surface would be the one thing it could never see.
+//!
+//! The exit status is the verdict: 0 when CONCERNS is empty, 1 otherwise, so the
+//! command is usable from a health check or a provisioning script.
+use std::env
+use std::fs
+use std::json
+use std::sync::Mutex
+use std::sync::atomic::AtomicBool
+
+use pkg::api
+use pkg::auth::scope::AccessLevel
+use pkg::auth::tokens
+use pkg::config::flags
+use pkg::config::load
+use pkg::config::paths
+use pkg::config::persist
+use pkg::index::searchindex
+use pkg::media::tools
+use pkg::sys::fs as sysfs
+use pkg::sys::time
+use pkg::util::log
+use pkg::util::time_fmt
+
+/// The column the value starts in.
+const LABEL: usize = 22
+
+/// Lines the loader printed, diverted rather than silenced.
+static CAPTURED: Mutex<Vec<String>> = Mutex::new(Vec::new())
+
+/// Whether [`capture_line`] diverts instead of printing.
+static CAPTURING: AtomicBool = AtomicBool::new(false)
+
+/// The writer installed while the report is being built.
+///
+/// Diverting rather than silencing, because those lines are exactly what a
+/// diagnostic wants: an unparseable config, a password file that could not be
+/// read, a port that fell outside `u16`. A filter clever enough to keep those
+/// would eventually be clever enough to drop the one that mattered, so the
+/// section is unfiltered and printed last.
+fn capture_line(line: &str) {
+    if CAPTURING.load() {
+        let mut guard = CAPTURED.lock()
+        guard.push(line.to_string())
+        return
+    }
+    println("{line}")
+}
+
+/// One `label  value` row.
+fn row(label: &str, value: &str) {
+    let mut text = "  ".to_string()
+    text.push_str(label)
+    while text.len() < 2 + LABEL {
+        text.push(' ')
+    }
+    text.push_str(value)
+    println("{text}")
+}
+
+/// A section title and its rule.
+fn section(title: &str) {
+    println("")
+    println("{title}")
+    let mut rule = String::new()
+    for index in 0..title.len() {
+        rule.push('─')
+    }
+    println("{rule}")
+}
+
+/// `yes`/`no`.
+fn yes_no(value: bool) -> &'static str {
+    if value {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
+/// The state of one credential: set, absent, or supplied on the command line.
+fn secret_state(stored: &str, overlay: &str) -> String {
+    if !overlay.is_empty() {
+        return "set (from the command line or environment; not stored)"
+    }
+    if stored.is_empty() {
+        return "not set"
+    }
+    "set (argon2 hash)"
+}
+
+/// A JSON text field, or the empty string.
+fn text_of(document: &json::Value, key: &str) -> String {
+    let Some(value) = document.get(key) else {
+        return String::new()
+    }
+    match value.as_str() {
+        Some(text) => text.to_string()
+        None => String::new()
+    }
+}
+
+/// A JSON number field, or `fallback`.
+fn number_of(document: &json::Value, key: &str, fallback: i64) -> i64 {
+    let Some(value) = document.get(key) else {
+        return fallback
+    }
+    value.as_i64().unwrap_or_else(fn() { fallback })
+}
+
+/// `doctor`: print the report and answer the exit status.
+pub fn run(args: &[String]) -> i32 {
+    // The writer is installed before the load, so the loader's own lines land
+    // in the buffer rather than scrolling past above the report.
+    log::set_writer(capture_line)
+    CAPTURING.store(true)
+    let outcome = load::load(args)
+    CAPTURING.store(false)
+    let config = outcome.config
+    let mut concerns: Vec<String> = Vec::new()
+    println("ShibaFileServer {} — doctor", api::VERSION)
+    configuration(&config, &outcome.failure, &mut concerns)
+    serving(&config, &mut concerns)
+    access(&config)
+    feature_flags(&config)
+    external_tools()
+    index_sections(&config)
+    updates(&config)
+    state_files(&mut concerns)
+    report_concerns(&concerns)
+    print_captured()
+    if concerns.is_empty() {
+        0
+    } else {
+        1
+    }
+}
+
+/// CONFIGURATION.
+fn configuration(
+    config: &load::StaticConfig,
+    failure: &Option<String>,
+    concerns: &mut Vec<String>,
+) {
+    section("CONFIGURATION")
+    let resolved = paths::resolved()
+    row("Config directory", &resolved.dir)
+    row("  chosen because", resolved.origin.describe())
+    let main = paths::main_config_path()
+    match fs::metadata(main.as_str()) {
+        Ok(_) => {
+            match failure {
+                Some(why) => {
+                    row("Main config", "PRESENT BUT UNUSABLE — the server refuses to start")
+                    row("  reason", why)
+                    concerns.push(format("{main} could not be used: {why}"))
+                }
+                None => row("Main config", &paths::main_config_file_name())
+            }
+        }
+        Err(_) => {
+            row("Main config", "ABSENT — running entirely on defaults")
+            concerns.push(
+                "No configuration file: every setting shown is a default, including having no passwords.",
+            )
+        }
+    }
+    row("Log file", "shibafileserver.log (in the working directory)")
+    row("Working directory", &working_directory())
+    let _ = config
+}
+
+/// The process's working directory.
+fn working_directory() -> String {
+    match std::env::current_dir() {
+        Ok(found) => String::from(found.to_string_lossy())
+        Err(_) => "(unknown)"
+    }
+}
+
+/// SERVING.
+fn serving(config: &load::StaticConfig, concerns: &mut Vec<String>) {
+    section("SERVING")
+    let state = match sysfs::stat(&config.serverroot) {
+        Ok(meta) => {
+            if !meta.is_dir() {
+                "NOT A DIRECTORY"
+            } else if sysfs::read_dir(&config.serverroot).is_err() {
+                "UNREADABLE"
+            } else {
+                "readable directory"
+            }
+        }
+        Err(_) => "DOES NOT EXIST"
+    }
+    row("Server root", &format("{} ({state})", config.serverroot))
+    if state != "readable directory" {
+        concerns.push(format("The served root is {state}: every listing will be empty."))
+    }
+    row("Listening on", &format("{}:{}", config.ip, config.port))
+    row("Reachable at", &format("http://{}:{}", config.ip, config.port))
+    row("Hostname", &config.hostname)
+    row("Platform", &platform())
+    let thumbdir = if config.thumbdir.is_empty() {
+        "thumbnails".to_string()
+    } else {
+        config.thumbdir.clone()
+    }
+    let writable = thumb_writable(&thumbdir)
+    row(
+        "Thumbnail cache",
+        &format(
+            "{thumbdir} ({})",
+            if writable {
+                "writable"
+            } else {
+                "NOT WRITABLE"
+            },
+        ),
+    )
+    if !writable {
+        concerns.push("The thumbnail cache is not writable: no thumbnail is ever kept.")
+    }
+    row("Trash retention", &format("{} days", config.trashretentiondays))
+    row("Trash size cap", &format("{} bytes", config.number("trashmaxbytes", 0)))
+}
+
+/// Whether `dir` can be created and written.
+///
+/// Tested by attempt rather than by mode bits: the mode says nothing about ACLs,
+/// read-only mounts or the Android storage sandbox — all of which this server
+/// actually meets.
+fn thumb_writable(dir: &str) -> bool {
+    let _created = std::fs::create_dir_all(dir)
+    let probe = format("{dir}/.doctor-probe")
+    match sysfs::write_file(&probe, b"x", 0o600) {
+        Ok(_) => {
+            let _removed = fs::remove_file(probe.as_str())
+            true
+        }
+        Err(_) => false
+    }
+}
+
+/// ACCESS.
+fn access(config: &load::StaticConfig) {
+    section("ACCESS")
+    row("Secured", yes_no(config.is_secured()))
+    let totp = text_of(&config.document, "totpsecret")
+    if totp.is_empty() {
+        row("Second factor", "off")
+    } else {
+        let scope = text_of(&config.document, "totpscope")
+        let tier = if scope.is_empty() {
+            "shell".to_string()
+        } else {
+            scope
+        }
+        row("Second factor", &format("on — guards {tier} and above"))
+    }
+    row("Write access", yes_no(config.write_credential_exists()))
+    let overlay = &config.cli_overlay
+    row("read password", &secret_state(&config.readpassword, &text_of(overlay, "readpassword")))
+    row("write password", &secret_state(&config.writepassword, &text_of(overlay, "writepassword")))
+    row("admin password", &secret_state(&config.adminpassword, &text_of(overlay, "adminpassword")))
+    row("shell password", &secret_state(&config.shellpassword, &text_of(overlay, "shellpassword")))
+    named_accounts(config)
+    api_tokens(config)
+    row(
+        "CORS origin",
+        if config.cors_origin.is_empty() {
+            "(none)"
+        } else {
+            &config.cors_origin
+        },
+    )
+    row("Shell allowlist", &format("{:?}", config.allowed_commands))
+    row(
+        "TLS",
+        if pkg::tls_setup::enabled(config) {
+            "on"
+        } else {
+            "off"
+        },
+    )
+    row("Session cookie", "HMAC-signed, not encrypted")
+}
+
+/// One row per named account.
+fn named_accounts(config: &load::StaticConfig) {
+    let Some(value) = config.document.get("users") else {
+        row("Named accounts", "none")
+        return
+    }
+    let Some(entries) = value.as_array() else {
+        row("Named accounts", "none")
+        return
+    }
+    row("Named accounts", &format("{} configured", entries.len()))
+    for entry in entries {
+        let name = text_of(entry, "name")
+        let level = if text_of(entry, "level").is_empty() {
+            "read".to_string()
+        } else {
+            text_of(entry, "level")
+        }
+        let root = text_of(entry, "root")
+        let missing = if text_of(entry, "password").is_empty() {
+            "   [MISSING]"
+        } else {
+            ""
+        }
+        println("    {}{}{}", pad(&name, 16), pad(&level, 8), format("{root}{missing}"))
+    }
+}
+
+/// One row per API token.
+fn api_tokens(config: &load::StaticConfig) {
+    let Some(value) = config.document.get("tokens") else {
+        row("API tokens", "none")
+        return
+    }
+    let Some(entries) = value.as_array() else {
+        row("API tokens", "none")
+        return
+    }
+    row("API tokens", &format("{} configured", entries.len()))
+    for entry in entries {
+        let name = text_of(entry, "name")
+        let level = if text_of(entry, "level").is_empty() {
+            "read".to_string()
+        } else {
+            text_of(entry, "level")
+        }
+        let root = text_of(entry, "root")
+        let expires = number_of(entry, "expires", 0)
+        let expiry = if !tokens::readable_expiry(entry) {
+            "[REFUSED: `expires` is not a whole number]".to_string()
+        } else if expires == 0 {
+            "never".to_string()
+        } else {
+            format("{expires}")
+        }
+        println("    {}{}{}{expiry}", pad(&name, 16), pad(&level, 8), pad(&root, 24))
+    }
+}
+
+/// Right-pads `text` to `width`.
+fn pad(text: &str, width: usize) -> String {
+    let mut out = text.to_string()
+    while out.len() < width {
+        out.push(' ')
+    }
+    out
+}
+
+/// FEATURE FLAGS.
+///
+/// Set flags print in full and clear ones compact, because an operator opens
+/// this section to find out why something is refused, and the answer is always
+/// a flag that is ON. Spending twenty lines proving the other eighteen are off
+/// would push the rest of the report off screen to say nothing.
+fn feature_flags(config: &load::StaticConfig) {
+    section("FEATURE FLAGS")
+    row("Effective value", &format("0x{:06x}", config.flags))
+    let mut set_rows = 0
+    let mut clear: Vec<String> = Vec::new()
+    for &(key, bit) in &flags::FLAGS {
+        if (config.flags & bit) != 0 {
+            let label = match set_rows {
+                0 => "Set"
+                _ => ""
+            }
+            row(label, &format("{}{key}", pad(key, 28)))
+            set_rows += 1
+        } else {
+            clear.push(key.to_string())
+        }
+    }
+    if set_rows == 0 {
+        row("Set", "(none)")
+    }
+    if !clear.is_empty() {
+        let mut text = "Clear".to_string()
+        let mut width = 0
+        for key in &clear {
+            if width + key.len() > 54 {
+                row(&text, key)
+                text = String::new()
+                width = 0
+            } else {
+                let separator = match width {
+                    0 => ""
+                    _ => ", "
+                }
+                text.push_str(separator)
+                text.push_str(key)
+                width = width + key.len() + 2
+            }
+        }
+        if !text.is_empty() && width > 0 {
+            row(&text, "")
+        }
+    }
+}
+
+/// EXTERNAL TOOLS.
+fn external_tools() {
+    section("EXTERNAL TOOLS")
+    for index in 0..tools::OPTIONAL_TOOLS.len() {
+        let tool = &tools::OPTIONAL_TOOLS[index]
+        match tools::locate(tool.program) {
+            Some(path) => {
+                println("  ok   {}{path}", pad(tool.label, 20))
+                match version_of(tool.program, tool.version_arg) {
+                    Some(version) => println("       {}{version}", pad("", 20))
+                    None => println("       {}version unknown", pad("", 20))
+                }
+            }
+            None => {
+                println(
+                    "  --   {}{}not found — {} will not work",
+                    pad(tool.label, 20),
+                    "",
+                    tool.powers,
+                )
+            }
+        }
+    }
+}
+
+/// The first line of `program version_arg` carrying a `digit.digit`.
+fn version_of(program: &str, version_arg: &str) -> Option<String> {
+    let output = tools::run_bounded(program, &[version_arg], std::time::Duration::from_secs(5))?
+    let text = String::from_utf8_lossy(&output.0)
+    for line in text.split('\n') {
+        let bytes = line.as_bytes()
+        let mut index = 0
+        while index + 2 < bytes.len() {
+            if bytes[index] >= b'0' && bytes[index] <= b'9' && bytes[index + 1] == b'.' &&
+                bytes[index + 2] >= b'0' &&
+                bytes[index + 2] <= b'9' {
+                return Some(line.trim().to_string())
+            }
+            index += 1
+        }
+    }
+    None
+}
+
+/// SEARCH INDEX, SEMANTIC SEARCH and FILESYSTEM WATCHER.
+fn index_sections(config: &load::StaticConfig) {
+    section("SEARCH INDEX")
+    search_index(config)
+    section("SEMANTIC SEARCH")
+    row("Indexing", "off — not built in shibafileserver")
+    section("FILESYSTEM WATCHER")
+    row("Backend", "poll")
+    row("State", "off — a directory is polled only while a tab watches it")
+    let minutes = searchindex::rewalk_minutes(config)
+    if minutes <= 0 {
+        row("Index re-walk", "off (searchindexrewalkminutes=0)")
+    } else {
+        row("Index re-walk", &format("every {minutes} min — catches what the watcher misses"))
+    }
+}
+
+/// The name index as it is on disk; PaferaFileServer's rows.
+fn search_index(config: &load::StaticConfig) {
+    let max = searchindex::max_entries(config)
+    if max == 0 {
+        row(
+            "Indexing",
+            "disabled (searchindex=false or searchindexmaxentries=0) — search walks the tree",
+        )
+        return
+    }
+    row("Entry ceiling", &format("{max}"))
+    // Loaded first: a process that has served nothing reports "building".
+    searchindex::load(&config.serverroot)
+    let status = searchindex::status()
+    let entries = match status.get("entries") {
+        Some(found) => found.as_u64()
+        None => None
+    }
+    match entries {
+        Some(count) => {
+            row(
+                "On disk",
+                &format(
+                    "{count} entries across {} directories",
+                    number_of(&status, "directories", 0),
+                ),
+            )
+            let built = time_fmt::local_seconds(time::from_unix(number_of(&status, "built", 0)))
+            row("Built", &built)
+        }
+        None => row(
+            "On disk",
+            "no usable index — one is built in the background shortly after startup",
+        )
+    }
+}
+
+/// UPDATES.
+fn updates(config: &load::StaticConfig) {
+    section("UPDATES")
+    row("This build", api::VERSION)
+    row(
+        "Release check",
+        if config.number("updatecheck", 0) > 0 {
+            "on"
+        } else {
+            "off — set updatecheck=1 to enable it"
+        },
+    )
+}
+
+/// STATE FILES.
+fn state_files(concerns: &mut Vec<String>) {
+    section("STATE FILES")
+    println("  Expected mode 0600 — these hold the session key, the Argon2")
+    println("  hashes, the peer rsync credentials and the share tokens.")
+    println("")
+    for &name in &paths::STATE_FILES {
+        let path = paths::state_path(name)
+        match sysfs::stat(&path) {
+            Ok(meta) => {
+                let mode = meta.permissions().mode() & 0o777
+                let loose = (mode & 0o077) != 0
+                let suffix = if loose {
+                    "   READABLE BY OTHER LOCAL USERS"
+                } else {
+                    ""
+                }
+                println(
+                    "  {mode:04o}  {}{}{suffix}",
+                    pad(name, 34),
+                    pad(&format("{}", meta.len()), 10),
+                )
+                if loose {
+                    concerns.push(
+                        format("{name} is mode {mode:04o}: starting the server repairs it."),
+                    )
+                }
+            }
+            Err(_) => println("  ----  {}{}absent", pad(name, 34), pad("", 10))
+        }
+    }
+    println("")
+    last_backup()
+}
+
+/// The age of the newest archive this install knows about.
+fn last_backup() {
+    let marker = paths::state_path("shibafileserverbackup.json")
+    let Ok(bytes) = sysfs::read_file(&marker) else {
+        row("Last backup", "none")
+        return
+    }
+    let text = String::from_utf8_lossy(&bytes)
+    let Ok(document) = json::parse(&text) else {
+        row("Last backup", "none")
+        return
+    }
+    let at = number_of(&document, "time", 0)
+    let path = text_of(&document, "path")
+    let days = match at {
+        0 => 0
+        _ => (time::now_unix() - at) / 86400
+    }
+    row("Last backup", &format("{days} day(s) ago"))
+    row("Last backup written", &path)
+}
+
+/// CONCERNS.
+fn report_concerns(concerns: &[String]) {
+    section("CONCERNS")
+    if concerns.is_empty() {
+        println("  Nothing to report.")
+        return
+    }
+    for concern in concerns {
+        println("  ! {concern}")
+    }
+}
+
+/// STARTUP LOG, last and unfiltered.
+fn print_captured() {
+    let guard = CAPTURED.lock()
+    let lines = &*guard
+    if lines.is_empty() {
+        return
+    }
+    section("STARTUP LOG")
+    println("  What the server printed while loading this configuration.")
+    println("")
+    for line in lines {
+        println("  {line}")
+    }
+}
+
+/// The platform's name, as `system_type` spells it.
+fn platform() -> String {
+    if env::consts::OS == "macos" {
+        return "macos"
+    }
+    match std::env::var("HOME") {
+        Ok(home) => {
+            if home.contains("termux") {
+                "termux"
+            } else {
+                "linux"
+            }
+        }
+        Err(_) => "linux"
+    }
+}
+
+#[test]
+fn a_secret_supplied_on_the_command_line_says_so() {
+    let state = secret_state("", "hunter2")
+    assert(state.contains("command line"), "a CLI password is not stored anywhere")
+    assert(!state.contains("hunter2"), "and the value is never printed")
+}
+
+#[test]
+fn an_absent_secret_reads_as_not_set() {
+    assert(secret_state("", "") == "not set", "nothing stored, nothing supplied")
+    assert(secret_state("$argon2id$x", "").contains("argon2"), "a hash is reported as a hash")
+}
+
+#[test]
+fn padding_never_truncates() {
+    assert(pad("a", 4) == "a   ", "short text is padded")
+    assert(pad("abcdef", 4) == "abcdef", "long text is left alone")
+}

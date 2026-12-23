@@ -1,0 +1,10 @@
+[
+  {"status": 200},
+  {"body": "{\"kind\":\"cbz\",\"pages\":[\"page1.png\",\"page2.png\",\"page10.png\"]}", "status": 200},
+  {"body": "{\"chapters\":[\"OEBPS/ch1.xhtml\",\"OEBPS/ch2.xhtml\"],\"kind\":\"epub\",\"title\":\"Shorts & Poems\"}", "status": 200},
+  {"body": "{\"code\":\"unsupported\",\"errors\":[\"Unsupported: only .cbz and .epub books can be read\"]}", "status": 422},
+  {"body": "{\"code\":\"not-found\",\"errors\":[\"Not found\"]}", "status": 404},
+  {"body": {"length": 71, "sha256": "14081064071d858d4c4d67ebb2f4bcff84789f617af01f8918193c1917e266d0"}, "header Cache-Control": "private, max-age=300", "header Content-Type": "image/png", "status": 200},
+  {"body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>chapter text</p></body></html>\n", "header Content-Type": "text/plain; charset=utf-8", "status": 200},
+  {"body": "{\"code\":\"not-found\",\"errors\":[\"Not found\"]}", "status": 404}
+]

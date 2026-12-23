@@ -1,0 +1,7 @@
+[
+  {"status": 200},
+  {"header Cache-Control": "no-store", "header Content-Disposition": "attachment; filename=\"test.zip\"", "header Content-Type": "application/zip", "header X-Content-Type-Options": "nosniff", "status": 200},
+  {"body": "{\"code\":\"csrf-invalid\",\"errors\":[\"Invalid or missing CSRF token\"]}", "status": 403},
+  {"body": "{\"errors\":[\"Nothing was selected to download.\"]}", "status": 400},
+  {"body": "{\"errors\":[\"None of the selected items could be found.\"]}", "status": 404}
+]

@@ -1,0 +1,304 @@
+//! `/_docpreview` and `/_subtitle`: two read routes that answer with bytes the
+//! file on disk does not hold.
+//!
+//! Both exist for the same reason: a browser cannot render what the user
+//! stored. An office document becomes a PDF through LibreOffice (converted
+//! once, cached, and served from the same cache the thumbnailer writes), and an
+//! `.srt` becomes WebVTT, which is the only subtitle format a `<track>` element
+//! consumes.
+//!
+//! Neither is folded into the raw file route: that route streams exactly the
+//! bytes on disk, and these bytes are not on disk at all.
+use std::json
+use std::path::Path
+
+use pkg::features::page
+use pkg::features::thumbnailer
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::media::classify
+use pkg::media::office
+use pkg::media::thumbcache
+use pkg::sys::fs
+use pkg::util::percent
+
+/// Refuses to read/convert a subtitle file larger than this.
+///
+/// A subtitle track is a few hundred KB even for a feature-length film, and the
+/// transform needs the full text rather than a prefix.
+const MAX_SRT_BYTES: u64 = 2 * 1024 * 1024
+
+/// `GET /_docpreview{tail:.*}`: an office document's converted PDF.
+pub fn document_preview(context: &Context, request: &mut Request) -> Response {
+    let tail = request.param("tail").unwrap_or("/")
+    let Ok(decodedpath) = decode_twice(tail) else {
+        return error_response(400, &format("Invalid path encoding for {tail}"))
+    }
+    let config = context.config()
+    let serverroot = page::served_root(context, request)
+    let Some(fullpath) = resolve::read_with_flags(
+        &serverroot,
+        &decodedpath,
+        config.flags,
+        Audience::Served,
+    ) else {
+        return error_response(404, &format("Could not find {tail}"))
+    }
+    let Some(thumbrel) = thumbcache::cache_relpath(&config.serverroot, &fullpath) else {
+        return error_response(404, &format("Could not find {tail}"))
+    }
+    if !is_file(&fullpath) {
+        return error_response(404, "Not found")
+    }
+    // The same gate `/_thumbnailer` applies, and applied BEFORE the extension
+    // check below: an early "not an office document" 404 for an unauthenticated
+    // caller would leak that the path resolves to a real file at all.
+    if !page::may_read(context, request) {
+        return error_response(
+            403,
+            "This server requires authentication to read files. Please login first.",
+        )
+    }
+    let extension = extension_of(&decodedpath)
+    if !classify::is_office_extension(&extension) {
+        return error_response(404, &format("Could not find {tail}"))
+    }
+    let pdfpath = format("{}/{thumbrel}.pdf", config.thumbdir)
+    // A conversion waits on soffice: leave the worker pool.
+    let _ = std::net::detach()
+    if let Err(why) = office::ensure_office_pdf(&fullpath, &extension, &pdfpath) {
+        office::log_failure(&fullpath, &why.message)
+        if why.code == "unsupported" {
+            return Response::error(why.code, &why.message)
+        }
+        return error_response(404, &format("Could not preview {tail}: {}", why.message))
+    }
+    thumbnailer::serve_cached(context, request, &pdfpath)
+}
+
+/// `GET /_subtitle{tail:.*}`: an `.srt` sibling as WebVTT.
+///
+/// Only `.srt` is accepted — a `.vtt` file is served directly by the raw file
+/// route and has no reason to pass through a conversion, and accepting arbitrary
+/// extensions here would turn this into a second, unhardened way to read any
+/// file's text.
+pub fn subtitle(context: &Context, request: &mut Request) -> Response {
+    let tail = request.param("tail").unwrap_or("/")
+    let Ok(decodedpath) = decode_twice(tail) else {
+        return error_response(400, &format("Invalid path encoding for {tail}"))
+    }
+    let config = context.config()
+    let serverroot = page::served_root(context, request)
+    let Some(fullpath) = resolve::read_with_flags(
+        &serverroot,
+        &decodedpath,
+        config.flags,
+        Audience::Served,
+    ) else {
+        return error_response(404, &format("Could not find {tail}"))
+    }
+    let Ok(meta) = fs::stat(&fullpath) else {
+        return error_response(404, &format("Could not find {tail}"))
+    }
+    if !meta.is_file() {
+        return error_response(404, &format("Could not find {tail}"))
+    }
+    // Checked before the extension gate below, so an unauthenticated caller
+    // learns nothing about whether the path exists or what kind of file it is.
+    if !page::may_read(context, request) {
+        return error_response(
+            403,
+            "This server requires authentication to read files. Please login first.",
+        )
+    }
+    if extension_of(&decodedpath) != "srt" {
+        return error_response(404, &format("Could not find {tail}"))
+    }
+    if meta.len() > MAX_SRT_BYTES {
+        return error_response(413, &format("Subtitle file exceeds the {MAX_SRT_BYTES}-byte limit"))
+    }
+    let bytes = match fs::read_file(&fullpath) {
+        Ok(found) => found
+        Err(why) => {
+            return error_response(404, &format("Could not read {tail}: {why}"))
+        }
+    }
+    let text = String::from_utf8_lossy(&bytes)
+    let vtt = srt_to_vtt(&text)
+    let mut response = Response::bytes(200, vtt.into_bytes())
+    response.set_header("Content-Type", "text/vtt; charset=utf-8")
+    response
+}
+
+/// Converts SRT text to WebVTT.
+///
+/// Strips a leading UTF-8 BOM (common in files exported on Windows, and invalid
+/// before the `WEBVTT` signature), normalizes `\r\n` and bare `\r` to `\n`, and
+/// rewrites the comma millisecond separator to a dot — which is the ONLY
+/// syntactic difference between the two formats for a well-formed file. Numeric
+/// cue identifiers need no change: VTT also allows an optional identifier line.
+pub fn srt_to_vtt(input: &str) -> String {
+    let stripped = input.strip_prefix('\u{feff}').unwrap_or_else(fn() { input })
+    let normalized = normalize_newlines(stripped)
+    let retimed = retime(&normalized)
+    format("WEBVTT\n\n{}", retimed.trim_start_matches('\n'))
+}
+
+/// `text` with every CRLF and bare CR turned into one LF.
+fn normalize_newlines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len())
+    let mut rest = text
+    loop {
+        let Some(at) = rest.find('\r') else {
+            out.push_str(rest)
+            return out
+        }
+        out.push_str(&rest[..at])
+        out.push('\n')
+        let after = &rest[at + 1..]
+        if after.starts_with('\n') {
+            rest = &after[1..]
+        } else {
+            rest = after
+        }
+    }
+}
+
+/// Rewrites every `HH:MM:SS,mmm` timestamp's comma separator to a dot.
+///
+/// Anchored to the `HH:MM:SS` shape rather than a bare `,ddd` so it cannot fire
+/// on a comma inside cue text that happens to be followed by three digits. A
+/// match can only start at an ASCII digit, so a scan over bytes never lands
+/// inside a multi-byte character.
+fn retime(text: &str) -> String {
+    let bytes = text.as_bytes()
+    let mut out = String::with_capacity(text.len())
+    let mut index = 0
+    let mut copied = 0
+    while index < bytes.len() {
+        if index + 9 <= bytes.len() && is_timestamp_at(bytes, index) {
+            out.push_str(&text[copied..index + 8])
+            out.push('.')
+            copied = index + 9
+            index += 9
+        } else {
+            index += 1
+        }
+    }
+    out.push_str(&text[copied..])
+    out
+}
+
+/// Whether `bytes[at..]` starts `dd:dd:dd,ddd`.
+fn is_timestamp_at(bytes: &[u8], at: usize) -> bool {
+    let pattern = [1, 1, 2, 1, 1, 2, 1, 1, 3]
+    for (index, &item) in pattern.iter().enumerate() {
+        let byte = bytes[at + index]
+        let want = item
+        if want == 1 {
+            if !is_digit(byte) {
+                return false
+            }
+        } else if want == 2 {
+            if byte != 0x3A {
+                return false
+            }
+        } else if want == 3 {
+            if byte != 0x2C {
+                return false
+            }
+        }
+    }
+    // Three digits after the comma.
+    is_digit(bytes[at + 9]) && is_digit(bytes[at + 10]) && is_digit(bytes[at + 11])
+}
+
+fn is_digit(byte: u8) -> bool {
+    byte >= 0x30 && byte <= 0x39
+}
+
+/// The lowercase extension of `path`, or the empty string.
+fn extension_of(path: &str) -> String {
+    match Path::new(path).extension() {
+        Some(found) => found.to_lowercase()
+        None => String::new()
+    }
+}
+
+/// The request path decoded twice: once to strip the leading slash, once
+/// strictly.
+fn decode_twice(tail: &str) -> Result<String, String> {
+    let Ok(once) = percent::decode_lenient(tail) else {
+        return Err("invalid encoding")
+    }
+    let normalized = if once.starts_with('/') {
+        String::from(&once[1..])
+    } else {
+        once
+    }
+    match percent::decode(&normalized) {
+        Ok(found) => Ok(found)
+        Err(_) => Err("invalid encoding")
+    }
+}
+
+fn is_file(path: &str) -> bool {
+    match fs::stat(path) {
+        Ok(found) => found.is_file()
+        Err(_) => false
+    }
+}
+
+/// A `{"error": …}` body, which is what these routes answer.
+fn error_response(status: u16, message: &str) -> Response {
+    let object = json!({"error": message})
+    Response::json(status, &object)
+}
+
+#[test]
+fn the_bom_is_stripped_and_the_header_added() {
+    let vtt = srt_to_vtt("\u{feff}1\n00:00:01,000 --> 00:00:04,000\nHello\n")
+    assert(vtt.starts_with("WEBVTT\n\n"), "a VTT file starts with the signature")
+    assert(!vtt.contains('\u{feff}'), "and the BOM is gone")
+}
+
+#[test]
+fn crlf_and_bare_cr_become_lf() {
+    let vtt = srt_to_vtt("1\r\n00:00:01,000 --> 00:00:04,000\r\nHello\r\n")
+    assert(!vtt.contains('\r'), "no carriage returns survive")
+    assert(vtt.contains("00:00:01.000 --> 00:00:04.000\n"), "and the timing line is intact")
+}
+
+#[test]
+fn the_comma_separator_becomes_a_dot() {
+    let vtt = srt_to_vtt("1\n00:00:01,500 --> 00:00:04,250\nHello\n")
+    assert(vtt.contains("00:00:01.500 --> 00:00:04.250"), "both timestamps are rewritten")
+    assert(!vtt.contains("01,500"), "and the comma is gone")
+}
+
+#[test]
+fn cue_ids_and_text_are_left_alone() {
+    let srt = "1\n00:00:01,000 --> 00:00:02,000\nHi, there\n\n2\n00:00:02,000 --> 00:00:03,000\nSecond\n"
+    let vtt = srt_to_vtt(srt)
+    assert(vtt.contains("Hi, there"), "a comma in the text is not a timestamp")
+    assert(vtt.contains("\n1\n00:00:01.000"), "the identifier line is untouched")
+    assert(vtt.contains("\n2\n00:00:02.000"), "for every cue")
+}
+
+#[test]
+fn a_dotted_timestamp_is_left_alone() {
+    let vtt = srt_to_vtt("1\n00:00:01.000 --> 00:00:02.000\nHi\n")
+    assert(
+        vtt == "WEBVTT\n\n1\n00:00:01.000 --> 00:00:02.000\nHi\n",
+        "an already-dotted file only gains the header",
+    )
+}
+
+#[test]
+fn a_multibyte_cue_survives_the_conversion() {
+    let vtt = srt_to_vtt("1\n00:00:01,000 --> 00:00:02,000\n日本語 — héllo\n")
+    assert(vtt.contains("日本語 — héllo"), "non-ASCII text is copied intact")
+}

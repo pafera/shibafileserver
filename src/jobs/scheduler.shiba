@@ -1,0 +1,959 @@
+//! The 60 s background tick: the trash purge and the abandoned-file sweeps.
+//!
+//! There is no async runtime here, so the loop is a thread that sleeps: a tick
+//! that overruns its period is SKIPPED, never repaid. PaferaFileServer gets the
+//! same behaviour from `MissedTickBehavior::Delay`, and for the same reason — a
+//! machine that has just been busy for five minutes must not immediately run
+//! five passes back to back.
+//!
+//! Every sweep is gated on the oldest entry that may exist rather than on a
+//! dirty flag a sweep re-arms: with a thirty-day retention a flag is always
+//! armed, and the whole served tree was then walked every minute. The gate is a
+//! deletion TIME, so a changed retention applies without a walk.
+use std::sync::Arc
+use std::sync::Mutex
+use std::sync::atomic::AtomicI64
+use std::thread
+use std::time::DateTime
+use std::time::Duration
+
+use pkg::config::load::StaticConfig
+use pkg::fsops::resolve
+use pkg::fsops::trash
+use pkg::fsops::trash::TrashKind
+use pkg::fsops::upload
+use pkg::httpcore::app::Context
+use pkg::media::thumbcache
+use pkg::sys::fs
+use pkg::sys::time
+use pkg::util::log
+
+/// How often the tick fires.
+pub const TICK: Duration = Duration::from_secs(60)
+
+/// Seconds in a day.
+const SECONDS_PER_DAY: i64 = 86_400
+
+/// Local hour the daily trash purge window opens.
+const PURGE_HOUR: i64 = 2
+
+/// Most the age purge's notion of "now" may advance per run.
+const MAX_PURGE_ADVANCE_SECS: i64 = 2 * SECONDS_PER_DAY
+
+/// How often the trash is measured against `trashmaxbytes`.
+const CAP_CHECK_SECS: i64 = 3_600
+
+/// How long an untouched `.shiba-part` file is kept. Measured from its mtime,
+/// which every appended slice restamps, so a slow or paused upload survives.
+const UPLOAD_PART_RETENTION_HOURS: i64 = 24
+
+/// How long an untouched `.shiba-extract-*` directory is kept.
+const EXTRACT_STAGING_RETENTION_HOURS: i64 = 24
+
+/// How long an untouched `.shiba-rename-*`/`.shiba-overwrite-*` sibling is
+/// kept. Short, because such a name lives for the duration of one request.
+const TEMP_SIBLING_RETENTION_HOURS: i64 = 6
+
+/// "No entry", as the gates spell it.
+const NONE: i64 = 9_223_372_036_854_775_807
+
+/// When the next purge window opens; 0 until the first tick computes it.
+static TRASH_NEXT_WINDOW: AtomicI64 = AtomicI64::new(0)
+
+/// The "now" the previous age-purge run used; 0 before the first.
+static LAST_PURGE_NOW: Mutex<i64> = Mutex::new(0)
+
+/// Earliest time the next byte-cap walk may run; 0 = now.
+static CAP_NEXT_WALK: AtomicI64 = AtomicI64::new(0)
+
+/// mtime of the oldest extraction staging directory that may exist; `i64::MAX` = none.
+static EXTRACT_STAGING_OLDEST: AtomicI64 = AtomicI64::new(i64::MAX)
+
+/// mtime of the oldest temporary sibling that may exist; `i64::MAX` = none.
+static TEMP_SIBLING_OLDEST: AtomicI64 = AtomicI64::new(i64::MAX)
+
+/// Starts the tick thread. It outlives every request and never returns.
+pub fn spawn(context: Arc<Context>) {
+    let _ = thread::spawn(
+        move fn() -> () {
+            loop {
+                thread::sleep(TICK)
+                tick(context.get(), time::now_unix())
+            }
+        },
+    )
+}
+
+/// One tick: every scheduled sweep, in order.
+///
+/// Sequential on purpose. One slow sweep delays the rest of this tick, and the
+/// alternative — a thread per sweep — would let two walks of the same tree race
+/// each other.
+pub fn tick(context: &Context, now: i64) {
+    let config = context.config()
+    let serverroot = config.serverroot.clone()
+    let (retention_days, keepversions) = retention(&config)
+    let trashmaxbytes = config.number("trashmaxbytes", 0)
+    pkg::tasks::run_due(context, now)
+    run_trash_purge(&serverroot, now, retention_days, keepversions, trashmaxbytes)
+    run_upload_part_sweep(&serverroot, now)
+    run_extract_staging_sweep(&serverroot, now)
+    run_temp_sibling_sweep(&serverroot, now)
+    // The orphan sweep in `thumbcache::clean_thumbnails_for_dir` only reclaims a
+    // thumbnail once its SOURCE is gone, which leaves the cache unbounded for
+    // the case that matters — a large library whose files all still exist.
+    run_thumbnail_prune(
+        &config.thumbdir,
+        config.number("maxthumbnailbytes", thumbcache::DEFAULT_MAX_THUMBNAIL_BYTES as i64),
+    )
+    // An expired share link is already refused at use; this is what stops a
+    // file of dead capabilities from growing forever.
+    let _ = pkg::features::shares::purge_expired(now)
+}
+
+// =====================================================================
+// The gates, and the pure decisions they feed.
+/// Records that a temporary sibling may exist from now.
+pub fn mark_temp_siblings_dirty(now: i64) {
+    let _ = TEMP_SIBLING_OLDEST.fetch_min(now)
+}
+
+/// Records that an extraction staging directory may exist from now.
+pub fn mark_extract_staging_dirty(now: i64) {
+    let _ = EXTRACT_STAGING_OLDEST.fetch_min(now)
+}
+
+/// True iff a `.deleted` entry trashed at `deleted_at_secs` should be removed.
+///
+/// `retention_days <= 0` disables the purge entirely. Otherwise the entry must
+/// be STRICTLY older than the cutoff: an entry exactly at it is kept, which is
+/// the boundary PaferaFileServer's own table pins.
+pub fn should_purge(deleted_at_secs: i64, now_secs: i64, retention_days: i64) -> bool {
+    if retention_days <= 0 {
+        return false
+    }
+    deleted_at_secs < now_secs - retention_days.saturating_mul(SECONDS_PER_DAY)
+}
+
+/// The "now" an age-purge run measures against.
+///
+/// Age is wall-clock, so a clock set forward by a year would purge every entry
+/// at once, irreversibly. Clamped to the previous run's value plus two days:
+/// runs are daily, so a sane clock is never held back, while a jumped one ages
+/// the trash at most two days per run. Monotonic time was rejected because it
+/// pauses during sleep, so every wake would read as a jump.
+pub fn clamped_purge_now(now: i64, last: i64) -> i64 {
+    if last == 0 {
+        return now
+    }
+    let limit = last.saturating_add(MAX_PURGE_ADVANCE_SECS)
+    if now < limit {
+        return now
+    }
+    limit
+}
+
+/// Unix time of the first `hour`:00 local strictly after `now`.
+pub fn next_window_after(now: i64, hour: i64) -> i64 {
+    let local = DateTime::from_system_time_local(time::from_unix(now))
+    let offset = local.offset_seconds() as i64
+    let local_secs = now + offset
+    let mut day_start = local_secs - local_secs % SECONDS_PER_DAY
+    if local_secs % SECONDS_PER_DAY < 0 {
+        day_start -= SECONDS_PER_DAY
+    }
+    let mut candidate = day_start + hour * 3_600 - offset
+    while candidate <= now {
+        candidate += SECONDS_PER_DAY
+    }
+    candidate
+}
+
+// =====================================================================
+// Walking
+/// One entry a sweep may care about.
+pub struct WalkEntry {
+    /// Absolute path.
+    pub path: String
+    /// The last component.
+    pub name: String
+    /// Whether it is a directory, without following a symlink.
+    pub is_dir: bool
+    /// Modification time, unix seconds.
+    pub mtime: i64
+}
+
+/// True for a name a sweep owns: a trash entry or a staging file, none of which
+/// is ever descended into.
+///
+/// A `.deleted` directory is removed whole, so walking into it would report its
+/// children as separate candidates and then count their removal as a failure.
+fn is_sweep_target(name: &str) -> bool {
+    let lowered = name.to_ascii_lowercase()
+    if lowered.ends_with(".deleted") {
+        return true
+    }
+    if lowered.ends_with(".shiba-part") {
+        return true
+    }
+    if lowered.starts_with(".shiba-extract-") {
+        return true
+    }
+    if lowered.starts_with(".shiba-rename-") {
+        return true
+    }
+    if lowered.starts_with(".shiba-overwrite-") {
+        return true
+    }
+    false
+}
+
+/// Every entry under `root`, iteratively, never following a symlink and never
+/// descending into a sweep's own target.
+///
+/// Deliberately NOT pruned by `.shibapolicy`: that rule stops a *request*
+/// enumerating a hidden subtree, and these walks answer none. Retention is the
+/// operator's server-wide policy, and pruning a hidden or read-only subtree
+/// would let trash and abandoned parts inside it hold disk forever.
+pub fn walk(root: &str) -> Vec<WalkEntry> {
+    let mut out: Vec<WalkEntry> = Vec::new()
+    let mut pending: Vec<String> = Vec::new()
+    pending.push(root.to_string())
+    while pending.len() > 0 {
+        let Some(current) = pending.pop() else {
+            break
+        }
+        let Ok(entries) = fs::read_dir(&current) else {
+            continue
+        }
+        for entry in &entries {
+            let Ok(name) = String::from_utf8(entry.name.clone()) else {
+                continue
+            }
+            let path = resolve::join(&current, &name)
+            let Ok(meta) = fs::lstat(&path) else {
+                continue
+            }
+            let is_dir = meta.is_dir()
+            let descend = is_dir && !is_sweep_target(&name)
+            out.push(
+                WalkEntry {
+                    path: path.clone(),
+                    name,
+                    is_dir,
+                    mtime: fs::mtime_secs(&meta),
+                },
+            )
+            if descend {
+                pending.push(path)
+            }
+        }
+    }
+    out
+}
+
+/// Removes one entry: a directory whole, a file on its own.
+fn remove_entry(entry: &WalkEntry) -> Result<(), std::io::Error> {
+    if entry.is_dir {
+        return fs::remove_tree(&entry.path)
+    }
+    fs::unlink(&entry.path)
+}
+
+// =====================================================================
+// Trash purge
+/// What one age-purge pass did.
+pub struct PurgeStats {
+    /// `.deleted` entries permanently removed.
+    pub removed: usize
+    /// Removals that failed, each also logged.
+    pub errors: usize
+    /// Entries seen and deliberately kept.
+    pub remaining: usize
+    /// Deletion time of the oldest entry left in place, or [`NONE`].
+    pub oldest_remaining: i64
+}
+
+/// Permanently removes `.deleted` entries older than `retention_days`.
+///
+/// Only a name whose final component ends in `.deleted` is ever a candidate: a
+/// file literally named `release.deleted.txt` is not matched.
+pub fn purge_trash(serverroot: &str, retention_days: i64, now: i64) -> PurgeStats {
+    let mut stats = PurgeStats {
+        removed: 0,
+        errors: 0,
+        remaining: 0,
+        oldest_remaining: NONE,
+    }
+    if retention_days <= 0 || serverroot.is_empty() {
+        return stats
+    }
+    let root = resolve::display_root(serverroot)
+    for entry in walk(&root) {
+        if !entry.name.ends_with(".deleted") {
+            continue
+        }
+        let deleted_at = deletion_time(&entry.path, &root, now)
+        if !should_purge(deleted_at, now, retention_days) {
+            stats.remaining += 1
+            if deleted_at < stats.oldest_remaining {
+                stats.oldest_remaining = deleted_at
+            }
+            continue
+        }
+        match remove_entry(&entry) {
+            Ok(_) => {
+                trash::forget(&entry.path, &root)
+                stats.removed += 1
+            }
+            Err(why) => {
+                stats.errors += 1
+                // A failed removal still holds the gate where it was, so the
+                // next window retries it rather than forgetting it exists.
+                if deleted_at < stats.oldest_remaining {
+                    stats.oldest_remaining = deleted_at
+                }
+                log::write_line(
+                    &format("!!! Trash purge could not remove {}: {}", entry.path, why.message()),
+                )
+            }
+        }
+    }
+    stats
+}
+
+/// When `path` was trashed.
+///
+/// The manifest first, because it records the moment of the rename. A path with
+/// no record falls back to "now", which KEEPS it: `rename` preserves mtime, so
+/// a photo from 2020 trashed today carries a 2020 mtime and using it would
+/// purge the entry the moment it arrived. PaferaFileServer can fall back to the
+/// inode's ctime for this; `Metadata` exposes no ctime, so the fail-safe
+/// direction is the only one left.
+fn deletion_time(path: &str, root: &str, now: i64) -> i64 {
+    match trash::lookup(path, root) {
+        Some(record) => record.deleted
+        None => now
+    }
+}
+
+/// Runs the age purge when its daily window is open and something may be due.
+fn run_age_purge(serverroot: &str, now: i64, retention_days: i64) {
+    if retention_days <= 0 {
+        return
+    }
+    let purge_now = {
+        let mut last = LAST_PURGE_NOW.lock()
+        let clamped = clamped_purge_now(now, *last)
+        *last = clamped
+        clamped
+    }
+    let mut window = TRASH_NEXT_WINDOW.load()
+    if window == 0 {
+        let first = next_window_after(now, PURGE_HOUR)
+        window = match TRASH_NEXT_WINDOW.compare_exchange(0, first) {
+            Ok(_) => first
+            Err(current) => current
+        }
+    }
+    if now < window {
+        return
+    }
+    // The window advances the moment it opens, so a walk that fails is retried
+    // tomorrow rather than every minute.
+    TRASH_NEXT_WINDOW.store(next_window_after(now, PURGE_HOUR))
+    // The gate is the oldest deletion the manifest remembers. A soft delete
+    // arms it by recording itself, and a purge disarms it by forgetting what
+    // it removed — so there is no flag to keep in step with either.
+    let Some(oldest) = trash::oldest_deleted() else {
+        return
+    }
+    if !should_purge(oldest, purge_now, retention_days) {
+        return
+    }
+    let stats = purge_trash(serverroot, retention_days, purge_now)
+    if stats.removed > 0 {
+        log::write_line(
+            &format(
+                "Trash purge: permanently removed {} soft-deleted entr{} older than {retention_days} day(s){}",
+                stats.removed,
+                if stats.removed == 1 {
+                    "y"
+                } else {
+                    "ies"
+                },
+                if stats.errors > 0 {
+                    format(" ({} failed)", stats.errors)
+                } else {
+                    String::new()
+                },
+            ),
+        )
+    }
+}
+
+// =====================================================================
+// Version cap and byte cap
+/// What one byte-cap pass did.
+pub struct SizeStats {
+    /// Root-relative paths removed, oldest first.
+    pub removed: Vec<String>
+    /// Removals that failed.
+    pub errors: usize
+    /// What the trash occupies now.
+    pub total: u64
+}
+
+/// Permanently removes the oldest `.deleted` entries until the trash fits in
+/// `maxbytes`.
+///
+/// No minimum age, unlike a disk-pressure purge: this is a budget the operator
+/// chose, and when one delete exceeds it, that delete's own bytes are what put
+/// the trash over — sparing it would mean the cap never holds.
+pub fn purge_for_size(serverroot: &str, maxbytes: i64, now: i64) -> SizeStats {
+    let mut stats = SizeStats {
+        removed: Vec::new(),
+        errors: 0,
+        total: 0,
+    }
+    if maxbytes <= 0 || serverroot.is_empty() {
+        return stats
+    }
+    let root = resolve::display_root(serverroot)
+    let mut candidates: Vec<(i64, String, bool, u64)> = Vec::new()
+    let mut total: u64 = 0
+    for entry in walk(&root) {
+        if !entry.name.ends_with(".deleted") {
+            continue
+        }
+        let bytes = if entry.is_dir {
+            subtree_bytes(&entry.path)
+        } else {
+            match fs::lstat(&entry.path) {
+                Ok(meta) => meta.len()
+                Err(_) => 0
+            }
+        }
+        total += bytes
+        candidates.push(
+            (deletion_time(&entry.path, &root, now), entry.path.clone(), entry.is_dir, bytes),
+        )
+    }
+    // Oldest first. An entry with no recorded time sorted last would be kept,
+    // which is the direction the age purge errs in too.
+    candidates.sort_by(fn(a, b) { a.0.cmp(&b.0) })
+    let mut index = 0
+    while index < candidates.len() && total > maxbytes as u64 {
+        let candidate = &candidates[index]
+        let entry = WalkEntry {
+            path: candidate.1.clone(),
+            name: String::new(),
+            is_dir: candidate.2,
+            mtime: candidate.0,
+        }
+        match remove_entry(&entry) {
+            Ok(_) => {
+                trash::forget(&entry.path, &root)
+                total -= candidate.3
+                let shown = resolve::display_path(&root, &entry.path)
+                stats.removed.push(shown)
+            }
+            Err(why) => {
+                stats.errors += 1
+                log::write_line(
+                    &format("!!! Trash byte cap could not remove {}: {}", entry.path, why.message()),
+                )
+            }
+        }
+        index += 1
+    }
+    stats.total = total
+    stats
+}
+
+/// Bytes in `path`'s subtree, files only, symlinks not followed.
+fn subtree_bytes(path: &str) -> u64 {
+    let mut total: u64 = 0
+    let mut pending: Vec<String> = Vec::new()
+    pending.push(path.to_string())
+    while pending.len() > 0 {
+        let Some(current) = pending.pop() else {
+            break
+        }
+        let Ok(entries) = fs::read_dir(&current) else {
+            continue
+        }
+        for entry in &entries {
+            let Ok(name) = String::from_utf8(entry.name.clone()) else {
+                continue
+            }
+            let child = resolve::join(&current, &name)
+            let Ok(meta) = fs::lstat(&child) else {
+                continue
+            }
+            if meta.is_dir() {
+                pending.push(child)
+            } else if meta.is_file() {
+                total += meta.len()
+            }
+        }
+    }
+    total
+}
+
+/// The trash settings: days to keep a deletion, versions to keep per file.
+///
+/// Read from the resolved fields: a value from the command line is not in the
+/// config document.
+fn retention(config: &StaticConfig) -> (i64, i64) {
+    (config.trashretentiondays, config.keepversions)
+}
+
+/// Removes overwrite-backup versions beyond `keepversions` per original path.
+///
+/// Grouped from the manifest's own `Overwritten` records rather than by walking
+/// the tree: the manifest already knows which entries are versions and of what.
+/// A record whose file is gone is forgotten first, so a stale record cannot
+/// hold a slot a real version needs.
+pub fn purge_excess_versions(serverroot: &str, keepversions: i64) -> usize {
+    if keepversions <= 0 || serverroot.is_empty() {
+        return 0
+    }
+    let root = resolve::display_root(serverroot)
+    let mut versions: Vec<(String, String, u64)> = Vec::new()
+    for (key, record) in trash::records() {
+        if record.kind != TrashKind::Overwritten {
+            continue
+        }
+        versions.push((record.original.clone(), key, record.seq))
+    }
+    versions.sort_by(
+        fn(a, b) {
+            let by_original = a.0.cmp(&b.0)
+            if by_original != std::cmp::Ordering::Equal {
+                return by_original
+            }
+            a.2.cmp(&b.2)
+        },
+    )
+    let mut removed = 0
+    let mut index = versions.len()
+    let mut kept_in_group: i64 = 0
+    let mut previous = String::new()
+    while index > 0 {
+        index -= 1
+        let entry = &versions[index]
+        if entry.0 != previous {
+            previous = entry.0.clone()
+            kept_in_group = 0
+        }
+        kept_in_group += 1
+        if kept_in_group <= keepversions {
+            continue
+        }
+        let path = trash::absolute_of(&entry.1, &root)
+        match fs::lstat(&path) {
+            Ok(meta) => {
+                let target = WalkEntry {
+                    path: path.clone(),
+                    name: String::new(),
+                    is_dir: meta.is_dir(),
+                    mtime: 0,
+                }
+                if let Ok(_) = remove_entry(&target) {
+                    trash::forget(&path, &root)
+                    removed += 1
+                }
+            }
+            // Not there: forget it, so it stops counting toward the cap.
+            Err(_) => trash::forget(&path, &root)
+        }
+    }
+    removed
+}
+
+/// Runs the version cap, the hourly byte cap, and the daily age purge.
+fn run_trash_purge(
+    serverroot: &str,
+    now: i64,
+    retention_days: i64,
+    keepversions: i64,
+    trashmaxbytes: i64,
+) {
+    let removed_versions = purge_excess_versions(serverroot, keepversions)
+    if removed_versions > 0 {
+        log::write_line(
+            &format(
+                "Trash version cap: removed {removed_versions} overwrite backup(s) beyond {keepversions} per file",
+            ),
+        )
+    }
+    if trashmaxbytes > 0 {
+        let due = now >= CAP_NEXT_WALK.load()
+        if due {
+            CAP_NEXT_WALK.store(now + CAP_CHECK_SECS)
+            let stats = purge_for_size(serverroot, trashmaxbytes, now)
+            if !stats.removed.is_empty() {
+                log::write_line(
+                    &format(
+                        "Trash byte cap: permanently removed {} oldest entr{} to stay under {trashmaxbytes} bytes: {}",
+                        stats.removed.len(),
+                        if stats.removed.len() == 1 {
+                            "y"
+                        } else {
+                            "ies"
+                        },
+                        stats.removed.join(", "),
+                    ),
+                )
+            }
+        }
+    }
+    run_age_purge(serverroot, now, retention_days)
+}
+
+// =====================================================================
+// The abandoned-file sweeps
+/// Removes `.shiba-part` staging files untouched for longer than the window.
+fn run_upload_part_sweep(serverroot: &str, now: i64) {
+    if serverroot.is_empty() {
+        return
+    }
+    // Armed by `upload::staging_path`, which is the only place a part is named.
+    let gate = upload::parts_oldest()
+    if gate == 0 || !should_purge(gate, now, UPLOAD_PART_RETENTION_HOURS) {
+        return
+    }
+    let removed = upload::sweep_parts(
+        serverroot,
+        u64::saturating_from(now),
+        (UPLOAD_PART_RETENTION_HOURS * 3_600) as u64,
+    )
+    if removed > 0 {
+        log::write_line(&format("Upload staging sweep: removed {removed} abandoned part(s)"))
+    }
+}
+
+/// Removes `.shiba-extract-*` directories untouched past the window.
+fn run_extract_staging_sweep(serverroot: &str, now: i64) {
+    if serverroot.is_empty() {
+        return
+    }
+    let gate = EXTRACT_STAGING_OLDEST.load()
+    if gate == i64::MAX || !should_purge(gate, now, EXTRACT_STAGING_RETENTION_HOURS) {
+        return
+    }
+    let removed = sweep_matching(
+        serverroot,
+        EXTRACT_STAGING_RETENTION_HOURS,
+        now,
+        fn(name) { name.to_ascii_lowercase().starts_with(".shiba-extract-") },
+        fn(_name) { false },
+    )
+    EXTRACT_STAGING_OLDEST.store(now)
+    if removed > 0 {
+        log::write_line(&format("Extract staging sweep: removed {removed} abandoned director(ies)"))
+    }
+}
+
+/// Evicts cached thumbnails until the cache fits its byte budget.
+///
+/// Gated by the same dirty-flag pattern as the trash purge, so a server whose
+/// gallery nobody opened never pays for the walk. A negative key is a
+/// misconfiguration, not "unlimited" — fall back to the default rather than
+/// silently uncapping. Exactly zero is the documented opt-out.
+fn run_thumbnail_prune(thumbdir: &str, configured: i64) {
+    if !thumbcache::take_dirty() {
+        return
+    }
+    let mut maxbytes: u64 = 0
+    if configured == 0 {
+        maxbytes = 0
+    } else if configured > 0 {
+        maxbytes = configured as u64
+    } else {
+        maxbytes = thumbcache::DEFAULT_MAX_THUMBNAIL_BYTES
+    }
+    if maxbytes == 0 || thumbdir.is_empty() {
+        return
+    }
+    let stats = thumbcache::prune_thumbnail_cache(thumbdir, maxbytes)
+    if stats.removed > 0 {
+        log::write_line(
+            &format(
+                "Thumbnail cache: evicted {} thumbnail(s) ({} bytes) to stay under {maxbytes} bytes",
+                stats.removed,
+                stats.reclaimed,
+            ),
+        )
+    }
+}
+
+/// Removes `.shiba-rename-*` and `.shiba-overwrite-*` siblings.
+///
+/// Such a name lives for the duration of one request, so one still on disk
+/// means the operation failed AND its rollback failed. Nothing else ever
+/// collects them: the name matches the reserved set, so every listing, search
+/// and walk hides it, and it would be invisible forever.
+fn run_temp_sibling_sweep(serverroot: &str, now: i64) {
+    if serverroot.is_empty() {
+        return
+    }
+    let gate = TEMP_SIBLING_OLDEST.load()
+    if gate == i64::MAX || !should_purge(gate, now, TEMP_SIBLING_RETENTION_HOURS) {
+        return
+    }
+    let removed = sweep_matching(
+        serverroot,
+        TEMP_SIBLING_RETENTION_HOURS,
+        now,
+        fn(name) {
+            let lowered = name.to_ascii_lowercase()
+            lowered.starts_with(".shiba-rename-") || lowered.starts_with(".shiba-overwrite-")
+        },
+        fn(_name) { false },
+    )
+    TEMP_SIBLING_OLDEST.store(now)
+    if removed > 0 {
+        log::write_line(
+            &format("Temp sibling sweep: removed {removed} abandoned temporary file(s)"),
+        )
+    }
+}
+
+/// Removes every entry under `root` whose name matches `wanted` and whose mtime
+/// is older than `retention_hours`.
+///
+/// The second predicate is `is_dir_only`: a sweep that owns directories passes
+/// one that rejects files, so a stray file with a staging name is left for the
+/// operator rather than deleted by a sweep that did not expect it.
+fn sweep_matching(
+    serverroot: &str,
+    retention_hours: i64,
+    now: i64,
+    wanted: fn(&str) -> bool,
+    is_dir_only: fn(&str) -> bool,
+) -> usize {
+    if retention_hours <= 0 {
+        return 0
+    }
+    let root = resolve::display_root(serverroot)
+    let cutoff = now - retention_hours * 3_600
+    let mut removed = 0
+    for entry in walk(&root) {
+        if !wanted(&entry.name) {
+            continue
+        }
+        if is_dir_only(&entry.name) && !entry.is_dir {
+            continue
+        }
+        // An unreadable mtime errs toward keeping, exactly as the trash sweep
+        // does.
+        if entry.mtime >= cutoff {
+            continue
+        }
+        match remove_entry(&entry) {
+            Ok(_) => removed += 1
+            Err(why) => {
+                log::write_line(
+                    &format("!!! Sweep could not remove {}: {}", entry.path, why.message()),
+                )
+            }
+        }
+    }
+    removed
+}
+
+/// Forgets every gate and window. For a unit table that must start from a known
+/// state.
+pub fn reset_for_test() {
+    TRASH_NEXT_WINDOW.store(0)
+    *LAST_PURGE_NOW.lock() = 0
+    CAP_NEXT_WALK.store(0)
+    EXTRACT_STAGING_OLDEST.store(i64::MAX)
+    TEMP_SIBLING_OLDEST.store(i64::MAX)
+}
+
+#[test]
+fn the_age_test_keeps_the_boundary_and_honours_zero() {
+    let now = 1_700_000_000
+    let day = 86_400
+    assert(should_purge(now - 31 * day, now, 30), "older than retention goes")
+    assert(!should_purge(now - 29 * day, now, 30), "newer stays")
+    assert(!should_purge(now - 30 * day, now, 30), "exactly at the cutoff stays")
+    assert(!should_purge(now - 400 * day, now, 0), "0 disables the purge")
+    assert(!should_purge(now - 400 * day, now, -5), "a negative is not unlimited")
+}
+
+#[test]
+fn a_forward_clock_jump_cannot_mass_purge() {
+    let last = 1_700_000_000
+    let year = 365 * 86_400
+    assert(clamped_purge_now(last + 60, last) == last + 60, "a sane clock is not held back")
+    assert(
+        clamped_purge_now(last + year, last) == last + 2 * 86_400,
+        "a jumped clock advances at most two days",
+    )
+    assert(clamped_purge_now(500, 0) == 500, "the first run is not clamped")
+}
+
+#[test]
+fn the_window_opens_at_the_local_hour_and_never_in_the_past() {
+    let now = 1_700_000_000
+    let window = next_window_after(now, PURGE_HOUR)
+    assert(window > now, "the window is in the future")
+    assert(window - now <= 86_400, "and within a day")
+    let local = DateTime::from_system_time_local(time::from_unix(window))
+    assert(local.hour() as i64 == PURGE_HOUR, "at the configured local hour")
+    assert(local.minute() == 0 && local.second() == 0, "on the hour")
+}
+
+#[test]
+fn a_trash_entry_older_than_retention_is_removed_and_a_live_file_is_not() {
+    reset_for_test()
+    let base = format("{}", std::fs::TempDir::with_prefix("sfs-jobs-purge-").unwrap().keep())
+    // Canonicalized AFTER the directory exists: `display_root` cannot resolve a
+    // path that is not there yet, and on macOS the temp dir is reached through
+    // a symlink, so the two spellings would not share a prefix.
+    let root = resolve::display_root(&base)
+    let trashed = format("{root}/notes.txt.deleted")
+    let live = format("{root}/keep.txt")
+    assert(fs::write_file(&trashed, b"gone", 420).is_ok(), "a trashed file")
+    assert(fs::write_file(&live, b"here", 420).is_ok(), "a live file")
+    let now = time::now_unix()
+    trash::record_delete(
+        &trashed,
+        &format("{root}/notes.txt"),
+        now,
+        4,
+        "shared",
+        &root,
+        TrashKind::Deletion,
+    )
+    // Ten days later, with a thirty-day retention, nothing is due.
+    let young = purge_trash(&root, 30, now + 10 * 86_400)
+    assert(young.removed == 0, "a young entry is kept")
+    assert(young.remaining == 1, "and counted as remaining")
+    // Forty days later it is.
+    let old = purge_trash(&root, 30, now + 40 * 86_400)
+    assert(old.removed == 1, "the old entry goes")
+    assert(!fs::exists(&trashed), "and is gone from disk")
+    assert(fs::exists(&live), "a live file is never a candidate")
+    let _ = fs::remove_tree(&root)
+}
+
+#[test]
+fn a_suffix_only_match_is_the_rule() {
+    reset_for_test()
+    let base = format("{}", std::fs::TempDir::with_prefix("sfs-jobs-suffix-").unwrap().keep())
+    let root = resolve::display_root(&base)
+    let decoy = format("{root}/release.deleted.txt")
+    assert(fs::write_file(&decoy, b"x", 420).is_ok(), "a decoy")
+    let now = time::now_unix()
+    let stats = purge_trash(&root, 1, now + 400 * 86_400)
+    assert(stats.removed == 0, "a name that only contains .deleted is not trash")
+    assert(fs::exists(&decoy), "and it survives")
+    let _ = fs::remove_tree(&root)
+}
+
+#[test]
+fn the_byte_cap_removes_the_oldest_first() {
+    reset_for_test()
+    let base = format("{}", std::fs::TempDir::with_prefix("sfs-jobs-cap-").unwrap().keep())
+    let root = resolve::display_root(&base)
+    let now = time::now_unix()
+    for index in 0..3 {
+        let name = format("{root}/f{index}.deleted")
+        let mut bytes: Vec<u8> = Vec::new()
+        for written in 0..100 {
+            bytes.push(65)
+        }
+        assert(fs::write_file(&name, &bytes, 420).is_ok(), "a 100-byte entry")
+        // A distinct second each: the cap removes the OLDEST first, and three
+        // records written inside one second have no order to test.
+        if index > 0 {
+            thread::sleep(Duration::from_secs(1))
+        }
+        trash::record_delete(
+            &name,
+            &format("{root}/f{index}"),
+            now,
+            100,
+            "shared",
+            &root,
+            TrashKind::Deletion,
+        )
+    }
+    let stats = purge_for_size(&root, 250, now + 10)
+    assert(stats.removed.len() == 1, "one entry frees the budget")
+    assert(!fs::exists(&format("{root}/f0.deleted")), "the oldest went first")
+    assert(fs::exists(&format("{root}/f1.deleted")), "the next stays")
+    assert(fs::exists(&format("{root}/f2.deleted")), "and the newest stays")
+    let none = purge_for_size(&root, 0, now + 10)
+    assert(none.removed.is_empty(), "a cap of 0 is off")
+    let _ = fs::remove_tree(&root)
+}
+
+#[test]
+fn the_temp_sibling_sweep_leaves_a_young_one_alone() {
+    reset_for_test()
+    let base = format("{}", std::fs::TempDir::with_prefix("sfs-jobs-temp-").unwrap().keep())
+    let root = resolve::display_root(&base)
+    let stale = format("{root}/.shiba-rename-abc")
+    assert(fs::write_file(&stale, b"x", 420).is_ok(), "a stale temp sibling")
+    let now = time::now_unix()
+    let kept = sweep_matching(
+        &root,
+        TEMP_SIBLING_RETENTION_HOURS,
+        now,
+        fn(name) { name.to_ascii_lowercase().starts_with(".shiba-rename-") },
+        fn(_name) { false },
+    )
+    assert(kept == 0, "a fresh one is kept")
+    let removed = sweep_matching(
+        &root,
+        TEMP_SIBLING_RETENTION_HOURS,
+        now + 7 * 3_600,
+        fn(name) { name.to_ascii_lowercase().starts_with(".shiba-rename-") },
+        fn(_name) { false },
+    )
+    assert(removed == 1, "seven hours later it is not")
+    assert(!fs::exists(&stale), "and it is gone")
+    let _ = fs::remove_tree(&root)
+}
+
+#[test]
+fn a_deleted_directory_is_removed_whole_and_not_descended_into() {
+    reset_for_test()
+    let base = format("{}", std::fs::TempDir::with_prefix("sfs-jobs-dir-").unwrap().keep())
+    let root = resolve::display_root(&base)
+    let folder = format("{root}/photos.deleted")
+    let _ = fs::mkdir_all(&folder)
+    assert(
+        fs::write_file(&format("{folder}/a.jpg"), b"x", 420).is_ok(),
+        "a child inside the trashed folder",
+    )
+    let now = time::now_unix()
+    trash::record_delete(
+        &folder,
+        &format("{root}/photos"),
+        now,
+        0,
+        "shared",
+        &root,
+        TrashKind::Deletion,
+    )
+    let stats = purge_trash(&root, 30, now + 40 * 86_400)
+    assert(stats.removed == 1, "one entry, not two: the child is not separately counted")
+    assert(!fs::exists(&folder), "the folder is gone")
+    let _ = fs::remove_tree(&root)
+}
+
+#[test]
+fn the_trash_settings_are_the_resolved_ones() {
+    let mut config = StaticConfig::bare("/srv")
+    assert(retention(&config) == (30, 10), "the documented defaults")
+    config.trashretentiondays = 0
+    config.keepversions = 3
+    assert(retention(&config) == (0, 3), "a command line value applies")
+}

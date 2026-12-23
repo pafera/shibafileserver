@@ -1,0 +1,165 @@
+//! `POST /_fileapi/runshellcommand`.
+//!
+//! The route is SHELL-tier and behind `enableshellcommand`, both enforced by
+//! the policy table; what this module adds is the word splitting, the policy in
+//! `shell::policy`, and the NDJSON narration of a child that may run for ten
+//! minutes.
+//!
+//! Every refusal is a line, never a buffered error: the client is already
+//! parsing NDJSON, and a `{` body with no `done` line is a hang for anything
+//! waiting on the terminator.
+use std::json
+use std::process::Command
+use std::time::Duration
+
+use pkg::config::load::StaticConfig
+use pkg::features::page
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::httpcore::app::Context
+use pkg::httpcore::ndjson::Emitter
+use pkg::httpcore::ndjson::stream_refusal
+use pkg::httpcore::ndjson::streaming_response
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::shell::policy
+use pkg::shell::words
+use pkg::sys::fs
+use pkg::util::error::SfsError
+use pkg::util::percent
+
+/// How long a command may run before its whole process group is killed.
+///
+/// Ten minutes rather than a tighter bound because the feature exists for
+/// `rsync` and `ssh`, and a first sync of a large tree legitimately takes that
+/// long. A caller who wanted a shorter one would have to be given a parameter
+/// nobody has asked for.
+const SHELL_COMMAND_TIMEOUT_SECS: u64 = 600
+
+/// A text field from the body, or the empty string.
+fn text_of(body: &json::Value, key: &str) -> String {
+    let Some(value) = body.get(key) else {
+        return String::new()
+    }
+    match value.as_str() {
+        Some(text) => text.to_string()
+        None => String::new()
+    }
+}
+
+/// `POST /_fileapi/runshellcommand`: run one command in one folder, narrating
+/// its output.
+pub fn runshellcommand(context: &Context, request: &mut Request) -> Response {
+    // The body is read before the stream exists: a request whose body cannot be
+    // parsed is still answered as one refusal line rather than a buffered error,
+    // because the client is already reading NDJSON.
+    let body = request.read_json_default().map_err(
+        fn(why) { stream_refusal(context, &why.message) },
+    )?
+    let folder = text_of(&body, "folder")
+    let command = text_of(&body, "command")
+    let config = context.config()
+    let principal = request.principal.clone()
+    let serverroot = page::served_root(context, request)
+    let confined = principal.is_confined(&context.serverroot())
+    let audience = principal.audience()
+    let work = move fn(emitter: Emitter) {
+        run(&emitter, &config, &serverroot, audience, confined, &folder, &command)
+    }
+    streaming_response(context, Box::new(work))
+}
+
+/// The work, on its own thread.
+///
+/// Every early return ends with a `done` line: a stream that stops without one
+/// is indistinguishable from a hang on the client side.
+fn run(
+    emitter: &Emitter,
+    config: &StaticConfig,
+    serverroot: &str,
+    audience: Audience,
+    confined: bool,
+    folder: &str,
+    command: &str,
+) {
+    if folder.is_empty() || command.is_empty() {
+        emitter.err("Missing params")
+        emitter.done(-1)
+        return
+    }
+    let Ok(decoded) = percent::decode(folder) else {
+        emitter.err("Invalid path encoding for folder")
+        emitter.done(-1)
+        return
+    }
+    let Some(fullpath) = resolve::read_with_flags(
+        serverroot,
+        &decoded,
+        config.flags,
+        audience,
+    ) else {
+        emitter.err(&format("Could not find {folder}"))
+        emitter.done(-1)
+        return
+    }
+    let is_dir = match fs::stat(&fullpath) {
+        Ok(meta) => meta.is_dir()
+        Err(_) => false
+    }
+    if !is_dir {
+        emitter.err(&format("Could not find {folder}"))
+        emitter.done(-1)
+        return
+    }
+    let parts = match words::split(command) {
+        Ok(found) => found
+        Err(why) => {
+            emitter.err(&format("Invalid command syntax: {why}"))
+            emitter.done(-1)
+            return
+        }
+    }
+    if !policy::has_program(&parts) {
+        emitter.err("Missing command")
+        emitter.done(-1)
+        return
+    }
+    if let Err(why) = policy::check_command(config, &parts, confined) {
+        emitter.err(&why)
+        emitter.done(-1)
+        return
+    }
+    emitter.info(&format("Running: {command}"))
+    let mut args: Vec<&str> = Vec::new()
+    for index in 1..parts.len() {
+        args.push(&parts[index])
+    }
+    let mut process = Command::new(&parts[0])
+    process.args(&args)
+    process.current_dir(fullpath.as_str())
+    let (code, timed_out) = emitter.run_command_bounded(
+        &parts[0],
+        &mut process,
+        Duration::from_secs(SHELL_COMMAND_TIMEOUT_SECS),
+    )
+    if timed_out {
+        emitter.err(&format("Command timed out after {SHELL_COMMAND_TIMEOUT_SECS} seconds"))
+        emitter.done(-4)
+        return
+    }
+    // A reader that left is not a failure of the command: -2 says the stream
+    // ended, not that the work did.
+    if emitter.is_closed() {
+        emitter.done(-2)
+        return
+    }
+    emitter.done(code as i64)
+}
+
+#[test]
+fn a_text_field_of_the_wrong_type_is_empty_rather_than_a_panic() {
+    let body = json::parse("{\"folder\":7,\"command\":\"ls\"}").unwrap()
+    assert(text_of(&body, "folder").is_empty(), "a number is not a path")
+    assert(text_of(&body, "command") == "ls", "and the field beside it still reads")
+    assert(text_of(&body, "missing").is_empty(), "an absent field is empty")
+}

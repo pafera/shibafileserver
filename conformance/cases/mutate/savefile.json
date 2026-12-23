@@ -1,0 +1,33 @@
+{
+  "fixture": "listing",
+  "config": {"writepassword": "w"},
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/savefile",
+      "json": {"path": "/a.txt", "content": "hello"},
+      "compare": ["status", "headers:Content-Type", "json"]
+    },
+    {"fs": "/a.txt", "compare": ["content"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/savefile",
+      "json": {"path": "/a.txt", "content": "stale", "expected_mtime": 1},
+      "compare": ["status", "json"]
+    },
+    {"fs": "/a.txt", "compare": ["content"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/savefile",
+      "json": {"path": "/b", "content": "x"},
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/savefile",
+      "json": {"path": "/nope.txt", "content": "x"},
+      "compare": ["status", "json"]
+    }
+  ]
+}

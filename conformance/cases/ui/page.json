@@ -1,0 +1,31 @@
+{
+  "fixture": "basic",
+  "config": {"searchindex": 0, "contentindex": 0},
+  "normalize": [
+    ["nonce=\"[0-9a-f]{32}\"", "nonce=\"<nonce>\""],
+    ["nonce-[0-9a-f]{32}", "nonce-<nonce>"],
+    ["name=\"csrf-token\" content=\"[0-9a-f]{64}\"", "name=\"csrf-token\" content=\"<csrf>\""],
+    ["\"mediaformats\":(\\{.*\\}|null)(?=,\"missingtools\")", "\"mediaformats\":<masked>"],
+    ["\"missingtools\":\\[[^\\]]*\\]", "\"missingtools\":<masked>"]
+  ],
+  "steps": [
+    {"method": "GET", "path": "/",
+     "compare": ["status", "headers:Content-Type,Content-Security-Policy", "body"]},
+    {"method": "GET", "path": "/b",
+     "compare": ["status", "body"]},
+    {"method": "GET", "path": "/b/",
+     "compare": ["status", "body"]},
+    {"method": "HEAD", "path": "/",
+     "compare": ["status", "headers:Content-Type"]},
+    {"method": "GET", "path": "/nope",
+     "compare": ["status", "headers:Content-Type", "body"]},
+    {"method": "GET", "path": "/%zz",
+     "compare": ["status", "body"]},
+    {"method": "GET", "path": "/%ff",
+     "compare": ["status", "body"]},
+    {"method": "POST", "path": "/",
+     "compare": ["status", "headers:Allow", "body"]},
+    {"method": "GET", "path": "/_fileapi/nope",
+     "compare": ["status", "body"]}
+  ]
+}

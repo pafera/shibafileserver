@@ -1,0 +1,597 @@
+//! The auto-sync task store: `shibafileservertasks.cfg`.
+//!
+//! The file is one JSON envelope, `{"tasks":[…],"history":[…]}`, written
+//! atomically at
+//! 0600. A task is either an rsync of one folder to a peer or a command; the
+//! 60 s tick runs the ones that are due, and a failure backs the interval off
+//! exponentially so a peer that is switched off does not get hammered.
+//!
+//! `autosyncminutes == 9999` is the "paused" sentinel, and `flags &
+//! SYNC_STARTED` means a run is in flight — both are skipped by the tick rather
+//! than by the runner.
+use std::json
+use std::sync::Mutex
+use std::time::Duration
+
+use pkg::config::paths
+use pkg::config::persist
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::httpcore::app::Context
+use pkg::peers::discovery
+use pkg::peers::rsync
+use pkg::shell::policy
+use pkg::sys::proc
+use pkg::sys::time
+
+/// The file the tasks live in, in the config directory.
+pub const TASKS_FILE: &str = "shibafileservertasks.cfg"
+
+/// Log lines a task keeps.
+pub const TASK_LOG_MAX_ENTRIES: usize = 10
+
+/// History entries kept, oldest evicted first.
+pub const HISTORY_MAX_ENTRIES: usize = 100
+
+/// The "manual only" sentinel for `autosyncminutes`.
+pub const TASK_PAUSED_SENTINEL: i64 = 9999
+
+/// A run is in flight.
+pub const SYNC_STARTED: i64 = 0x01
+
+/// The task's own ssh skips host-key checking.
+pub const DISABLE_HOST_KEY_CHECKING: i64 = 0x02
+
+/// How long one task run may take.
+pub const TASK_TIMEOUT: Duration = Duration::new(3600, 0)
+
+/// The most output kept from one run.
+const TASK_OUTPUT_MAX_BYTES: usize = 262144
+
+/// Titles whose run is in flight, so a double click cannot start two.
+static RUNNING: Mutex<Vec<String>> = Mutex::new(Vec::new())
+
+/// The empty document a missing file stands for.
+pub fn empty() -> json::Value {
+    json!({"tasks": [], "history": []})
+}
+
+/// The tasks file's path.
+pub fn file_path() -> String {
+    paths::state_path(TASKS_FILE)
+}
+
+/// Reads the document, re-adding a missing key rather than failing.
+pub fn load() -> json::Value {
+    let path = file_path()
+    let parsed = persist::load_value("tasks", &path)
+    let Some(found) = parsed.as_object() else {
+        return empty()
+    }
+    let mut document = found.clone()
+    if !document.contains_key("tasks") {
+        document.insert("tasks", json::Value::array(Vec::new()))
+    }
+    if !document.contains_key("history") {
+        document.insert("history", json::Value::array(Vec::new()))
+    }
+    json::Value::object(document)
+}
+
+/// Writes the document atomically.
+pub fn save(value: &json::Value) -> Result<(), String> {
+    let payload = persist::encode(value, true)
+    let path = file_path()
+    match paths::write_atomic(&path, payload.as_bytes()) {
+        Ok(_) => Ok(())
+        Err(why) => Err(why.message())
+    }
+}
+
+/// Claims the right to run `title`, or `false` when it is already running.
+pub fn try_start(title: &str) -> bool {
+    let mut guard = RUNNING.lock()
+    let slot = &mut *guard
+    for name in slot.iter() {
+        if name == title {
+            return false
+        }
+    }
+    slot.push(title.to_string())
+    true
+}
+
+/// Releases the claim `try_start` took.
+pub fn finish(title: &str) {
+    let mut guard = RUNNING.lock()
+    let slot = &mut *guard
+    let mut kept: Vec<String> = Vec::new()
+    for name in slot.iter() {
+        if name != title {
+            kept.push(name.clone())
+        }
+    }
+    slot.clear()
+    for name in kept {
+        slot.push(name)
+    }
+}
+
+/// A string field of a task record.
+pub fn text_of(task: &json::Value, name: &str) -> String {
+    let Some(object) = task.as_object() else {
+        return String::new()
+    }
+    match object.get(name) {
+        Some(field) => {
+            match field.as_str() {
+                Some(text) => text.to_string()
+                None => String::new()
+            }
+        }
+        None => String::new()
+    }
+}
+
+/// An integer field of a task record, or `fallback`.
+pub fn int_of(task: &json::Value, name: &str, fallback: i64) -> i64 {
+    let Some(object) = task.as_object() else {
+        return fallback
+    }
+    match object.get(name) {
+        Some(field) => {
+            field.as_i64().unwrap_or_else(fn() { fallback })
+        }
+        None => fallback
+    }
+}
+
+/// A string field of a task record held as a bare object.
+pub fn text_of_object(task: &json::Object, name: &str) -> String {
+    match task.get(name) {
+        Some(field) => {
+            match field.as_str() {
+                Some(text) => text.to_string()
+                None => String::new()
+            }
+        }
+        None => String::new()
+    }
+}
+
+/// An integer field of a task record held as a bare object.
+pub fn int_of_object(task: &json::Object, name: &str, fallback: i64) -> i64 {
+    match task.get(name) {
+        Some(field) => {
+            field.as_i64().unwrap_or_else(fn() { fallback })
+        }
+        None => fallback
+    }
+}
+
+/// The task's argv, as strings.
+pub fn command_of(task: &json::Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    let Some(object) = task.as_object() else {
+        return out
+    }
+    if let Some(field) = object.get("command") {
+        if let Some(rows) = field.as_array() {
+            for row in rows {
+                if let Some(text) = row.as_str() {
+                    out.push(text.to_string())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The interval a task's next run uses, with the failure backoff applied.
+///
+/// The base is clamped to 1..=1440 minutes; each failure doubles it, up to five
+/// doublings and never past a day, so a peer that is off overnight is retried
+/// hourly rather than every minute.
+pub fn interval_minutes(autosyncminutes: i64, failcount: i64) -> i64 {
+    let mut base = autosyncminutes
+    if base < 1 {
+        base = 1
+    }
+    if base > 1440 {
+        base = 1440
+    }
+    if failcount <= 0 {
+        return base
+    }
+    let mut doublings = failcount
+    if doublings > 5 {
+        doublings = 5
+    }
+    let mut scaled = base
+    for index in 0..doublings {
+        scaled *= 2
+    }
+    if scaled < base {
+        scaled = base
+    }
+    if scaled > 1440 {
+        scaled = 1440
+    }
+    scaled
+}
+
+/// Whether the tick should run `task` now.
+///
+/// `peer_known` is whether the task's host is in the LAN sweep's cache; a task
+/// that names a peer nobody can see is not due, which is what stops a laptop
+/// that left the network from being retried forever.
+pub fn is_due(task: &json::Value, now: i64, peer_known: bool) -> bool {
+    let flags = int_of(task, "flags", 0)
+    if (flags & SYNC_STARTED) != 0 {
+        return false
+    }
+    let minutes = int_of(task, "autosyncminutes", 60)
+    if minutes == TASK_PAUSED_SENTINEL {
+        return false
+    }
+    let syncfolder = text_of(task, "syncfolderpath")
+    if !syncfolder.is_empty() && !peer_known {
+        return false
+    }
+    let next = int_of(task, "nextsynctime", 0)
+    next < now
+}
+
+/// Appends one line to a task's log, keeping the newest entries.
+fn push_log(object: &mut json::Object, line: &str) {
+    let mut entries: Vec<json::Value> = Vec::new()
+    if let Some(field) = object.get("log") {
+        if let Some(rows) = field.as_array() {
+            for row in rows {
+                entries.push(row.clone())
+            }
+        }
+    }
+    entries.push(json::Value::text(line))
+    while entries.len() > TASK_LOG_MAX_ENTRIES {
+        let _ = entries.remove(0)
+    }
+    let _ = object.insert("log", json::Value::array(entries))
+}
+
+/// Runs one task and answers what it wrote.
+///
+/// The rsync branch resolves the folder under the server root and aims at the
+/// folder's PARENT on the peer, because the synced folder itself is what rsync
+/// recreates. The command branch is gated by the shell policy with
+/// `confined = false`: a task is an operator's own row, and a scoped account is
+/// refused the ability to create one instead.
+pub fn execute(context: &Context, task: &json::Value) -> String {
+    let config = context.config()
+    let syncfolder = text_of(task, "syncfolderpath")
+    let hostname = text_of(task, "hostname")
+    let password = text_of(task, "password")
+    if !syncfolder.is_empty() {
+        let audience = Audience::Served
+        let Some(source) = resolve::read_with_flags(
+            &config.serverroot,
+            &syncfolder,
+            config.flags,
+            audience,
+        ) else {
+            return format("Could not find the folder {syncfolder} on this server")
+        }
+        let Some(peer) = discovery::by_hostname(&hostname) else {
+            return format("Could not find server {hostname}")
+        }
+        let mut server = rsync::Server {
+            ip: peer.ip.clone(),
+            port: peer.port,
+            scheme: peer.scheme.clone(),
+            hostname: peer.hostname.clone(),
+            rsyncport: if peer.rsyncport == 0 {
+                22
+            } else {
+                peer.rsyncport
+            },
+            rsyncuser: peer.rsyncuser.clone(),
+            serverroot: peer.serverroot.clone(),
+        }
+        if server.rsyncuser.is_empty() || server.serverroot.is_empty() {
+            let Ok(answer) = pkg::peers::client::probe_version(
+                &server.ip,
+                peer.port,
+                &password,
+            ) else {
+                return format("Could not reach server {hostname}")
+            }
+            if server.rsyncuser.is_empty() {
+                server.rsyncuser = answer.rsyncuser.clone()
+            }
+            if server.serverroot.is_empty() {
+                server.serverroot = answer.serverroot.clone()
+            }
+            if answer.rsyncport > 0 && answer.rsyncport <= 65535 {
+                server.rsyncport = answer.rsyncport
+            }
+        }
+        if let Some(message) = rsync::peer_fields_error(
+            &server.rsyncuser,
+            &server.serverroot,
+            server.rsyncport,
+        ) {
+            return message
+        }
+        let todir = rsync::todir_of(&syncfolder)
+        let keycheck = (int_of(task, "flags", 0) & DISABLE_HOST_KEY_CHECKING) != 0
+        let mut command = std::process::Command::new("rsync")
+        command.arg("-ruvaP")
+        command.arg("--rsh")
+        let clause = if keycheck {
+            "-o StrictHostKeyChecking=no"
+        } else {
+            ""
+        }
+        command.arg(&format("ssh -p {} {clause}", server.rsyncport))
+        command.arg(&source)
+        command.arg(&rsync::dest_target(&server.rsyncuser, &server.ip, &server.serverroot, &todir))
+        return run_capture(&mut command)
+    }
+    let parts = command_of(task)
+    if parts.len() == 0 {
+        return "This task has neither a sync folder nor a command"
+    }
+    if let Err(why) = policy::check_command(&config, &parts, false) {
+        return why
+    }
+    let mut command = std::process::Command::new(&parts[0])
+    for index in 1..parts.len() {
+        command.arg(&parts[index])
+    }
+    run_capture(&mut command)
+}
+
+/// Runs `command` and folds its two streams into one answer.
+fn run_capture(command: &mut std::process::Command) -> String {
+    let output = match proc::run_capture(command, TASK_TIMEOUT, TASK_OUTPUT_MAX_BYTES) {
+        Ok(found) => found
+        Err(why) => return format("Could not run the task: {}", why.message())
+    }
+    let mut text = String::from_utf8_lossy(&output.stdout)
+    let errors = String::from_utf8_lossy(&output.stderr)
+    if !errors.is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n')
+        }
+        text.push_str(&errors)
+    }
+    if output.timed_out {
+        text.push_str("\nThe task was killed after its time limit")
+    }
+    text
+}
+
+/// One tick: every task that is due, run in order.
+pub fn run_due(context: &Context, now: i64) {
+    let document = load()
+    let Some(found) = document.as_object() else {
+        return
+    }
+    let Some(field) = found.get("tasks") else {
+        return
+    }
+    let Some(rows) = field.as_array() else {
+        return
+    }
+    let tasks = rows.clone()
+    let mut changed: Vec<String> = Vec::new()
+    for task in &tasks {
+        let title = text_of(task, "title")
+        if title.is_empty() {
+            continue
+        }
+        let peer_known = if text_of(task, "syncfolderpath").is_empty() {
+            true
+        } else {
+            discovery::by_hostname(&text_of(task, "hostname")).is_some()
+        }
+        if !is_due(task, now, peer_known) {
+            continue
+        }
+        if !try_start(&title) {
+            continue
+        }
+        let output = execute(context, task)
+        finish(&title)
+        let failed = output.contains("Could not") || output.contains("Refusing")
+        let minutes = int_of(task, "autosyncminutes", 60)
+        let failcount = int_of(task, "failcount", 0)
+        let interval = interval_minutes(minutes, failcount)
+        note_run(&title, &output, failed, now, interval)
+        changed.push(title)
+    }
+    if changed.len() > 0 {
+        let _ = save(&load())
+    }
+}
+
+/// Merges one task's run results back into the file under the lock.
+pub fn note_run(title: &str, output: &str, failed: bool, now: i64, interval: i64) {
+    let mut document = load()
+    let Some(found) = document.as_object() else {
+        return
+    }
+    let object = found.clone()
+    let mut rows: Vec<json::Object> = Vec::new()
+    if let Some(field) = object.get("tasks") {
+        if let Some(found) = field.as_array() {
+            for row in found {
+                if let Some(fields) = row.as_object() {
+                    rows.push(fields.clone())
+                }
+            }
+        }
+    }
+    for task in rows.iter_mut() {
+        if text_of_object(task, "title") != title {
+            continue
+        }
+        let previous = int_of_object(task, "failcount", 0)
+        let next_failcount = if failed {
+            previous + 1
+        } else {
+            0
+        }
+        task.insert("failcount", next_failcount.to_json())
+        task.insert("lastruntime", now.to_json())
+        task.insert("nextsynctime", (now + interval * 60).to_json())
+        push_log(task, output)
+    }
+    let mut values: Vec<json::Value> = Vec::new()
+    for task in rows {
+        values.push(json::Value::object(task))
+    }
+    let mut rebuilt = object.clone()
+    rebuilt.insert("tasks", json::Value::array(values))
+    let _ = save(&json::Value::object(rebuilt))
+}
+
+/// Appends one entry to the history, deduped and capped.
+pub fn record_history(operation: &str, hostname: &str, filepaths: &[String]) {
+    let document = load()
+    let Some(found) = document.as_object() else {
+        return
+    }
+    let object = found.clone()
+    let mut history: Vec<json::Object> = Vec::new()
+    if let Some(field) = object.get("history") {
+        if let Some(found) = field.as_array() {
+            for row in found {
+                if let Some(fields) = row.as_object() {
+                    history.push(fields.clone())
+                }
+            }
+        }
+    }
+    let mut sorted: Vec<String> = Vec::new()
+    for path in filepaths {
+        sorted.push(path.clone())
+    }
+    sorted.sort()
+    let key = format("{operation}|{}|{}", hostname.to_lowercase(), sorted.join("\u{1}"))
+    let now = time::now_unix()
+    let mut found = false
+    for entry in history.iter_mut() {
+        let mut paths: Vec<String> = Vec::new()
+        if let Some(field) = entry.get("filepaths") {
+            if let Some(rows) = field.as_array() {
+                for row in rows {
+                    if let Some(text) = row.as_str() {
+                        paths.push(text.to_string())
+                    }
+                }
+            }
+        }
+        paths.sort()
+        let other = format(
+            "{}|{}|{}",
+            text_of_object(entry, "operation"),
+            text_of_object(entry, "hostname").to_lowercase(),
+            paths.join("\u{1}"),
+        )
+        if other != key {
+            continue
+        }
+        found = true
+        let runcount = int_of_object(entry, "runcount", 0)
+        entry.insert("runcount", (runcount + 1).to_json())
+        entry.insert("lastruntime", now.to_json())
+        break
+    }
+    if !found {
+        let mut entry = json::Object::from([
+            ("operation", json::Value::text(operation)),
+            ("hostname", json::Value::text(hostname)),
+        ])
+        let mut rows: Vec<json::Value> = Vec::new()
+        for path in &sorted {
+            rows.push(json::Value::text(path))
+        }
+        entry.insert("filepaths", json::Value::array(rows))
+        entry.insert("runcount", json::Value::int(1))
+        entry.insert("firstruntime", now.to_json())
+        entry.insert("lastruntime", now.to_json())
+        history.push(entry)
+    }
+    while history.len() > HISTORY_MAX_ENTRIES {
+        let mut oldest = 0
+        let mut oldest_time = int_of_object(&history[0], "lastruntime", 0)
+        for index in 1..history.len() {
+            let stamp = int_of_object(&history[index], "lastruntime", 0)
+            if stamp < oldest_time {
+                oldest_time = stamp
+                oldest = index
+            }
+        }
+        history.remove(oldest)
+    }
+    let mut values: Vec<json::Value> = Vec::new()
+    for entry in history {
+        values.push(json::Value::object(entry))
+    }
+    let mut rebuilt = object.clone()
+    rebuilt.insert("history", json::Value::array(values))
+    let _ = save(&json::Value::object(rebuilt))
+}
+
+#[test]
+fn a_failure_doubles_the_interval_up_to_a_day() {
+    assert_eq(interval_minutes(60, 0), 60)
+    assert_eq(interval_minutes(60, 1), 120)
+    assert_eq(interval_minutes(60, 2), 240)
+    assert_eq(interval_minutes(60, 5), 1440)
+    assert_eq(interval_minutes(60, 9), 1440)
+    assert_eq(interval_minutes(0, 0), 1)
+    assert_eq(interval_minutes(5000, 0), 1440)
+}
+
+#[test]
+fn a_task_is_due_only_when_nothing_stops_it() {
+    let mut task = json::Object::from([
+        ("title", json::Value::text("nightly")),
+        ("autosyncminutes", json::Value::int(60)),
+        ("nextsynctime", json::Value::int(100)),
+        ("syncfolderpath", json::Value::text("/a")),
+    ])
+    let ready = json::Value::object(task.clone())
+    assert(is_due(&ready, 200, true), "assertion failed: is_due(&ready, 200, true)")
+    assert(!is_due(&ready, 50, true), "assertion failed: !is_due(&ready, 50, true)")
+    assert(!is_due(&ready, 200, false), "assertion failed: !is_due(&ready, 200, false)")
+    let mut paused = task.clone()
+    paused.insert("autosyncminutes", json::Value::int(9999))
+    assert(
+        !is_due(&json::Value::object(paused), 200, true),
+        "assertion failed: !is_due(&json::Value::object(paused), 200, true)",
+    )
+    let mut started = task.clone()
+    started.insert("flags", SYNC_STARTED.to_json())
+    assert(
+        !is_due(&json::Value::object(started), 200, true),
+        "assertion failed: !is_due(&json::Value::object(started), 200, true)",
+    )
+    let mut commandtask = task.clone()
+    commandtask.insert("syncfolderpath", json::Value::text(""))
+    assert(
+        is_due(&json::Value::object(commandtask), 200, false),
+        "assertion failed: is_due(&json::Value::object(commandtask), 200, false)",
+    )
+}
+
+#[test]
+fn a_run_can_be_claimed_only_once() {
+    assert(try_start("only-once"), "assertion failed: try_start(\\\"only-once\\\")")
+    assert(!try_start("only-once"), "assertion failed: !try_start(\\\"only-once\\\")")
+    finish("only-once")
+    assert(try_start("only-once"), "assertion failed: try_start(\\\"only-once\\\")")
+    finish("only-once")
+}

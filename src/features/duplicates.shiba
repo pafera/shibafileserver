@@ -1,0 +1,526 @@
+//! `POST /_fileapi/duplicates`.
+//!
+//! The work is staged so that a big tree is never hashed: a file under 1 KiB is
+//! not a candidate at all, a file that is the only one of its size is never
+//! opened, and above 128 KiB the first 64 KiB is hashed before the whole file
+//! is — a prefix that differs costs 64 KiB instead of a read of the whole
+//! thing.
+//!
+//! A hard link is not a duplicate: the same bytes under two names are one file
+//! on disk, so the second name of an inode with `nlink > 1` is skipped.
+use std::collections::Map
+use std::json
+
+use pkg::crypto
+use pkg::features::page
+use pkg::fsops::names
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::fsops::walk
+use pkg::httpcore::app::Context
+use pkg::httpcore::ndjson::Emitter
+use pkg::httpcore::ndjson::streaming_response
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::sys::fs
+use pkg::util::percent
+
+/// The smallest file that can be a duplicate.
+pub const MIN_CANDIDATE_BYTES: u64 = 1024
+
+/// Above this, the prefix pass runs first.
+const SMALL_FILE_BYTES: u64 = 131072
+
+/// Bytes the prefix pass hashes.
+const PREFIX_HASH_BYTES: u64 = 65536
+
+/// Rows a summary answer may carry.
+const MAX_SUMMARY_FILES: usize = 100000
+
+/// Sizes one summary request may name.
+const MAX_SUMMARY_SIZES: usize = 200000
+
+/// Groups a group answer may carry when `maxduplicategroups` is unset.
+const DEFAULT_MAX_GROUPS: usize = 2000
+
+/// Seconds a scan may run when `maxduplicateseconds` is unset.
+const DEFAULT_MAX_SECONDS: u64 = 120
+
+/// Every key a duplicates body may carry.
+const KNOWN_KEYS: [&'static str; 10] = [
+    "path",
+    "dirname",
+    "foldername",
+    "filename",
+    "filepath",
+    "stream",
+    "showhiddenfiles",
+    "mode",
+    "sizes",
+    "csrf_token",
+]
+
+/// The `path` spellings, in the order PaferaFileServer's aliases resolve.
+const PATH_KEYS: [&'static str; 5] = ["path", "dirname", "foldername", "filename", "filepath"]
+
+/// A file that shares its size with at least one other.
+struct Candidate {
+    path: String
+    size: u64
+}
+
+/// A parsed duplicates body.
+struct DuplicatesRequest {
+    path: String
+    stream: i64
+    showhiddenfiles: i64
+    mode: String
+    sizes: Vec<u64>
+}
+
+/// The body, refusing an unknown key and a wrong type.
+fn parse_request(body: &json::Value) -> Result<DuplicatesRequest, String> {
+    let Some(object) = body.as_object() else {
+        return Err("the request body was empty, too large, or unreadable")
+    }
+    let mut known = 0
+    for &known_key in &KNOWN_KEYS {
+        if object.contains_key(known_key) {
+            known += 1
+        }
+    }
+    if object.len() > known {
+        return Err("the request body names a field this endpoint does not take")
+    }
+    let mut path = "/".to_string()
+    for &name in &PATH_KEYS {
+        if let Some(value) = object.get(name) {
+            let Some(text) = value.as_str() else {
+                return Err(format("invalid type for `{name}`: expected a string"))
+            }
+            path = text.to_string()
+            break
+        }
+    }
+    let mut request = DuplicatesRequest {
+        path,
+        stream: 0,
+        showhiddenfiles: 0,
+        mode: String::new(),
+        sizes: Vec::new(),
+    }
+    request.stream = int_field(object, "stream")?
+    request.showhiddenfiles = int_field(object, "showhiddenfiles")?
+    if let Some(value) = object.get("mode") {
+        let Some(text) = value.as_str() else {
+            return Err("invalid type for `mode`: expected a string")
+        }
+        request.mode = text.to_string()
+    }
+    if let Some(value) = object.get("sizes") {
+        let Some(items) = value.as_array() else {
+            return Err("invalid type for `sizes`: expected an array")
+        }
+        if items.len() > MAX_SUMMARY_SIZES {
+            return Err("Too many sizes in one request")
+        }
+        for item in items {
+            let Some(found) = item.as_u64() else {
+                return Err("invalid type for `sizes`: expected an array of integers")
+            }
+            request.sizes.push(found)
+        }
+    }
+    Ok(request)
+}
+
+/// An integer field, defaulting to 0 when absent.
+fn int_field(object: &json::Object, name: &str) -> Result<i64, String> {
+    let Some(value) = object.get(name) else {
+        return Ok(0)
+    }
+    match value.as_i64() {
+        Some(found) => Ok(found)
+        None => Err(format("invalid type for `{name}`: expected an integer"))
+    }
+}
+
+/// What the size pass found.
+struct SizeWalk {
+    candidates: Vec<Candidate>
+    scanned: usize
+    deadline_hit: bool
+}
+
+/// Every candidate file under `root`, with its size.
+fn size_walk(root: &str, include_hidden: bool, audience: Audience, max_seconds: u64) -> SizeWalk {
+    let mut out = SizeWalk {
+        candidates: Vec::new(),
+        scanned: 0,
+        deadline_hit: false,
+    }
+    let mut options = walk::WalkOptions::new(include_hidden, audience)
+    options.max_seconds = max_seconds
+    let mut walker = walk::Walker::new(root, options)
+    let mut seen: Vec<(u64, u64)> = Vec::new()
+    loop {
+        let Some(entry) = walker.next() else {
+            break
+        }
+        if !entry.is_file {
+            continue
+        }
+        if entry.size < MIN_CANDIDATE_BYTES {
+            continue
+        }
+        if names::is_reserved_name(&entry.name) {
+            continue
+        }
+        // A second name for one inode is one file, not a duplicate of itself.
+        let Ok(metadata) = fs::lstat(&entry.path) else {
+            continue
+        }
+        if metadata.nlink() > 1 {
+            let key = (metadata.dev(), metadata.ino())
+            if contains_pair(&seen, key) {
+                continue
+            }
+            seen.push(key)
+        }
+        out.candidates.push(
+            Candidate {
+                path: entry.path.clone(),
+                size: entry.size,
+            },
+        )
+    }
+    let report = walker.report()
+    out.scanned = report.scanned
+    out.deadline_hit = report.deadline_hit
+    out
+}
+
+/// Whether `pairs` already holds `key`.
+fn contains_pair(pairs: &[(u64, u64)], key: (u64, u64)) -> bool {
+    for &pair in pairs {
+        if pair.0 == key.0 && pair.1 == key.1 {
+            return true
+        }
+    }
+    false
+}
+
+/// Groups `candidates` by the SHA-256 of their first `limit` bytes, or of the
+/// whole file when `limit` is 0.
+fn bucket(candidates: &[Candidate], limit: u64) -> Vec<(String, Vec<Candidate>)> {
+    let mut order: Map<String, usize> = Map::new()
+    let mut buckets: Vec<(String, Vec<Candidate>)> = Vec::new()
+    for item in candidates {
+        let Some(found) = crypto::sha256_file(&item.path, limit) else {
+            continue
+        }
+        let digest = crypto::to_hex(&found)
+        let candidate = Candidate {
+            path: item.path.clone(),
+            size: item.size,
+        }
+        match order.get(&digest) {
+            Some(at) => {
+                let at = *at
+                buckets[at].1.push(candidate)
+            }
+            None => {
+                order.insert(digest.clone(), buckets.len())
+                let mut fresh: Vec<Candidate> = Vec::new()
+                fresh.push(candidate)
+                buckets.push((digest, fresh))
+            }
+        }
+    }
+    buckets
+}
+
+/// What one scan produced.
+struct Outcome {
+    /// `{hash,size,files}` rows for group mode, `{path,size,hash}` for summary.
+    rows: Vec<json::Value>
+    scanned: usize
+    truncated: bool
+    deadline_hit: bool
+    reclaimable: u64
+}
+
+/// A file row, or a group row, as JSON.
+fn group_row(hash: &str, size: u64, files: &[Candidate], serverroot: &str) -> json::Value {
+    let mut paths: Vec<json::Value> = Vec::new()
+    for file in files {
+        paths.push(json::Value::text(&resolve::display_path(serverroot, &file.path)))
+    }
+    json!({"hash": hash, "size": size, "files": paths})
+}
+
+/// One summary row: the file and its digest.
+fn summary_row(path: &str, size: u64, hash: &str, serverroot: &str) -> json::Value {
+    json!({"path": &resolve::display_path(serverroot, path), "size": size, "hash": hash})
+}
+
+/// The group scan.
+fn run_groups(
+    candidates: Vec<Candidate>,
+    scanned: usize,
+    maxgroups: usize,
+    serverroot: &str,
+    emitter: Option<&Emitter>,
+) -> Outcome {
+    let mut out = Outcome {
+        rows: Vec::new(),
+        scanned,
+        truncated: false,
+        deadline_hit: false,
+        reclaimable: 0,
+    }
+    // Only a size two files share can produce a duplicate, and the largest
+    // groups are the ones a user wants to see first.
+    let mut order: Map<u64, usize> = Map::new()
+    let mut groups: Vec<(u64, Vec<Candidate>)> = Vec::new()
+    let mut index = 0
+    while index < candidates.len() {
+        let candidate = Candidate {
+            path: candidates[index].path.clone(),
+            size: candidates[index].size,
+        }
+        index += 1
+        let size = candidate.size
+        match order.get(&size) {
+            Some(at) => {
+                let at = *at
+                groups[at].1.push(candidate)
+            }
+            None => {
+                order.insert(size, groups.len())
+                let mut fresh: Vec<Candidate> = Vec::new()
+                fresh.push(candidate)
+                groups.push((size, fresh))
+            }
+        }
+    }
+    let mut shared: Vec<(u64, Vec<Candidate>)> = Vec::new()
+    index = 0
+    while index < groups.len() {
+        if groups[index].1.len() > 1 {
+            shared.push(groups.swap_remove(index))
+        } else {
+            index += 1
+        }
+    }
+    shared.sort_by(fn(left, right) { right.0.cmp(&left.0) })
+    index = 0
+    while index < shared.len() {
+        if out.rows.len() >= maxgroups {
+            out.truncated = true
+            break
+        }
+        let size = shared[index].0
+        let files = &shared[index].1
+        index += 1
+        // Under 128 KiB the prefix pass would hash the whole file anyway.
+        let mut buckets = if size <= SMALL_FILE_BYTES {
+            bucket(files, 0)
+        } else {
+            let prefix = bucket(files, PREFIX_HASH_BYTES)
+            let mut survivors: Vec<Candidate> = Vec::new()
+            for item in &prefix {
+                if item.1.len() > 1 {
+                    for inner in 0..item.1.len() {
+                        survivors.push(
+                            Candidate {
+                                path: item.1[inner].path.clone(),
+                                size: item.1[inner].size,
+                            },
+                        )
+                    }
+                }
+            }
+            bucket(&survivors, 0)
+        }
+        for bucket in &buckets {
+            if bucket.1.len() < 2 {
+                continue
+            }
+            if out.rows.len() >= maxgroups {
+                out.truncated = true
+                break
+            }
+            let hash = bucket.0.clone()
+            let members = &bucket.1
+            out.reclaimable = out.reclaimable.saturating_add(size * (members.len() - 1) as u64)
+            let row = group_row(&hash, size, members, serverroot)
+            if let Some(found) = emitter {
+                found.results(&[row.clone()])
+            }
+            out.rows.push(row)
+        }
+        if out.truncated {
+            break
+        }
+    }
+    out
+}
+
+/// The summary scan: every candidate's digest, newest-size first.
+fn run_summary(
+    mut candidates: Vec<Candidate>,
+    sizes: &[u64],
+    scanned: usize,
+    deadline_hit: bool,
+    serverroot: &str,
+) -> Outcome {
+    let mut out = Outcome {
+        rows: Vec::new(),
+        scanned,
+        truncated: false,
+        deadline_hit,
+        reclaimable: 0,
+    }
+    // A walk that ran out of time saw a prefix of the tree, so its rows would
+    // be a wrong answer rather than a slow one.
+    if deadline_hit {
+        out.truncated = true
+        return out
+    }
+    let mut kept: Vec<Candidate> = Vec::new()
+    for candidate in &candidates {
+        let mut wanted = sizes.is_empty()
+        for &size in sizes {
+            if size == candidate.size {
+                wanted = true
+            }
+        }
+        if wanted {
+            kept.push(
+                Candidate {
+                    path: candidate.path.clone(),
+                    size: candidate.size,
+                },
+            )
+        }
+    }
+    candidates.clear()
+    kept.sort_by(fn(left, right) { right.size.cmp(&left.size) })
+    if kept.len() > MAX_SUMMARY_FILES {
+        kept.truncate(MAX_SUMMARY_FILES)
+        out.truncated = true
+    }
+    for item in &kept {
+        let Some(found) = crypto::sha256_file(&item.path, 0) else {
+            continue
+        }
+        let digest = crypto::to_hex(&found)
+        out.rows.push(summary_row(&item.path, item.size, &digest, serverroot))
+    }
+    out
+}
+
+/// `POST /_fileapi/duplicates`.
+pub fn duplicates(context: &Context, request: &mut Request) -> Response {
+    let body = request.read_json_default()?
+    let parsed = parse_request(&body).or_code("invalid-request")?
+    if !page::may_read(context, request) {
+        return Response::error(
+            "permission-denied",
+            "Listing files requires login. Please log in first.",
+        )
+    }
+    let Ok(dirpath) = percent::decode(&parsed.path) else {
+        return Response::error("invalid-request", "Invalid path encoding")
+    }
+    let serverroot = page::served_root(context, request)
+    let siteflags = context.config().flags
+    let audience = Audience::Served
+    let Some(fullpath) = resolve::read_with_flags(&serverroot, &dirpath, siteflags, audience) else {
+        return Response::error("not-found", &format("Could not find {}", parsed.path))
+    }
+    let Ok(metadata) = fs::stat(&fullpath) else {
+        return Response::error("invalid-request", "Duplicate scanning needs a folder")
+    }
+    if !metadata.is_dir() {
+        return Response::error("invalid-request", "Duplicate scanning needs a folder")
+    }
+    let summary_mode = match parsed.mode {
+        "" => false
+        "summary" => true
+        _ => return Response::error("invalid-request", "Unknown duplicates mode")
+    }
+    let config = context.config()
+    let maxgroups = match config.number("maxduplicategroups", DEFAULT_MAX_GROUPS as i64) {
+        found if found > 0 => usize::saturating_from(found)
+        _ => DEFAULT_MAX_GROUPS
+    }
+    let maxseconds = match config.number("maxduplicateseconds", DEFAULT_MAX_SECONDS as i64) {
+        found if found > 0 => u64::saturating_from(found)
+        _ => DEFAULT_MAX_SECONDS
+    }
+    let include_hidden = parsed.showhiddenfiles != 0
+    if parsed.stream == 0 {
+        let walked = size_walk(&fullpath, include_hidden, audience, maxseconds)
+        let out = if summary_mode {
+            run_summary(
+                walked.candidates,
+                parsed.sizes.as_slice(),
+                walked.scanned,
+                walked.deadline_hit,
+                &serverroot,
+            )
+        } else {
+            run_groups(walked.candidates, walked.scanned, maxgroups, &serverroot, None)
+        }
+        let mut envelope = json::Object::new()
+        if summary_mode {
+            envelope.insert("files", json::Value::Array(out.rows))
+        } else {
+            envelope.insert("groups", json::Value::Array(out.rows))
+            envelope.insert("reclaimable", out.reclaimable.to_json())
+        }
+        envelope.insert("truncated", out.truncated.to_json())
+        envelope.insert("mincandidatebytes", MIN_CANDIDATE_BYTES.to_json())
+        return Response::json(200, &json::Value::Object(envelope))
+    }
+    let root = serverroot
+    streaming_response(
+        context,
+        Box::new(
+            move fn(emitter: Emitter) {
+                emitter.info("Scanning for duplicates…")
+                let walked = size_walk(&fullpath, include_hidden, audience, maxseconds)
+                let scanned = walked.scanned
+                let deadline_hit = walked.deadline_hit
+                let out = if summary_mode {
+                    run_summary(
+                        walked.candidates,
+                        parsed.sizes.as_slice(),
+                        scanned,
+                        deadline_hit,
+                        &root,
+                    )
+                } else {
+                    run_groups(walked.candidates, scanned, maxgroups, &root, Some(&emitter))
+                }
+                let mut summary = json::Object::from([
+                    ("truncated", out.truncated.to_json()),
+                    ("scanned", out.scanned.to_json()),
+                ])
+                if deadline_hit {
+                    summary.insert("reason", json::Value::text("deadline"))
+                } else if summary_mode {
+                    summary.insert("files", out.rows.len().to_json())
+                } else {
+                    summary.insert("groups", out.rows.len().to_json())
+                    summary.insert("reclaimable", out.reclaimable.to_json())
+                }
+                summary.insert("mincandidatebytes", MIN_CANDIDATE_BYTES.to_json())
+                emitter.summary(&json::Value::Object(summary))
+                emitter.done(0)
+            },
+        ),
+    )
+}

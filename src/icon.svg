@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="ShibaFileServer">
+  <!--
+    The installed-app icon. SVG, because the manifest accepts
+    `"sizes": "any"` with it and no build step has to make PNGs.
+
+    Drawn inside a full-bleed rounded square with the artwork kept well
+    within the middle 80%, so the same file works as a `maskable` icon:
+    Android crops that region to whatever shape the launcher uses, and
+    art that reached the edges would lose its corners.
+  -->
+  <rect width="512" height="512" rx="96" fill="#1d4ed8"/>
+
+  <!-- Folder body -->
+  <path fill="#eff6ff"
+        d="M128 160h96l32 40h128a24 24 0 0 1 24 24v128a24 24 0 0 1-24 24H128a24 24 0 0 1-24-24V184a24 24 0 0 1 24-24z"/>
+
+  <!-- The three bars: a served listing, not a generic folder -->
+  <rect x="152" y="248" width="208" height="20" rx="10" fill="#1d4ed8"/>
+  <rect x="152" y="292" width="160" height="20" rx="10" fill="#60a5fa"/>
+  <rect x="152" y="336" width="112" height="20" rx="10" fill="#93c5fd"/>
+</svg>

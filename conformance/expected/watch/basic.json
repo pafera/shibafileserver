@@ -1,0 +1,5 @@
+[
+  {"header Cache-Control": "no-store", "header Content-Type": "text/event-stream", "header X-Accel-Buffering": "no", "sse": [{"data": {"path": "/"}, "event": "ready"}, {"data": {"exists": true, "path": "/"}, "event": "changed"}], "status": 200},
+  {"body": "", "status": 404},
+  {"body": "", "status": 404}
+]

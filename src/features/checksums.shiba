@@ -1,0 +1,751 @@
+//! The SHA-256 manifest: `POST /_fileapi/checksums` with `list`, `record`,
+//! `verify` or `forget`.
+//!
+//! A record pairs a digest with the size, mtime and inode the file had when it
+//! was hashed, which is what lets `verify` tell an ordinary edit (metadata
+//! moved) from silent corruption (nothing moved but the bytes). `list` answers
+//! from `stat` alone — no file is opened — so "what has changed" is affordable
+//! over a whole folder.
+//!
+//! Records are keyed relative to the **global** root: a file has one identity,
+//! and keying by a per-account root would give the same file two records that
+//! could disagree. Every response goes back through `display_path` against the
+//! caller's own root.
+use std::json
+use std::sync::Mutex
+use std::sync::atomic::AtomicBool
+
+use pkg::config::paths
+use pkg::config::persist
+use pkg::crypto
+use pkg::features::audit
+use pkg::features::page
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::fsops::trash
+use pkg::httpcore::app::Context
+use pkg::httpcore::ndjson::Emitter
+use pkg::httpcore::ndjson::stream_refusal
+use pkg::httpcore::ndjson::streaming_response
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::sys::fs
+use pkg::sys::time
+use pkg::util::log
+use pkg::util::percent
+
+/// The manifest, in the config directory.
+pub const CHECKSUMS_FILE: &str = "shibafileserverchecksums.cfg"
+
+/// Ceiling on recorded files.
+///
+/// The manifest is keyed by path, so it grows with the tree rather than with
+/// activity. Above this the oldest records are evicted — a partial manifest is
+/// not a wrong answer: a path with no record reports `unrecorded`, which is
+/// exactly what it is.
+const MAX_RECORDS: usize = 200_000
+
+/// How many files one `verify` or `record` request may name.
+///
+/// Both read every byte of every file named, so this is the difference between
+/// an expensive request and an unbounded one.
+const MAX_BATCH: usize = 2_000
+
+// ---------------------------------------------------------------------------
+// The store
+// ---------------------------------------------------------------------------
+/// One path's record, kept as raw JSON so a field a later build adds survives a
+/// rewrite.
+struct Entry {
+    key: String
+    record: json::Value
+}
+
+struct Store {
+    entries: Vec<Entry>
+    loaded: bool
+}
+
+static STORE: Mutex<Store> = Mutex::new(
+    Store {
+        entries: Vec::new(),
+        loaded: false,
+    },
+)
+
+static DIRTY: AtomicBool = AtomicBool::new(false)
+
+static REGISTERED: Mutex<bool> = Mutex::new(false)
+
+fn ensure_loaded(store: &mut Store) {
+    if store.loaded {
+        return
+    }
+    store.loaded = true
+    let path = paths::state_path(CHECKSUMS_FILE)
+    let value = persist::load_value("checksums", &path)
+    if let Some(found) = value.get("files") {
+        if let Some(members) = found.as_object() {
+            for (key, record) in members.iter() {
+                store.entries.push(
+                    Entry {
+                        key: key.clone(),
+                        record: record.clone(),
+                    },
+                )
+            }
+        }
+    }
+}
+
+fn find(store: &Store, key: &str) -> Option<usize> {
+    for (index, entry) in store.entries.iter().enumerate() {
+        if entry.key == key {
+            return Some(index)
+        }
+    }
+    None
+}
+
+fn mark_dirty() {
+    DIRTY.store(true)
+    let mut registered = REGISTERED.lock()
+    if !*registered {
+        *registered = true
+        persist::register(flush)
+    }
+}
+
+/// Writes the manifest when it changed.
+pub fn flush(_force: bool) {
+    let dirty = DIRTY.swap(false)
+    if !dirty {
+        return
+    }
+    let mut files = json::Object::new()
+    {
+        let mut store = STORE.lock()
+        ensure_loaded(&mut store)
+        for entry in &store.entries {
+            files.insert(entry.key.clone(), entry.record.clone())
+        }
+    }
+    let document = json!({"files": files})
+    let path = paths::state_path(CHECKSUMS_FILE)
+    let payload = persist::encode(&document, true)
+    if let Err(why) = paths::write_atomic(&path, payload.as_bytes()) {
+        DIRTY.store(true)
+        log::write_line(&format("[checksums] could not write {path}: {}", why.message()))
+    }
+}
+
+/// Evicts the oldest records once the store exceeds [`MAX_RECORDS`].
+fn evict_if_needed(store: &mut Store) {
+    while store.entries.len() > MAX_RECORDS {
+        let mut oldest = 0
+        for at in 1..store.entries.len() {
+            if int_of(&store.entries[at].record, "recorded") < int_of(
+                &store.entries[oldest].record,
+                "recorded",
+            ) {
+                oldest = at
+            }
+        }
+        let _ = store.entries.remove(oldest)
+    }
+}
+
+/// A string field of `value`, or empty.
+fn text_of(value: &json::Value, key: &str) -> String {
+    match value.get(key) {
+        Some(found) => {
+            match found.as_str() {
+                Some(text) => text.to_string()
+                None => String::new()
+            }
+        }
+        None => String::new()
+    }
+}
+
+/// An integer field of `value`, or 0.
+fn int_of(value: &json::Value, key: &str) -> i64 {
+    match value.get(key) {
+        Some(found) => {
+            found.as_i64().unwrap_or(0)
+        }
+        None => 0
+    }
+}
+
+/// The manifest key for `path`, relative to `globalroot`.
+///
+/// `None` when `path` is outside the served tree — reported rather than
+/// skipped, because a manifest that silently records nothing still looks
+/// healthy.
+fn key_of(globalroot: &str, path: &str) -> Option<String> {
+    trash::manifest_key(path, globalroot)
+}
+
+/// The record for `path`, if one is stored.
+pub fn lookup(globalroot: &str, path: &str) -> Option<json::Value> {
+    let key = key_of(globalroot, path)?
+    let mut store = STORE.lock()
+    ensure_loaded(&mut store)
+    match find(&store, &key) {
+        Some(at) => Some(store.entries[at].record.clone())
+        None => None
+    }
+}
+
+/// Stores a digest for `path`, answering whether it could be placed.
+pub fn record_digest(
+    globalroot: &str,
+    path: &str,
+    sha256: &str,
+    size: u64,
+    modified: i64,
+    ino: u64,
+) -> bool {
+    let Some(key) = key_of(globalroot, path) else {
+        return false
+    }
+    let value = json!({
+        "sha256": sha256,
+        "size": size,
+        "modified": modified,
+        "recorded": time::now_unix(),
+        // Read from disk, not from the wire: an `upload` digest attests to what the
+        // sender actually sent, a `read` digest only to what was on disk at that
+        // moment. Reporting them identically would overstate what this knows.
+        "origin": "read",
+        "ino": ino,
+    })
+    {
+        let mut store = STORE.lock()
+        ensure_loaded(&mut store)
+        match find(&store, &key) {
+            Some(at) => store.entries[at].record = value
+            None => store.entries.push(
+                Entry {
+                    key,
+                    record: value,
+                },
+            )
+        }
+        evict_if_needed(&mut store)
+    }
+    mark_dirty()
+    true
+}
+
+/// Removes the record for `path`, answering whether there was one.
+pub fn forget(globalroot: &str, path: &str) -> bool {
+    let Some(key) = key_of(globalroot, path) else {
+        return false
+    }
+    let removed = {
+        let mut store = STORE.lock()
+        ensure_loaded(&mut store)
+        match find(&store, &key) {
+            Some(at) => {
+                let _ = store.entries.remove(at)
+                true
+            }
+            None => false
+        }
+    }
+    if removed {
+        mark_dirty()
+    }
+    removed
+}
+
+/// How many records the store holds. For a test that must not see another's.
+pub fn record_count() -> usize {
+    let mut store = STORE.lock()
+    ensure_loaded(&mut store)
+    store.entries.len()
+}
+
+/// Forgets every loaded record. For a test that must not see another's state.
+pub fn reset_for_test() {
+    let mut store = STORE.lock()
+    store.entries.clear()
+    store.loaded = true
+}
+
+// ---------------------------------------------------------------------------
+// Verdicts
+// ---------------------------------------------------------------------------
+const VERIFIED: &str = "verified"
+
+const STALE: &str = "stale"
+
+const CORRUPT: &str = "corrupt"
+
+const UNRECORDED: &str = "unrecorded"
+
+const UNREADABLE: &str = "unreadable"
+
+const UNCHANGED: &str = "unchanged"
+
+/// True when `ino` names a different file than the record does.
+///
+/// A record from before inodes were stored reads as 0 and is not held against
+/// the file: the digest is still the authority.
+fn other_inode(record: &json::Value, ino: u64) -> bool {
+    let recorded = int_of(record, "ino")
+    if recorded == 0 || ino == 0 {
+        return false
+    }
+    recorded != i64::saturating_from(ino)
+}
+
+/// What `verify` says about a file whose digest has just been computed.
+fn compare(record: &json::Value, sha256: &str, size: u64, modified: i64, ino: u64) -> &'static str {
+    if text_of(record, "sha256") == sha256 {
+        // The digest is the authority: a `touch`, or a copy that preserved the
+        // contents, still verifies.
+        return VERIFIED
+    }
+    let same_size = int_of(record, "size") == i64::saturating_from(size)
+    let same_mtime = int_of(record, "modified") == modified
+    if same_size && same_mtime && !other_inode(record, ino) {
+        // Same size, same mtime, different bytes. Nothing legitimate does this.
+        return CORRUPT
+    }
+    STALE
+}
+
+/// One row for `list`: what is recorded, and whether the file has visibly moved
+/// on since. Answers entirely from `stat` plus the manifest.
+fn describe(globalroot: &str, serverroot: &str, path: &str) -> json::Value {
+    let shown = resolve::display_path(serverroot, path)
+    let Some(record) = lookup(globalroot, path) else {
+        let row = json!({"path": &shown, "verdict": UNRECORDED})
+        return row
+    }
+    let Ok(meta) = fs::stat(path) else {
+        let row = json!({"path": &shown, "verdict": UNREADABLE})
+        return row
+    }
+    let size = meta.len()
+    let modified = fs::mtime_secs(&meta)
+    let moved = size != int_of(&record, "size") as u64 || modified != int_of(&record, "modified") ||
+        other_inode(&record, fs::ino(&meta))
+    json!({
+        "path": &shown,
+        // Deliberately NOT `verified`: nothing was re-read, so this is "no visible
+        // change", which is a weaker claim.
+        "verdict": if moved {
+            STALE
+        } else {
+            UNCHANGED
+        },
+        "sha256": &text_of(&record, "sha256"),
+        "size": int_of(&record, "size"),
+        "modified": int_of(&record, "modified"),
+        "recorded": int_of(&record, "recorded"),
+        "origin": &text_of(&record, "origin"),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Hashing
+// ---------------------------------------------------------------------------
+/// One file's digest, with the metadata read AFTER the read.
+struct Hashed {
+    sha256: String
+    size: u64
+    modified: i64
+    ino: u64
+}
+
+const HASH_UNREADABLE: &str = "Could not read the file"
+
+/// Hashes `path` with its size and mtime read after the read, and checked
+/// against a `stat` taken before it, so a record never pairs a digest with
+/// another version's metadata. One retry if it changed.
+fn hash_settled(path: &str) -> Result<Hashed, &'static str> {
+    for attempt in 0..2 {
+        let Ok(before) = fs::stat(path) else {
+            return Err(HASH_UNREADABLE)
+        }
+        if !before.is_file() {
+            return Err(HASH_UNREADABLE)
+        }
+        let digest = crypto::sha256_file(path, 0).ok_or(HASH_UNREADABLE)?
+        let Ok(after) = fs::stat(path) else {
+            return Err(HASH_UNREADABLE)
+        }
+        let settled = before.len() == after.len() &&
+            fs::mtime_secs(&before) == fs::mtime_secs(&after)
+        if settled {
+            return Ok(
+                Hashed {
+                    sha256: crypto::to_hex(&digest),
+                    size: after.len(),
+                    modified: fs::mtime_secs(&after),
+                    ino: fs::ino(&after),
+                },
+            )
+        }
+    }
+    Err("The file changed while it was being read")
+}
+
+// ---------------------------------------------------------------------------
+// Request body
+// ---------------------------------------------------------------------------
+struct ChecksumsRequest {
+    action: String
+    files: Vec<String>
+}
+
+fn parse_request(value: &json::Value) -> Result<ChecksumsRequest, String> {
+    let Some(object) = value.as_object() else {
+        return Err("invalid type: expected a map")
+    }
+    for (key, _value) in object.iter() {
+        let known = key == "action" || key == "files" || key == "csrf_token"
+        if !known {
+            return Err(format("unknown field `{key}`"))
+        }
+    }
+    let action = match object.get("action") {
+        Some(found) => {
+            let Some(text) = found.as_str() else {
+                return Err("`action` is not a string")
+            }
+            text.to_string()
+        }
+        None => String::new()
+    }
+    let mut files: Vec<String> = Vec::new()
+    if let Some(found) = object.get("files") {
+        let Some(items) = found.as_array() else {
+            return Err("invalid type for `files`: expected a list")
+        }
+        for item in items {
+            let Some(text) = item.as_str() else {
+                return Err("`files` is not a list of strings")
+            }
+            files.push(text.to_string())
+        }
+    }
+    Ok(
+        ChecksumsRequest {
+            action,
+            files,
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// `POST /_fileapi/checksums`
+// ---------------------------------------------------------------------------
+pub fn checksums_api(context: &Context, request: &mut Request) -> Response {
+    let body = request.read_json_default()?
+    let parsed = match parse_request(&body) {
+        Ok(found) => found
+        Err(message) => {
+            return stream_refusal(context, &format("Invalid request: {message}"))
+        }
+    }
+    if !page::may_read(context, request) {
+        return stream_refusal(context, "Checksums require login. Please log in first.")
+    }
+    if parsed.files.len() > MAX_BATCH {
+        return stream_refusal(context, &format("Too many files in one request (limit {MAX_BATCH})"))
+    }
+    let serverroot = page::served_root(context, request)
+    let globalroot = resolve::display_root(&context.serverroot())
+    let audience = request.principal.audience()
+    let actor = request.principal.name.clone()
+    let auditroot = request.principal.audit_scope.clone()
+    // Resolve every named path once, up front, so the four actions cannot
+    // disagree about which file a name refers to. Hashing is a read, so this is
+    // the plain resolver: a read-only subtree is still readable.
+    let mut targets: Vec<(String, String)> = Vec::new()
+    let mut refusals: Vec<(String, &'static str, String)> = Vec::new()
+    for named in &parsed.files {
+        let Ok(decoded) = percent::decode(named) else {
+            refusals.push((named.clone(), "invalid-path", "Invalid path encoding"))
+            continue
+        }
+        match resolve::strict(&serverroot, &decoded, audience) {
+            Some(path) => targets.push((named.clone(), path))
+            None => {
+                refusals.push((named.clone(), "not-found", "File was not found"))
+            }
+        }
+    }
+    let action = parsed.action.clone()
+    let work = move fn(emitter: Emitter) {
+        for refusal in &refusals {
+            emitter.item_err(&refusal.0, refusal.1, &refusal.2)
+        }
+        run_action(&emitter, &action, &targets, &globalroot, &serverroot, &actor, &auditroot)
+    }
+    streaming_response(context, Box::new(work))
+}
+
+/// The four actions, over paths that have already been resolved.
+fn run_action(
+    emitter: &Emitter,
+    action: &str,
+    targets: &[(String, String)],
+    globalroot: &str,
+    serverroot: &str,
+    actor: &str,
+    auditroot: &str,
+) {
+    if action == "list" {
+        let mut rows: Vec<json::Value> = Vec::new()
+        for target in targets {
+            rows.push(describe(globalroot, serverroot, &target.1))
+        }
+        emitter.results(&rows)
+        emitter.done(0)
+        return
+    }
+    if action == "forget" {
+        let mut removed = 0
+        let mut forgotten: Vec<String> = Vec::new()
+        for item in targets {
+            if forget(globalroot, &item.1) {
+                removed += 1
+                forgotten.push(item.1.clone())
+            }
+        }
+        flush(true)
+        if !forgotten.is_empty() {
+            audit::record(actor, "checksums: forget", auditroot, &forgotten)
+        }
+        emitter.info(&format("Forgot {removed} record(s)"))
+        emitter.done(0)
+        return
+    }
+    if action != "record" && action != "verify" {
+        emitter.err(
+            &format(
+                "Unknown checksum action \"{action}\". Expected list, record, verify or forget.",
+            ),
+        )
+        emitter.done(-1)
+        return
+    }
+    let recording = action == "record"
+    let total = targets.len()
+    let mut rows: Vec<json::Value> = Vec::new()
+    let mut mismatches = 0
+    let mut recorded: Vec<String> = Vec::new()
+    let mut index = 0
+    while index < total {
+        if emitter.is_closed() {
+            return
+        }
+        let named = targets[index].0.clone()
+        let path = targets[index].1.clone()
+        index += 1
+        emitter.info(
+            &format(
+                "[{index}/{total}] {} {}",
+                if recording {
+                    "Hashing"
+                } else {
+                    "Verifying"
+                },
+                resolve::display_path(serverroot, &path),
+            ),
+        )
+        let hashed = match hash_settled(&path) {
+            Ok(found) => found
+            Err(why) => {
+                let row = json!({
+                    "path": &resolve::display_path(serverroot, &path),
+                    "verdict": UNREADABLE,
+                })
+                rows.push(row)
+                emitter.item_err(&named, "io-failed", why)
+                continue
+            }
+        }
+        if recording {
+            if !record_digest(
+                globalroot,
+                &path,
+                &hashed.sha256,
+                hashed.size,
+                hashed.modified,
+                hashed.ino,
+            ) {
+                let row = json!({
+                    "path": &resolve::display_path(serverroot, &path),
+                    "verdict": UNRECORDED,
+                })
+                rows.push(row)
+                emitter.item_err(
+                    &named,
+                    "not-found",
+                    "Could not place this file relative to the server root, so no record was made",
+                )
+                continue
+            }
+            recorded.push(path.clone())
+            let row = json!({
+                "path": &resolve::display_path(serverroot, &path),
+                "verdict": VERIFIED,
+                "sha256": &hashed.sha256,
+                "size": hashed.size,
+            })
+            rows.push(row)
+            continue
+        }
+        let verdict = match lookup(globalroot, &path) {
+            Some(record) => {
+                compare(&record, &hashed.sha256, hashed.size, hashed.modified, hashed.ino)
+            }
+            None => UNRECORDED
+        }
+        if verdict == CORRUPT || verdict == STALE {
+            mismatches += 1
+        }
+        let row = json!({
+            "path": &resolve::display_path(serverroot, &path),
+            "verdict": verdict,
+            "sha256": &hashed.sha256,
+            "size": hashed.size,
+        })
+        rows.push(row)
+        // A corrupt file is a per-item error as well as a result row, so it
+        // reaches the retry/failure UI rather than only a table.
+        if verdict == CORRUPT {
+            emitter.item_err(
+                &named,
+                "checksum-mismatch",
+                "Contents changed but size and modification time did not — this is what silent corruption looks like",
+            )
+        }
+    }
+    if recording {
+        flush(true)
+        if !recorded.is_empty() {
+            audit::record(actor, "checksums: record", auditroot, &recorded)
+        }
+    }
+    emitter.results(&rows)
+    let summary = json!({"mismatches": mismatches})
+    emitter.summary(&summary)
+    emitter.done(
+        if mismatches > 0 {
+            -1
+        } else {
+            0
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+fn scratch(tag: &str) -> String {
+    let base = format("{}", std::fs::TempDir::with_prefix(&format("sfs-{tag}-")).unwrap().keep())
+    resolve::display_root(&base)
+}
+
+fn record_of(sha: &str, size: u64, modified: i64) -> json::Value {
+    json!({
+        "sha256": sha,
+        "size": size,
+        "modified": modified,
+        "recorded": 0,
+        "origin": "read",
+        "ino": 0,
+    })
+}
+
+#[test]
+fn a_matching_digest_verifies_even_when_the_mtime_moved() {
+    let record = record_of("abc", 10, 100)
+    assert(compare(&record, "abc", 10, 100, 0) == VERIFIED, "unchanged")
+    assert(compare(&record, "abc", 10, 999, 0) == VERIFIED, "a touch is not a change")
+}
+
+#[test]
+fn a_mismatch_with_unchanged_metadata_is_corruption_not_an_edit() {
+    let record = record_of("abc", 10, 100)
+    assert(compare(&record, "xyz", 12, 200, 0) == STALE, "edited")
+    assert(compare(&record, "xyz", 10, 200, 0) == STALE, "same size, later mtime")
+    assert(compare(&record, "xyz", 10, 100, 0) == CORRUPT, "same size, same mtime")
+}
+
+#[test]
+fn another_inode_is_another_file() {
+    let mut record = record_of("abc", 10, 100)
+    if let Some(members) = record.as_object() {
+        let mut copy = members.clone()
+        copy.insert("ino", json::Value::uint(7))
+        record = json::Value::object(copy)
+    }
+    // Same size, same mtime, different inode: a rename swap, not corruption.
+    assert(compare(&record, "xyz", 10, 100, 9) == STALE, "a different file")
+    assert(compare(&record, "xyz", 10, 100, 7) == CORRUPT, "the same file")
+}
+
+#[test]
+fn a_record_round_trips_through_the_store() {
+    reset_for_test()
+    let root = scratch("checksums-store")
+    let path = format("{root}/a.txt")
+    assert(fs::write_file(&path, b"abc", 420).is_ok(), "a file")
+    assert(record_digest(&root, &path, "deadbeef", 3, 1700, 5), "the file is under the root")
+    let Some(found) = lookup(&root, &path) else {
+        assert(false, "the record is there")
+        return
+    }
+    assert(text_of(&found, "sha256") == "deadbeef", "the digest")
+    assert(int_of(&found, "size") == 3, "the size")
+    assert(record_count() == 1, "one record")
+    assert(forget(&root, &path), "forgotten")
+    assert(lookup(&root, &path).is_none(), "gone")
+    assert(!forget(&root, &path), "twice is a no-op")
+}
+
+#[test]
+fn a_path_outside_the_root_is_not_recorded() {
+    reset_for_test()
+    let root = scratch("checksums-outside")
+    assert(!record_digest("/etc/hostname", &root, "x", 1, 0, 0), "nothing to key it by")
+    assert(record_count() == 0, "the store stayed empty")
+}
+
+#[test]
+fn hash_settled_pairs_the_digest_with_the_files_metadata() {
+    let root = scratch("checksums-hash")
+    let path = format("{root}/a.txt")
+    assert(fs::write_file(&path, b"abc", 420).is_ok(), "a file")
+    let Ok(hashed) = hash_settled(&path) else {
+        assert(false, "a readable file hashes")
+        return
+    }
+    assert(hashed.size == 3, "three bytes")
+    assert(
+        hashed.sha256 == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "sha256",
+    )
+    assert(hash_settled(&root).is_err(), "a directory is not hashed")
+}
+
+#[test]
+fn a_checksums_body_names_its_action_and_files() {
+    assert(parse_request(&json::Value::int(1)).is_err(), "a scalar is not a request")
+    let object = json!({"action": "verify", "files": ["/a.txt"]})
+    let Ok(parsed) = parse_request(&object) else {
+        assert(false, "a well-formed request parses")
+        return
+    }
+    assert(parsed.action == "verify", "the action")
+    assert(parsed.files.len() == 1, "one file")
+}

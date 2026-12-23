@@ -1,0 +1,1225 @@
+//! Content index: a per-file trigram signature, so a `content: 1` search reads
+//! only the files that could match.
+//!
+//! # A filter, never an answer
+//!
+//! The walk still enumerates the tree, applies every pruning rule and checks
+//! names exactly as before. What changes is the per-file content check: a file
+//! whose signature is fresh and lacks a trigram of some term is skipped without
+//! being opened; every other file is read and matched by the same code as
+//! before. The index can only turn a read into a skip, never add a result.
+//!
+//! # Fresh means the file has not moved since it was read
+//!
+//! An entry is used only when the file's current `(mtime, ctime, size, inode)`
+//! equals what was recorded and both times are `< r`, `r` being when the read began (whole
+//! seconds — the same rule `searchindex`'s directory listings use). The inode
+//! catches a replace-by-rename, and ctime an edit that restores its own mtime
+//! in place.
+//!
+//! # Signature
+//!
+//! Distinct byte trigrams of the contents folded by `search::fold_content` —
+//! the exact bytes `content_matches` searches — hashed twice into a bitset of
+//! about `BITS_PER_GRAM` bits per trigram. A term shorter than three bytes adds
+//! no constraint. Binary files (a NUL in the first `BINARY_SNIFF_BYTES`) are
+//! recorded as such and never match, as in the walk.
+//!
+//! # Building
+//!
+//! A background thread, woken when the name index finishes a walk or patch and
+//! by `scope::audit`, takes the name index's file list as its to-do list and
+//! re-reads only files whose size or mtime moved. It works in `SLICE`-long
+//! slices and rests twice as long after each, so it uses at most a third of one
+//! core. Bounded by `contentindexmaxmb` per file and `contentindexmaxtotalmb`
+//! overall; a file left out is simply read at query time.
+use std::collections::BTreeMap
+use std::collections::BTreeSet
+use std::fs::Metadata
+use std::json
+use std::sync::Arc
+use std::sync::LazyLock
+use std::sync::Mutex
+use std::sync::Notify
+use std::sync::atomic::AtomicBool
+use std::sync::atomic::AtomicU64
+use std::thread
+use std::time::Duration
+use std::time::Instant
+
+use pkg::config::load::StaticConfig
+use pkg::config::paths
+use pkg::config::persist
+use pkg::features::search
+use pkg::fsops::names
+use pkg::fsops::reserved::Audience
+use pkg::httpcore::app::Context
+use pkg::index
+use pkg::index::searchindex
+use pkg::sys::fs
+use pkg::sys::time
+use pkg::util::log
+
+/// The persisted index, inside the config directory (0600).
+pub const CONTENT_INDEX_FILE: &str = "shibafileservercontentindex.cfg"
+
+/// Config key: `0` switches the content index off. Absent means on.
+pub const ENABLE_KEY: &str = "contentindex"
+
+/// Config key: largest file indexed, MiB.
+const MAX_FILE_KEY: &str = "contentindexmaxmb"
+
+/// Config key: ceiling on the whole index in memory, MiB.
+const MAX_TOTAL_KEY: &str = "contentindexmaxtotalmb"
+
+const DEFAULT_MAX_FILE_MB: u64 = 4
+
+const DEFAULT_MAX_TOTAL_MB: u64 = 64
+
+/// Signature layout version. An older stored index is discarded (a rebuildable
+/// cache); a newer one is moved aside, not overwritten.
+const FORMAT: i64 = 2
+
+/// Target signature bits per distinct trigram.
+const BITS_PER_GRAM: usize = 4
+
+/// Largest signature, in `u64` words (128 KiB).
+const MAX_SIG_WORDS: usize = 1 << 14
+
+/// Work per slice before resting.
+const SLICE_MS: u64 = 200
+
+/// Rest after a slice, as a multiple of what it took.
+const REST_MULTIPLIER: u64 = 2
+
+/// Quiet period after a wake-up, so a burst is one pass.
+const QUIET: Duration = Duration::from_millis(3_000)
+
+/// Periodic pass, for anything no signal reported.
+const TICK_SECS: i64 = 60
+
+/// Minimum gap between two writes of the file.
+const SAVE_INTERVAL_SECS: i64 = 120
+
+/// Ceiling on reported-but-unread paths.
+const MAX_PENDING: usize = 4_096
+
+/// Rough per-entry overhead beyond key and signature, for the cap.
+const ENTRY_OVERHEAD: usize = 96
+
+// =====================================================================
+/// What identifies one version of a file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    m: i64
+    c: i64
+    s: u64
+    i: u64
+}
+
+/// One indexed file. Every member but `c` is required: an entry that does not
+/// read whole drops the stored index.
+#[derive(Clone, Serialize, Deserialize)]
+struct Entry {
+    /// mtime, unix seconds.
+    m: i64
+    /// ctime, unix seconds.
+    #[json(default)]
+    c: i64
+    /// Size in bytes.
+    s: u64
+    /// Inode.
+    i: u64
+    /// When the read began, unix seconds.
+    r: i64
+    /// Signature; `None` for a binary file.
+    #[json(with = "signature")]
+    g: Option<Vec<u64>>
+}
+
+/// A signature on the wire: its words' little-endian bytes as unpadded
+/// base64, or `null`.
+mod signature {
+    use std::json
+
+    use pkg::util::base64
+
+    pub fn to_json(value: &Option<Vec<u64>>) -> json::Value {
+        let Some(words) = value else {
+            return json::Value::Null
+        }
+        let mut bytes: Vec<u8> = Vec::new()
+        for word in words {
+            for byte in word.to_le_bytes() {
+                bytes.push(byte)
+            }
+        }
+        json::Value::text(&base64::Engine::StandardNoPad.encode(&bytes))
+    }
+
+    pub fn from_json(value: &json::Value) -> Result<Option<Vec<u64>>, json::JsonError> {
+        if value.is_null() {
+            return Ok(None)
+        }
+        let text = value.as_str().ok_or_else(bad)?
+        let bytes = base64::Engine::StandardNoPad.decode(text).map_err(fn(_) { bad() })?
+        if bytes.is_empty() || bytes.len() % 8 != 0 {
+            return Err(bad())
+        }
+        let mut words: Vec<u64> = Vec::new()
+        let mut at = 0
+        while at + 8 <= bytes.len() {
+            let mut chunk: [u8; 8] = [0; 8]
+            for i in 0..8 {
+                chunk[i] = bytes[at + i]
+            }
+            words.push(u64::from_le_bytes(chunk))
+            at += 8
+        }
+        Ok(Some(words))
+    }
+
+    fn bad() -> json::JsonError {
+        json::JsonError::of("expected base64 words")
+    }
+}
+
+impl Entry {
+    fn stamp(&self) -> Stamp {
+        Stamp {
+            m: self.m,
+            c: self.c,
+            s: self.s,
+            i: self.i,
+        }
+    }
+    /// Stamped strictly before its read began, so equality proves no later
+    /// write.
+    fn settled(&self) -> bool {
+        let latest = if self.m > self.c {
+            self.m
+        } else {
+            self.c
+        }
+        latest < self.r
+    }
+    fn cost(&self, key: &str) -> usize {
+        let words = match &self.g {
+            Some(found) => found.len() * 8
+            None => 0
+        }
+        key.len() + ENTRY_OVERHEAD + words
+    }
+}
+
+// =====================================================================
+struct State {
+    /// Absolute root the keys are relative to.
+    root: String
+    /// Keyed by root-relative path with a leading `/`.
+    files: BTreeMap<String, Entry>
+    /// Sum of `Entry::cost`.
+    bytes: usize
+    /// The total cap turned a file away.
+    capped: bool
+    /// A pass is running.
+    building: bool
+    /// Completed passes this process.
+    passes: u64
+    /// Keys reported changed and not yet re-read.
+    pending: BTreeSet<String>
+    dirty: bool
+    save_generation: u64
+    saved: Option<Instant>
+}
+
+impl State {
+    fn empty() -> State {
+        State {
+            root: String::new(),
+            files: BTreeMap::new(),
+            bytes: 0,
+            capped: false,
+            building: false,
+            passes: 0,
+            pending: BTreeSet::new(),
+            dirty: false,
+            save_generation: 0,
+            saved: None,
+        }
+    }
+}
+
+fn make_state() -> Mutex<State> {
+    Mutex::new(State::empty())
+}
+
+static STATE: LazyLock<Mutex<State>> = LazyLock::new(make_state)
+
+static ENABLED: AtomicBool = AtomicBool::new(false)
+
+static MAX_FILE: AtomicU64 = AtomicU64::new(DEFAULT_MAX_FILE_MB << 20)
+
+static MAX_TOTAL: AtomicU64 = AtomicU64::new(DEFAULT_MAX_TOTAL_MB << 20)
+
+/// Set by [`request_pass`], cleared by the builder thread.
+static REQUESTED: AtomicBool = AtomicBool::new(false)
+
+/// Wakes the builder after `REQUESTED` is set.
+static WAKE: Notify = Notify::new()
+
+/// Whether this process has joined the flush cycle yet.
+static REGISTERED: AtomicBool = AtomicBool::new(false)
+
+/// Sets the switches. `max_file`/`max_total` in bytes.
+pub fn configure(enabled: bool, max_file: u64, max_total: u64) {
+    ENABLED.store(enabled)
+    MAX_FILE.store(max_file)
+    MAX_TOTAL.store(max_total)
+}
+
+/// [`configure`] from the config keys; a zero or negative size falls back to
+/// its default.
+pub fn configure_from(config: &StaticConfig) {
+    let enabled = config.number(ENABLE_KEY, 1) != 0
+    let max_file = config.number(MAX_FILE_KEY, DEFAULT_MAX_FILE_MB as i64)
+    let max_total = config.number(MAX_TOTAL_KEY, DEFAULT_MAX_TOTAL_MB as i64)
+    let file_bytes = if max_file > 0 {
+        (max_file as u64) << 20
+    } else {
+        DEFAULT_MAX_FILE_MB << 20
+    }
+    let total_bytes = if max_total > 0 {
+        (max_total as u64) << 20
+    } else {
+        DEFAULT_MAX_TOTAL_MB << 20
+    }
+    configure(enabled, file_bytes, total_bytes)
+}
+
+/// Asks the builder for a pass soon.
+pub fn request_pass() {
+    REQUESTED.store(true)
+    WAKE.notify_one()
+}
+
+/// Drops the in-memory index (switched off).
+fn clear() {
+    let mut guard = STATE.force().lock()
+    let slot = &mut *guard
+    slot.files.clear()
+    slot.bytes = 0
+    slot.pending.clear()
+    slot.capped = false
+}
+
+/// Root-relative key for an absolute path under `root`.
+fn key_for(root: &str, path: &str) -> Option<String> {
+    // Keys are `/`-separated; on Windows both sides take that spelling first.
+    let root = paths::slashed(root)
+    let path = paths::slashed(path)
+    let path = path.as_str()
+    let trimmed = root.trim_end_matches('/')
+    if path == trimmed {
+        return None
+    }
+    let rest = path.strip_prefix(trimmed)?
+    if !rest.starts_with('/') || rest.len() <= 1 {
+        return None
+    }
+    Some(rest.to_string())
+}
+
+/// Records changed paths for re-reading.
+pub fn note_changed(paths: &[String]) {
+    if !ENABLED.load() || paths.is_empty() {
+        return
+    }
+    {
+        let mut guard = STATE.force().lock()
+        let slot = &mut *guard
+        if slot.root.is_empty() {
+            return
+        }
+        let root = slot.root.clone()
+        for path in paths {
+            if slot.pending.len() >= MAX_PENDING {
+                break
+            }
+            if let Some(key) = key_for(&root, path) {
+                let _added = slot.pending.insert(key)
+            }
+        }
+    }
+    request_pass()
+}
+
+// =====================================================================
+/// splitmix64's finalizer: fixed, so stored signatures stay valid.
+fn mix(value: u64) -> u64 {
+    let mut z = value
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb)
+    z ^ (z >> 31)
+}
+
+/// The two bit positions of trigram `gram` in a `bits`-bit signature.
+fn positions(gram: u32, bits: u64) -> (usize, usize) {
+    let hashed = mix(gram as u64 + 1)
+    let a = (hashed >> 32).wrapping_mul(bits) >> 32
+    let b = (hashed & 0xffff_ffff).wrapping_mul(bits) >> 32
+    (a as usize, b as usize)
+}
+
+fn gram_at(window: &[u8]) -> u32 {
+    ((window[0] as u32) << 16) | ((window[1] as u32) << 8) | window[2] as u32
+}
+
+fn has_bit(sig: &[u64], pos: usize) -> bool {
+    (sig[pos / 64] & (1u64 << pos % 64)) != 0
+}
+
+/// Reusable scratch for building signatures: a 2^24-bit seen-set plus the
+/// trigrams of the file being signed.
+struct Scratch {
+    seen: Vec<u64>
+    grams: Vec<u32>
+}
+
+impl Scratch {
+    fn new() -> Scratch {
+        let mut seen: Vec<u64> = Vec::new()
+        for at in 0..(1 << 24) / 64 {
+            seen.push(0)
+        }
+        Scratch {
+            seen,
+            grams: Vec::new(),
+        }
+    }
+    /// The signature of already-folded text.
+    fn signature(&mut self, folded: &[u8]) -> Vec<u64> {
+        self.grams.clear()
+        let mut at = 0
+        while at + 3 <= folded.len() {
+            let gram = gram_at(&folded[at..at + 3])
+            let word = gram as usize / 64
+            let bit = gram as usize % 64
+            if (self.seen[word] & (1u64 << bit)) == 0 {
+                self.seen[word] = self.seen[word] | (1u64 << bit)
+                self.grams.push(gram)
+            }
+            at += 1
+        }
+        let mut words = (self.grams.len() * BITS_PER_GRAM + 63) / 64
+        if words < 1 {
+            words = 1
+        }
+        if words > MAX_SIG_WORDS {
+            words = MAX_SIG_WORDS
+        }
+        let bits = (words * 64) as u64
+        let mut sig: Vec<u64> = Vec::new()
+        for index in 0..words {
+            sig.push(0)
+        }
+        for gram in self.grams.iter() {
+            let (a, b) = positions(*gram, bits)
+            sig[a / 64] = sig[a / 64] | (1u64 << a % 64)
+            sig[b / 64] = sig[b / 64] | (1u64 << b % 64)
+            self.seen[*gram as usize / 64] = 0
+        }
+        sig
+    }
+}
+
+fn stamp_of(meta: &Metadata) -> Stamp {
+    Stamp {
+        m: fs::mtime_secs(meta),
+        c: meta.ctime(),
+        s: meta.len(),
+        i: fs::ino(meta),
+    }
+}
+
+/// Reads and signs one file, or `None` when it cannot be read, is over
+/// `max_file`, or changed while being read.
+fn index_file(path: &str, max_file: u64, scratch: &mut Scratch) -> Option<Entry> {
+    let read_at = time::now_unix()
+    let before = fs::stat(path).ok()?
+    if !before.is_file() || before.len() > max_file {
+        return None
+    }
+    let bytes = fs::read_file(path).ok()?
+    let stamp = stamp_of(&before)
+    if bytes.len() as u64 != stamp.s {
+        return None
+    }
+    // Changed while it was being read: the signature would describe neither
+    // version.
+    let Ok(after) = fs::stat(path) else {
+        return None
+    }
+    if stamp_of(&after) != stamp {
+        return None
+    }
+    let g = if search::is_binary(&bytes) {
+        None
+    } else {
+        Some(scratch.signature(&search::fold_content(&bytes)))
+    }
+    Some(
+        Entry {
+            m: stamp.m,
+            c: stamp.c,
+            s: stamp.s,
+            i: stamp.i,
+            r: read_at,
+            g,
+        },
+    )
+}
+
+// =====================================================================
+// Query side.
+/// What the index says about one file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Not indexed, or changed since: read it.
+    Unknown
+    /// Fresh and cannot contain every term: skip it.
+    Excluded
+    /// Fresh and may match: read it to verify.
+    Candidate
+}
+
+/// One query's trigrams, per term.
+pub struct Query { terms: Vec<Vec<u32>> }
+
+impl Query {
+    /// `None` when the index is off or empty — the caller then reads every
+    /// file, exactly as without it.
+    pub fn new(terms: &[String]) -> Option<Query> {
+        if !ENABLED.load() {
+            return None
+        }
+        {
+            let guard = STATE.force().lock()
+            if guard.files.is_empty() {
+                return None
+            }
+        }
+        let mut per_term: Vec<Vec<u32>> = Vec::new()
+        for term in terms {
+            let bytes = term.as_bytes()
+            let mut grams: Vec<u32> = Vec::new()
+            let mut at = 0
+            while at + 3 <= bytes.len() {
+                grams.push(gram_at(&bytes[at..at + 3]))
+                at += 1
+            }
+            grams.sort()
+            grams.dedup()
+            per_term.push(grams)
+        }
+        Some(Query { terms: per_term })
+    }
+    /// Whether `path` (with `meta`, just stat'd) can be skipped.
+    pub fn check(&self, path: &str, meta: &Metadata) -> Verdict {
+        let current = stamp_of(meta)
+        let mut stale: Option<String> = None
+        {
+            let guard = STATE.force().lock()
+            let slot = &*guard
+            let Some(key) = key_for(&slot.root, path) else {
+                return Verdict::Unknown
+            }
+            let Some(entry) = slot.files.get(&key) else {
+                return Verdict::Unknown
+            }
+            if entry.stamp() == current && entry.settled() {
+                let Some(sig) = &entry.g else {
+                    // A binary file never matches, so it is skipped outright.
+                    return Verdict::Excluded
+                }
+                let bits = (sig.len() * 64) as u64
+                let mut may_match = true
+                for grams in self.terms.iter() {
+                    for gram in grams.iter() {
+                        let (a, b) = positions(*gram, bits)
+                        if !has_bit(sig, a) || !has_bit(sig, b) {
+                            may_match = false
+                        }
+                    }
+                }
+                return if may_match {
+                    Verdict::Candidate
+                } else {
+                    Verdict::Excluded
+                }
+            }
+            stale = Some(key)
+        }
+        // Changed since it was read: queue it.
+        let mut guard = STATE.force().lock()
+        let slot = &mut *guard
+        if let Some(key) = stale {
+            if slot.pending.len() < MAX_PENDING {
+                slot.pending.insert(key)
+            }
+        }
+        Verdict::Unknown
+    }
+}
+
+// =====================================================================
+// Building.
+/// Excluded from indexing whatever the name index lists.
+fn skipped(key: &str, path: &str) -> bool {
+    for part in key.split('/') {
+        if names::is_soft_deleted(part) {
+            return true
+        }
+    }
+    pkg::fsops::reserved::is_reserved(path, Audience::Served)
+}
+
+/// The keys to (re)read this pass, pruning entries the name index no longer
+/// lists.
+fn plan(root: &str) -> Vec<String> {
+    let max_file = MAX_FILE.load()
+    // Taken before the state lock: the name index's list has its own, and
+    // nesting the two would make the order matter.
+    let listed = searchindex::file_list(root)
+    let mut guard = STATE.force().lock()
+    let slot = &mut *guard
+    if slot.root != root {
+        slot.root = root.to_string()
+        slot.files.clear()
+        slot.bytes = 0
+        slot.capped = false
+    }
+    let mut pending: BTreeSet<String> = BTreeSet::new()
+    for key in slot.pending.iter() {
+        pending.insert(key.clone())
+    }
+    slot.pending.clear()
+    let Some(listed) = listed else {
+        let mut work: Vec<String> = Vec::new()
+        for key in pending.iter() {
+            work.push(key.clone())
+        }
+        return work
+    }
+    // The size cut-off is applied here rather than in `file_list`, so the one
+    // shared list is not rebuilt by whichever caller asked last.
+    let mut wanted: BTreeSet<String> = BTreeSet::new()
+    for entry in listed.iter() {
+        if entry.1 <= max_file {
+            wanted.insert(entry.0.clone())
+        }
+    }
+    let before = slot.files.len()
+    let mut doomed: Vec<String> = Vec::new()
+    for (key, _) in slot.files.iter() {
+        if !wanted.contains(key) && !pending.contains(key) {
+            doomed.push(key.clone())
+        }
+    }
+    for key in doomed.iter() {
+        slot.files.remove(key)
+    }
+    if slot.files.len() != before {
+        recount(slot)
+        mark_dirty(slot)
+    }
+    let mut work: Vec<String> = Vec::new()
+    for key in pending.iter() {
+        work.push(key.clone())
+    }
+    for entry in listed.iter() {
+        if entry.1 > max_file {
+            continue
+        }
+        let fresh = match slot.files.get(&entry.0) {
+            Some(found) => found.s == entry.1 && found.m == entry.2 && found.settled()
+            None => false
+        }
+        if !fresh {
+            work.push(entry.0.clone())
+        }
+    }
+    work.sort()
+    work.dedup()
+    work
+}
+
+fn recount(slot: &mut State) {
+    let mut total: usize = 0
+    for (key, entry) in slot.files.iter() {
+        total += entry.cost(key)
+    }
+    slot.bytes = total
+}
+
+fn mark_dirty(slot: &mut State) {
+    slot.dirty = true
+    slot.save_generation = slot.save_generation.wrapping_add(1)
+}
+
+/// Indexes keys popped from `work` until it is empty or the deadline passes.
+fn index_some(root: &str, work: &mut Vec<String>, deadline: Option<Instant>) {
+    let max_file = MAX_FILE.load()
+    let max_total = usize::saturating_from(MAX_TOTAL.load())
+    let mut scratch = Scratch::new()
+    while !work.is_empty() {
+        let key = work.pop().unwrap()
+        let path = format("{root}/{}", key.trim_start_matches('/'))
+        // The walk only content-checks regular files, never symlinks.
+        let regular = match fs::lstat(&path) {
+            Ok(meta) => meta.is_file()
+            Err(_) => false
+        }
+        let entry = if regular && !skipped(&key, &path) {
+            index_file(&path, max_file, &mut scratch)
+        } else {
+            None
+        }
+        let mut guard = STATE.force().lock()
+        let slot = &mut *guard
+        if slot.root != root {
+            return
+        }
+        let old = match slot.files.remove(&key) {
+            Some(found) => found.cost(&key)
+            None => 0
+        }
+        slot.bytes -= old
+        if let Some(found) = entry {
+            let cost = found.cost(&key)
+            if slot.bytes + cost <= max_total {
+                slot.bytes += cost
+                let _previous = slot.files.insert(key, found)
+            } else {
+                slot.capped = true
+            }
+        }
+        mark_dirty(slot)
+        if let Some(limit) = deadline {
+            if Instant::now() >= limit {
+                return
+            }
+        }
+    }
+}
+
+/// One budgeted pass: slices of work, each followed by twice as much rest, so
+/// the index uses at most a third of one core.
+fn run_pass(root: &str) {
+    {
+        let mut guard = STATE.force().lock()
+        let slot = &mut *guard
+        if slot.building {
+            return
+        }
+        slot.building = true
+    }
+    let mut work = plan(root)
+    let total = work.len()
+    let started = Instant::now()
+    while !work.is_empty() {
+        let slice = Instant::now()
+        index_some(root, &mut work, Some(slice + Duration::from_millis(SLICE_MS)))
+        if !ENABLED.load() {
+            break
+        }
+        if !work.is_empty() {
+            let taken = slice.elapsed().as_millis_u64()
+            thread::sleep(Duration::from_millis(taken * REST_MULTIPLIER))
+        }
+    }
+    {
+        let mut guard = STATE.force().lock()
+        let slot = &mut *guard
+        slot.building = false
+        slot.passes += 1
+    }
+    // A prune alone can dirty it.
+    register_flusher()
+    if total > 0 {
+        log::write_line(
+            &format(
+                "[contentindex] {total} file(s) considered in {} ms",
+                started.elapsed().as_millis(),
+            ),
+        )
+    }
+}
+
+/// Starts the builder thread. Loads the stored index first.
+pub fn spawn_builder(context: Arc<Context>) {
+    let _ = thread::spawn(
+        move fn() -> () {
+            let config = context.get().config()
+            configure_from(&config)
+            if ENABLED.load() {
+                load(&config.serverroot)
+            }
+            let mut pending_since: Option<Instant> = None
+            let mut next_tick = time::now_unix() + TICK_SECS
+            loop {
+                let requested = index::await_request(
+                    &REQUESTED,
+                    &WAKE,
+                    &mut pending_since,
+                    QUIET,
+                    index::wait_for_secs(next_tick - time::now_unix()),
+                )
+                let now = time::now_unix()
+                let mut due = false
+                if now >= next_tick {
+                    next_tick = now + TICK_SECS
+                    due = true
+                }
+                if !due && !requested {
+                    continue
+                }
+                let config = context.get().config()
+                configure_from(&config)
+                if ENABLED.load() {
+                    run_pass(&config.serverroot)
+                } else {
+                    clear()
+                }
+            }
+            return
+        },
+    )
+}
+
+// =====================================================================
+// Persistence.
+/// Joins the shared flush cycle, once per process.
+fn register_flusher() {
+    if REGISTERED.swap(true) {
+        return
+    }
+    persist::register(flush)
+}
+
+fn encode(slot: &State) -> json::Value {
+    let mut files = json::Object::new()
+    for (key, entry) in slot.files.iter() {
+        files.insert(key.clone(), entry.to_json())
+    }
+    json!({"root": slot.root, "format": FORMAT, "files": files})
+}
+
+fn save(slot: &State) -> bool {
+    let path = paths::state_path(CONTENT_INDEX_FILE)
+    let payload = persist::encode(&encode(slot), false)
+    match paths::write_atomic(&path, payload.as_bytes()) {
+        Ok(_) => true
+        Err(why) => {
+            log::write_line(&format("[contentindex] could not write {path}: {}", why.message()))
+            false
+        }
+    }
+}
+
+/// The flush cycle's entry.
+fn flush(force: bool) {
+    let mut snapshot: Option<json::Value> = None
+    let mut generation: u64 = 0
+    {
+        let mut guard = STATE.force().lock()
+        let slot = &mut *guard
+        if !slot.dirty {
+            return
+        }
+        if !force {
+            if let Some(saved) = slot.saved {
+                if i64::saturating_from(saved.elapsed().as_secs()) < SAVE_INTERVAL_SECS {
+                    return
+                }
+            }
+        }
+        snapshot = Some(encode(slot))
+        generation = slot.save_generation
+    }
+    let path = paths::state_path(CONTENT_INDEX_FILE)
+    let Some(value) = &snapshot else {
+        return
+    }
+    let payload = persist::encode(value, false)
+    let saved = match paths::write_atomic(&path, payload.as_bytes()) {
+        Ok(_) => true
+        Err(why) => {
+            log::write_line(&format("[contentindex] could not write {path}: {}", why.message()))
+            false
+        }
+    }
+    let mut guard = STATE.force().lock()
+    let slot = &mut *guard
+    if saved && slot.save_generation == generation {
+        slot.dirty = false
+    }
+    slot.saved = Some(Instant::now())
+}
+
+/// Loads the stored index. Its entries are usable at once: each is checked
+/// against a fresh stat when consulted.
+pub fn load(root: &str) {
+    let path = paths::state_path(CONTENT_INDEX_FILE)
+    if !fs::exists(&path) {
+        return
+    }
+    let value = persist::load_value("contentindex", &path)
+    let stored_format = value.get_i64("format").unwrap_or(0)
+    if stored_format > FORMAT {
+        persist::quarantine(&path, "contentindex", "newer")
+        return
+    }
+    let Some(found) = value.get_str("root") else {
+        return
+    }
+    let stored_root = found.to_string()
+    if stored_root != root || stored_format != FORMAT {
+        return
+    }
+    let mut files: BTreeMap<String, Entry> = BTreeMap::new()
+    let Some(object) = value.get_object("files") else {
+        return
+    }
+    for (key, item) in object.iter() {
+        let Ok(entry) = json::from_value::<Entry>(item) else {
+            return
+        }
+        files.insert(key.clone(), entry)
+    }
+    let mut guard = STATE.force().lock()
+    let slot = &mut *guard
+    slot.root = root.to_string()
+    slot.files = files
+    recount(slot)
+    log::write_line(&format("[contentindex] loaded {} file(s)", slot.files.len()))
+}
+
+/// For `searchindex::status()`.
+pub fn status() -> json::Value {
+    if !ENABLED.load() {
+        let object = json!({"state": "off"})
+        return object
+    }
+    let guard = STATE.force().lock()
+    let slot = &*guard
+    let state = if slot.passes == 0 && slot.files.is_empty() {
+        "building"
+    } else if slot.capped {
+        "capped"
+    } else {
+        "ready"
+    }
+    json!({
+        "state": state,
+        "files": slot.files.len(),
+        "bytes": slot.bytes,
+        "pending": slot.pending.len(),
+        "building": slot.building,
+    })
+}
+
+/// Whether the content index is switched on.
+pub fn enabled() -> bool {
+    ENABLED.load()
+}
+
+/// Empties the in-memory index, for a test.
+pub fn reset_for_test() {
+    let mut guard = STATE.force().lock()
+    let slot = &mut *guard
+    *slot = State::empty()
+    REQUESTED.store(false)
+}
+
+// =====================================================================
+/// A fresh directory for one test.
+fn scratch(name: &str) -> String {
+    let directory = format("/tmp/sfs-test-{}-{name}", std::process::id())
+    let _cleared = fs::remove_tree(&directory)
+    if let Err(why) = fs::mkdir(&directory, 493) {
+        panic(&why.message())
+    }
+    directory
+}
+
+#[test]
+fn a_signature_never_rejects_a_real_substring() {
+    let text = "The Quarterly Report — café naïve 東京 Москва Ärger fn main() { x += 1; }"
+    let folded = search::fold_content(text.as_bytes())
+    let mut scratch_pad = Scratch::new()
+    let sig = scratch_pad.signature(&folded)
+    let bits = (sig.len() * 64) as u64
+    for start in 0..folded.len() {
+        let mut end: usize = start + 1
+        while end <= folded.len() {
+            if let Ok(term) = std::str::from_utf8(&folded[start..end]) {
+                let bytes = term.as_bytes()
+                let mut present = true
+                let mut at = 0
+                while at + 3 <= bytes.len() {
+                    let (a, b) = positions(gram_at(&bytes[at..at + 3]), bits)
+                    if !has_bit(&sig, a) || !has_bit(&sig, b) {
+                        present = false
+                    }
+                    at += 1
+                }
+                assert(present, "rejected a real substring")
+            }
+            end += 1
+        }
+    }
+}
+
+#[test]
+fn a_signature_rejects_most_absent_terms() {
+    let mut text = String::new()
+    for index in 0..2_000 {
+        text.push_str(&format("word{index} "))
+    }
+    let mut scratch_pad = Scratch::new()
+    let sig = scratch_pad.signature(&search::fold_content(text.as_bytes()))
+    let bits = (sig.len() * 64) as u64
+    let absent = ["zebra", "quokka", "xylophone", "jumped", "haystack"]
+    for term in absent {
+        let bytes = term.as_bytes()
+        let mut present = true
+        let mut at = 0
+        while at + 3 <= bytes.len() {
+            let (a, b) = positions(gram_at(&bytes[at..at + 3]), bits)
+            if !has_bit(&sig, a) || !has_bit(&sig, b) {
+                present = false
+            }
+            at += 3
+        }
+        assert(!present, "an absent term passed the signature")
+    }
+}
+
+#[test]
+fn scratch_is_clean_after_each_signature() {
+    let mut scratch_pad = Scratch::new()
+    let a = scratch_pad.signature(b"abcdef")
+    let _ = scratch_pad.signature(b"zzzzzzzz")
+    let b = scratch_pad.signature(b"abcdef")
+    assert(a.len() == b.len(), "the same length")
+    for (index, &item) in a.iter().enumerate() {
+        assert(item == b[index], "the same signature")
+    }
+    for &item in &scratch_pad.seen {
+        assert(item == 0, "the seen-set is clean")
+    }
+}
+
+#[test]
+fn an_indexed_file_answers_a_query_and_skips_a_binary_one() {
+    reset_for_test()
+    configure(true, DEFAULT_MAX_FILE_MB << 20, DEFAULT_MAX_TOTAL_MB << 20)
+    let root = scratch("content-index")
+    let text_path = format("{root}/notes.txt")
+    if let Err(why) = fs::write_file(
+        &text_path,
+        b"the quarterly report mentions zebras and quokkas\n",
+        420,
+    ) {
+        panic(&why.message())
+    }
+    let binary_path = format("{root}/blob.bin")
+    let binary: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7]
+    if let Err(why) = fs::write_file(&binary_path, &binary, 420) {
+        panic(&why.message())
+    }
+    let mut scratch_pad = Scratch::new()
+    let mut text_entry = index_file(&text_path, 4 << 20, &mut scratch_pad)
+    assert(text_entry.is_some(), "the text file is indexed")
+    let mut binary_entry = index_file(&binary_path, 4 << 20, &mut scratch_pad)
+    // A listing read in the same second as the file was stamped is not
+    // trusted, so make the stored read time strictly later.
+    if let Some(found) = &mut text_entry {
+        found.r = found.m.max(found.c) + 1
+    }
+    if let Some(found) = &mut binary_entry {
+        found.r = found.m.max(found.c) + 1
+    }
+    let Some(found) = &binary_entry else {
+        panic("the binary file is still recorded")
+    }
+    assert(found.g.is_none(), "a binary file has no signature")
+    {
+        let mut guard = STATE.force().lock()
+        let slot = &mut *guard
+        slot.root = root.clone()
+        if let Some(found) = text_entry {
+            let _previous = slot.files.insert("/notes.txt", found)
+        }
+        if let Some(found) = binary_entry {
+            let _previous = slot.files.insert("/blob.bin", found)
+        }
+    }
+    let mut terms: Vec<String> = Vec::new()
+    terms.push("zebra")
+    let Some(query) = Query::new(&terms) else {
+        panic("the index is on and not empty")
+    }
+    let Ok(text_meta) = fs::stat(&text_path) else {
+        panic("the file is there")
+    }
+    assert(query.check(&text_path, &text_meta) == Verdict::Candidate, "a real hit")
+    let Ok(binary_meta) = fs::stat(&binary_path) else {
+        panic("the file is there")
+    }
+    assert(query.check(&binary_path, &binary_meta) == Verdict::Excluded, "a binary file")
+    let mut absent: Vec<String> = Vec::new()
+    absent.push("xylophone")
+    let Some(missing) = Query::new(&absent) else {
+        panic("the index is on")
+    }
+    assert(missing.check(&text_path, &text_meta) == Verdict::Excluded, "a term it lacks")
+    reset_for_test()
+    let _ = fs::remove_tree(&root)
+}
+
+#[test]
+fn a_replace_by_rename_is_not_trusted() {
+    reset_for_test()
+    configure(true, DEFAULT_MAX_FILE_MB << 20, DEFAULT_MAX_TOTAL_MB << 20)
+    let root = scratch("content-index-rename")
+    let path = format("{root}/notes.txt")
+    if let Err(why) = fs::write_file(&path, b"zebras here\n", 420) {
+        panic(&why.message())
+    }
+    let mut scratch_pad = Scratch::new()
+    let Some(mut entry) = index_file(&path, 4 << 20, &mut scratch_pad) else {
+        panic("the file is indexed")
+    }
+    assert(entry.c > 0, "a real ctime")
+    entry.r = entry.m.max(entry.c) + 1
+    let Ok(old_meta) = fs::stat(&path) else {
+        panic("the file is there")
+    }
+    {
+        let mut guard = STATE.force().lock()
+        let slot = &mut *guard
+        slot.root = root.clone()
+        let _previous = slot.files.insert("/notes.txt", entry)
+    }
+    // Same size and mtime, other bytes, renamed into place.
+    let other = format("{root}/other.txt")
+    if let Err(why) = fs::write_file(&other, b"quokkas now\n", 420) {
+        panic(&why.message())
+    }
+    if let Err(why) = fs::set_mtime(&other, old_meta.modified()) {
+        panic(&why.message())
+    }
+    if let Err(why) = fs::rename(&other, &path) {
+        panic(&why.message())
+    }
+    let mut terms: Vec<String> = Vec::new()
+    terms.push("quokkas")
+    let Some(query) = Query::new(&terms) else {
+        panic("the index is on")
+    }
+    let Ok(meta) = fs::stat(&path) else {
+        panic("the file is there")
+    }
+    assert(query.check(&path, &meta) == Verdict::Unknown, "the new file is read")
+    reset_for_test()
+    let _ = fs::remove_tree(&root)
+}
+
+#[test]
+fn a_stored_index_round_trips_through_the_state_file_schema() {
+    let mut files: BTreeMap<String, Entry> = BTreeMap::new()
+    files.insert(
+        "/a.txt",
+        Entry {
+            m: 1,
+            c: 0,
+            s: 3,
+            i: 4,
+            r: 5,
+            g: Some(Vec::from(&[1, u64::MAX, 0])),
+        },
+    )
+    files.insert(
+        "/b.bin",
+        Entry {
+            m: 1,
+            c: 0,
+            s: 3,
+            i: 4,
+            r: 5,
+            g: None,
+        },
+    )
+    let mut slot = State::empty()
+    slot.root = "/srv"
+    slot.files = files
+    let encoded = json::to_string(&encode(&slot))
+    let parsed = match json::parse(&encoded) {
+        Ok(found) => found
+        Err(why) => panic(why.message())
+    }
+    assert(parsed.get_i64("format") == Some(FORMAT), "the format")
+    assert(parsed.get_str("root") == Some("/srv"), "the root")
+    let Some(object) = parsed.get_object("files") else {
+        panic("the files map")
+    }
+    let Some(a) = object.get("/a.txt") else {
+        panic("the text file")
+    }
+    let Ok(back) = json::from_value::<Entry>(a) else {
+        panic("the entry reads back")
+    }
+    assert(
+        back.stamp() == Stamp {
+            m: 1,
+            c: 0,
+            s: 3,
+            i: 4,
+        },
+        "the stamp",
+    )
+    let Some(words) = &back.g else {
+        panic("the signature")
+    }
+    assert(words.len() == 3 && words[1] == u64::MAX, "the words")
+    let Some(b) = object.get("/b.bin") else {
+        panic("the binary file")
+    }
+    let Ok(found) = json::from_value::<Entry>(b) else {
+        panic("the entry reads back")
+    }
+    assert(found.g.is_none(), "a binary entry has no signature")
+}
+
+/// A state-file entry as the hand-written writer put it.
+const OLD_ENTRY: &str = "{\"m\":1,\"c\":0,\"s\":3,\"i\":4,\"r\":5,\"g\":\"AQAAAAAAAAD//////////wAAAAAAAAAA\"}"
+
+#[test]
+fn an_old_format_entry_reads_and_writes_the_same_bytes() {
+    let value = json::parse(OLD_ENTRY).unwrap()
+    let entry: Entry = json::from_value(&value).unwrap()
+    let Some(words) = &entry.g else {
+        panic("the signature")
+    }
+    assert(words.len() == 3 && words[0] == 1 && words[1] == u64::MAX, "the words")
+    assert(json::to_string(&entry.to_json()) == OLD_ENTRY, "written back byte for byte")
+    let bare = json::parse("{\"m\":1,\"s\":3,\"i\":4,\"r\":5,\"g\":null}").unwrap()
+    let entry: Entry = json::from_value(&bare).unwrap()
+    assert(entry.c == 0 && entry.g.is_none(), "c defaults, a null signature is none")
+    let broken = json::parse("{\"m\":1,\"s\":3,\"i\":4,\"r\":5,\"g\":\"AQ\"}").unwrap()
+    assert(json::from_value::<Entry>(&broken).is_err(), "a ragged signature is refused")
+    let missing = json::parse("{\"m\":1,\"s\":3,\"i\":4}").unwrap()
+    assert(json::from_value::<Entry>(&missing).is_err(), "a missing read time is refused")
+}

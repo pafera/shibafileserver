@@ -1,0 +1,20 @@
+//! Random bytes from the OS CSPRNG.
+use std::encoding::hex
+use std::random
+
+/// `count` random bytes.
+pub fn bytes(count: usize) -> Vec<u8> {
+    let mut buffer = vec![0u8; count]
+    random::fill(&mut buffer[..])
+    buffer
+}
+
+/// `count` random bytes as lowercase hex, so twice as many characters.
+pub fn hex_text(count: usize) -> String {
+    hex::encode(&bytes(count))
+}
+
+/// A random `u64` in `low..high`.
+pub fn range(low: u64, high: u64) -> u64 {
+    random::range(low, high)
+}

@@ -1,0 +1,276 @@
+//! Tests for the sys layer in a scratch directory under /tmp.
+use std::process::Command
+use std::process::Stdio
+use std::time::{Duration, Instant, SystemTime}
+
+use pkg::sys
+use pkg::util::time_fmt
+
+/// A fresh directory for one test.
+fn scratch(name: &str) -> String {
+    let directory = format("/tmp/sfs-test-{}-{name}", std::process::id())
+    let _cleared = sys::fs::remove_tree(&directory)
+    if let Err(why) = sys::fs::mkdir(&directory, 493) {
+        panic(&why.message())
+    }
+    directory
+}
+
+/// The text of `bytes`, with U+FFFD where they are not UTF-8.
+fn text_of(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+}
+
+/// The whole contents of `path` as text, or `""`.
+fn read_text(path: &str) -> String {
+    match sys::fs::read_file(path) {
+        Ok(bytes) => {
+            text_of(&bytes)
+        }
+        Err(_) => {
+            ""
+        }
+    }
+}
+
+/// Run `script` with `sh -c` and return its standard output, trimmed.
+fn shell(script: &str) -> String {
+    let mut command = Command::new("sh")
+    command.arg("-c")
+    command.arg(script)
+    match sys::proc::run_capture(&mut command, Duration::from_secs(30), 1048576) {
+        Ok(output) => {
+            text_of(&output.stdout).trim().to_string()
+        }
+        Err(_) => {
+            ""
+        }
+    }
+}
+
+#[test]
+fn stat_kinds_and_symlinks() {
+    let directory = scratch("stat")
+    let file = format("{directory}/a.txt")
+    if let Err(why) = sys::fs::write_file(&file, b"hello", 420) {
+        panic(&why.message())
+    }
+    let found = sys::fs::stat(&file).unwrap()
+    assert(found.is_file(), "a regular file")
+    assert(found.len() == 5, "five bytes")
+    let subdirectory = format("{directory}/sub")
+    if let Err(why) = sys::fs::mkdir(&subdirectory, 493) {
+        panic(&why.message())
+    }
+    assert(sys::fs::stat(&subdirectory).unwrap().is_dir(), "a directory")
+    let link = format("{directory}/link")
+    if let Err(why) = sys::fs::symlink(&file, &link) {
+        panic(&why.message())
+    }
+    assert(sys::fs::stat(&link).unwrap().is_file(), "stat follows a link")
+    assert(sys::fs::lstat(&link).unwrap().is_symlink(), "lstat does not")
+    assert(sys::fs::read_link(&link).unwrap().as_str() == file, "the link's target")
+    // `/tmp` is itself a link on macOS, so compare the two resolutions.
+    assert(
+        sys::fs::realpath(&link).unwrap().as_str() == sys::fs::realpath(&file).unwrap().as_str(),
+        "realpath resolves",
+    )
+    let entries = sys::fs::read_dir(&directory).unwrap()
+    assert(entries.len() == 3, "three entries")
+    if let Err(why) = sys::fs::remove_tree(&directory) {
+        panic(&why.message())
+    }
+    assert(!sys::fs::exists(&directory), "the tree is gone")
+}
+
+#[test]
+fn rename_noreplace_refuses_an_occupied_target() {
+    let directory = scratch("rename")
+    let from = format("{directory}/from.txt")
+    let to = format("{directory}/to.txt")
+    let _wrote = sys::fs::write_file(&from, b"from", 420)
+    let _wrote = sys::fs::write_file(&to, b"to", 420)
+    let Err(why) = sys::fs::rename_noreplace(&from, &to) else {
+        panic("an occupied target was replaced")
+    }
+    assert(*why.kind() == std::io::ErrorKind::AlreadyExists, "the error kind")
+    assert(read_text(&from) == "from", "the source is intact")
+    assert(read_text(&to) == "to", "the target is intact")
+    let moved = format("{directory}/moved.txt")
+    if let Err(why) = sys::fs::rename_noreplace(&from, &moved) {
+        panic(&why.message())
+    }
+    assert(read_text(&moved) == "from", "the source moved")
+    assert(!sys::fs::exists(&from), "the source is gone")
+    let _cleared = sys::fs::remove_tree(&directory)
+}
+
+#[test]
+fn write_atomic_leaves_mode_0600_and_no_staging_file() {
+    let directory = scratch("atomic")
+    let path = format("{directory}/state.cfg")
+    if let Err(why) = sys::fs::write_atomic(&path, b"{\"v\":1}", 384) {
+        panic(&why.message())
+    }
+    assert(read_text(&path) == "{\"v\":1}", "the bytes")
+    let mode = sys::fs::stat(&path).unwrap().permissions().mode()
+    assert((mode & 511) == 384, "mode 0600")
+    let entries = sys::fs::read_dir(&directory).unwrap()
+    assert(entries.len() == 1, "no staging file left behind")
+    let _cleared = sys::fs::remove_tree(&directory)
+}
+
+#[test]
+fn copy_file_keeps_the_bytes_and_the_mode() {
+    let directory = scratch("copy")
+    let from = format("{directory}/from.bin")
+    let to = format("{directory}/to.bin")
+    let _wrote = sys::fs::write_file(&from, b"0123456789", 420)
+    match sys::fs::copy_file(&from, &to, true) {
+        Ok(copied) => {
+            assert(copied == 10, "ten bytes copied")
+        }
+        Err(why) => {
+            panic(&why.message())
+        }
+    }
+    assert(read_text(&to) == "0123456789", "the bytes")
+    if let Ok(_) = sys::fs::copy_file(&from, &to, true) {
+        panic("an occupied target was replaced")
+    }
+    let _cleared = sys::fs::remove_tree(&directory)
+}
+
+#[test]
+fn run_capture_reads_both_pipes_and_the_code() {
+    let mut command = Command::new("sh")
+    command.arg("-c")
+    command.arg("echo out; echo err 1>&2; exit 3")
+    match sys::proc::run_capture(&mut command, Duration::from_secs(30), 65536) {
+        Ok(output) => {
+            assert(output.code == 3, "exit code 3")
+            assert(text_of(&output.stdout) == "out\n", "stdout")
+            assert(text_of(&output.stderr) == "err\n", "stderr")
+            assert(!output.timed_out, "not timed out")
+        }
+        Err(why) => {
+            panic(&why.message())
+        }
+    }
+}
+
+#[test]
+fn run_capture_kills_a_child_that_overruns() {
+    let mut command = Command::new("sh")
+    command.arg("-c")
+    command.arg("sleep 5")
+    command.process_group(0)
+    let started = Instant::now()
+    match sys::proc::run_capture(&mut command, Duration::from_millis(200), 65536) {
+        Ok(output) => {
+            assert(output.timed_out, "timed out")
+            assert(started.elapsed() < Duration::from_secs(4), "it did not wait for the sleep")
+        }
+        Err(why) => {
+            panic(&why.message())
+        }
+    }
+}
+
+#[test]
+fn terminate_children_stops_a_process_group() {
+    let mut command = Command::new("sh")
+    command.arg("-c")
+    command.arg("sleep 30")
+    command.process_group(0)
+    command.stdin(Stdio::null())
+    command.stdout(Stdio::null())
+    command.stderr(Stdio::null())
+    let mut child = match command.spawn() {
+        Ok(found) => found
+        Err(why) => panic(&why.message())
+    }
+    let pid = child.id()
+    sys::proc::track_child(pid)
+    let stopped = sys::proc::terminate_children(Duration::from_secs(2))
+    assert(stopped == 1, "one process group was signalled")
+    // Gone, not merely signalled: the child is reaped now rather than after the
+    // thirty seconds it was asked to sleep.
+    match child.wait_timeout(Duration::from_secs(5)) {
+        Ok(Some(_status)) => {}
+        _ => panic("the child outlived the grace")
+    }
+}
+
+#[test]
+fn run_capture_caps_what_it_keeps() {
+    let mut command = Command::new("sh")
+    command.arg("-c")
+    command.arg("yes 0123456789 | head -c 100000")
+    match sys::proc::run_capture(&mut command, Duration::from_secs(30), 1024) {
+        Ok(output) => {
+            assert(output.code == 0, "exit code 0")
+            assert(output.stdout.len() == 1024, "capped at 1024 bytes")
+        }
+        Err(why) => {
+            panic(&why.message())
+        }
+    }
+}
+
+#[test]
+fn date_formatting_matches_date_utc() {
+    let stamps = [0i64, 951782400, 1700000000]
+    for stamp in &stamps {
+        let moment = SystemTime::from_epoch(Duration::from_secs(u64::saturating_from(*stamp)))
+        let script = format(
+            "date -u -r {} \"+%Y-%m-%d %H:%M:%S\" 2>/dev/null || date -u -d @{} \"+%Y-%m-%d %H:%M:%S\"",
+            *stamp,
+            *stamp,
+        )
+        let expected = shell(&script)
+        let found = time_fmt::log_stamp_utc(moment)
+        assert(found.slice_range(0, 19) == expected, "the civil date")
+    }
+}
+
+#[test]
+fn http_dates_round_trip() {
+    assert(
+        time_fmt::http_date(SystemTime::unix_epoch()) == "Thu, 01 Jan 1970 00:00:00 GMT",
+        "the epoch",
+    )
+    let leap = SystemTime::from_epoch(Duration::from_secs(951782400))
+    assert(time_fmt::http_date(leap) == "Tue, 29 Feb 2000 00:00:00 GMT", "the leap day")
+    let Some(found) = time_fmt::parse_http_date("Tue, 29 Feb 2000 00:00:00 GMT") else {
+        panic("an HTTP date did not parse")
+    }
+    assert(found.duration_since_epoch().as_secs() == 951782400, "parsed back")
+    assert(time_fmt::rfc3339(leap) == "2000-02-29T00:00:00Z", "RFC 3339")
+}
+
+#[test]
+fn utc_offset_matches_date() {
+    let zone = shell("date +%z")
+    if zone.len() == 5 {
+        let hours = zone.slice_range(1, 3).parse::<i32>().unwrap_or(0)
+        let minutes = zone.slice_range(3, 5).parse::<i32>().unwrap_or(0)
+        let mut expected = hours * 3600 + minutes * 60
+        if zone.slice_range(0, 1) == "-" {
+            expected = -expected
+        }
+        assert(sys::time::utc_offset(SystemTime::now()) == expected, "the local offset")
+    }
+}
+
+#[test]
+fn random_hex_has_the_right_length() {
+    let first = sys::rand::hex_text(16)
+    let second = sys::rand::hex_text(16)
+    assert(first.len() == 32, "32 hex characters")
+    assert(first != second, "two draws differ")
+    for index in 0..first.len() {
+        let byte = first.as_bytes()[index]
+        assert((byte >= b'0' && byte <= b'9') || (byte >= b'a' && byte <= b'f'), "lowercase hex")
+    }
+}

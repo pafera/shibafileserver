@@ -1,0 +1,19 @@
+{
+  "fixture": "listing",
+  "config": {"writepassword": "w"},
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/search",
+      "json": {"foldername": "/", "searchterm": "z", "stream": 1},
+      "compare": ["status", "headers:Content-Type"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/search",
+      "json": {"foldername": "/", "searchterm": "", "stream": 1},
+      "compare": ["status", "headers:Content-Type"]
+    }
+  ]
+}

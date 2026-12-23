@@ -1,0 +1,7 @@
+[
+  {"status": 200},
+  {"json": {"discovery": {"deep": true, "mdns_active": "<masked>", "mdns_count": "<masked>", "sweep_count": "<masked>"}, "servers": "<masked>"}, "status": 200},
+  {"status": 400},
+  {"status": 400},
+  {"status": 200}
+]

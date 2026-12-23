@@ -1,0 +1,1474 @@
+//! Share links: `POST /_fileapi/shares` and the unauthenticated `/s/{token}`
+//! routes.
+//!
+//! A share is a *stored* capability: a token in `shibafileservershares.cfg`
+//! naming one path under one root, optionally password-protected, budgeted by
+//! download count and by bytes per minute, and revocable. That is the whole
+//! difference from a `?dl=` download link, which is stateless and grants only
+//! what the caller already had.
+//!
+//! Every route under `/s/` is unauthenticated by design — the token *is* the
+//! credential — so each one applies the same gates in the same order: expiry,
+//! password, drop-box, root, containment, hidden.
+use std::json
+use std::sync::Arc
+use std::sync::LazyLock
+use std::sync::Mutex
+use std::sync::atomic::AtomicBool
+use std::sync::atomic::AtomicU64
+
+use pkg::auth::access
+use pkg::auth::session
+use pkg::auth::session::Session
+use pkg::compress::zipwrite
+use pkg::config::paths
+use pkg::config::persist
+use pkg::crypto::argon2
+use pkg::features::page
+use pkg::features::serve
+use pkg::features::zipstream
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::fsops::upload::WholeWriter
+use pkg::fsops::upload::is_safe_upload_filename
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::BodyStream
+use pkg::httpcore::response::Response
+use pkg::httpcore::response::ResponseBody
+use pkg::sys::fs
+use pkg::sys::rand
+use pkg::sys::time
+use pkg::util::error::SfsError
+use pkg::util::html
+use pkg::util::log
+use pkg::util::percent
+
+/// The state file, in the config directory.
+pub const SHARES_FILE: &str = "shibafileservershares.cfg"
+
+/// 32 random bytes, spelled in hex, is the token.
+const TOKEN_BYTES: usize = 32
+
+const SECONDS_PER_DAY: i64 = 86400
+
+/// About a century, so the seconds conversion and the `now +` add stay well
+/// inside `i64` for any day count a client can send.
+const MAX_EXPIRES_DAYS: i64 = 36500
+
+/// How many unlocked tokens one session remembers: the whole session is a
+/// cookie, and an unbounded list would eventually push the access level out.
+const MAX_UNLOCKED_SHARES: usize = 8
+
+/// The rolling window the per-link byte budget is measured over.
+const BYTE_WINDOW_SECS: i64 = 60
+
+// ---------------------------------------------------------------------------
+// The store
+// ---------------------------------------------------------------------------
+struct Shares {
+    /// The `shares` array, as stored: unknown fields in a record survive a
+    /// rewrite, which is what lets a later build add one without a migration.
+    records: Vec<json::Value>
+}
+
+static SHARES: LazyLock<Mutex<Shares>> = LazyLock::new(load)
+
+static DIRTY: AtomicBool = AtomicBool::new(false)
+
+static REGISTERED: Mutex<bool> = Mutex::new(false)
+
+/// Reads the file once, on first use.
+fn load() -> Mutex<Shares> {
+    let mut shares = Shares { records: Vec::new() }
+    let path = paths::state_path(SHARES_FILE)
+    let value = persist::load_value("shares", &path)
+    let items = match value.get("shares") {
+        Some(found) => {
+            match found.as_array() {
+                Some(list) => list.clone()
+                None => Vec::new()
+            }
+        }
+        None => Vec::new()
+    }
+    for item in &items {
+        if item.as_object().is_some() {
+            shares.records.push(item.clone())
+        }
+    }
+    Mutex::new(shares)
+}
+
+/// The document as it goes to disk.
+fn document(records: &[json::Value]) -> json::Value {
+    json!({"shares": records.to_vec()})
+}
+
+/// Marks the file as needing a write, and registers the flusher once.
+fn mark_dirty() {
+    DIRTY.store(true)
+    let mut registered = REGISTERED.lock()
+    if !*registered {
+        *registered = true
+        persist::register(flush)
+    }
+}
+
+/// Writes the file if it has an unwritten change.
+pub fn flush(_force: bool) {
+    let dirty = DIRTY.swap(false)
+    if !dirty {
+        return
+    }
+    let records = {
+        let mut shares = SHARES.lock()
+        shares.records.clone()
+    }
+    let path = paths::state_path(SHARES_FILE)
+    let payload = persist::encode(&document(&records), true)
+    if let Err(why) = paths::write_atomic(&path, payload.as_bytes()) {
+        DIRTY.store(true)
+        log::write_line(&format("[shares] could not write {path}: {}", why.message()))
+    }
+}
+
+/// The records, for a reader that only looks.
+fn snapshot() -> Vec<json::Value> {
+    let mut shares = SHARES.lock()
+    shares.records.clone()
+}
+
+/// The record whose token is `token`, compared in constant time.
+fn find(token: &str) -> Option<json::Value> {
+    let records = snapshot()
+    let mut found: Option<json::Value> = None
+    for record in &records {
+        if token_equals(&text_of(record, "token"), token) {
+            found = Some(record.clone())
+        }
+    }
+    found
+}
+
+/// Compares two tokens without leaking where they differ.
+fn token_equals(left: &str, right: &str) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    pkg::crypto::ct_eq(left.as_bytes(), right.as_bytes())
+}
+
+// ---------------------------------------------------------------------------
+// Record helpers
+// ---------------------------------------------------------------------------
+fn text_of(record: &json::Value, name: &str) -> String {
+    match record.get(name) {
+        Some(found) => {
+            match found.as_str() {
+                Some(text) => text.to_string()
+                None => String::new()
+            }
+        }
+        None => String::new()
+    }
+}
+
+fn number_of(record: &json::Value, name: &str) -> i64 {
+    match record.get(name) {
+        Some(found) => {
+            found.as_i64().unwrap_or(0)
+        }
+        None => 0
+    }
+}
+
+fn flag_of(record: &json::Value, name: &str) -> bool {
+    match record.get(name) {
+        Some(found) => {
+            found.as_bool().unwrap_or(false)
+        }
+        None => false
+    }
+}
+
+/// Whether `expires` (0 = never) has passed.
+pub fn is_expired(expires: i64, now: i64) -> bool {
+    if expires == 0 {
+        return false
+    }
+    expires <= now
+}
+
+/// Whether this record accepts anonymous uploads.
+///
+/// `writable` is the only persisted permission field, and a drop box is
+/// uploadable by definition — but the inference runs one way only, so a
+/// hand-edited record cannot gain a write permission from `uploadonly`.
+pub fn allows_upload(record: &json::Value) -> bool {
+    flag_of(record, "writable")
+}
+
+/// Whether this record serves nothing and accepts uploads only.
+pub fn is_upload_only(record: &json::Value) -> bool {
+    flag_of(record, "uploadonly")
+}
+
+/// The stored Argon2 hash, or `None` when the link is open.
+fn password_hash(record: &json::Value) -> Option<String> {
+    let stored = text_of(record, "password")
+    if stored.is_empty() {
+        return None
+    }
+    Some(stored)
+}
+
+/// The root the token was minted against.
+///
+/// Not the recipient's — a share recipient has no account — and not the global
+/// one, which is what let a scoped creator's relative path be re-resolved
+/// against the whole tree. A record without one predates the field and is
+/// served from the global root, which is what it was minted against.
+fn serving_root(context: &Context, record: &json::Value) -> Option<String> {
+    let stored = text_of(record, "root")
+    if stored.is_empty() {
+        return Some(context.serverroot())
+    }
+    resolve::canonical_root(&stored)
+}
+
+fn path_hidden(context: &Context, path: &str) -> bool {
+    // The chain question, not the one-directory question: a file has no
+    // `.shibapolicy` of its own, and asking it for one fails closed and hides
+    // every shared file.
+    pkg::fsops::folderpolicy::is_hidden(&context.serverroot(), path, Audience::Served)
+}
+
+/// Whether `record`'s path is inside `scope`, for a scoped caller's list.
+fn within_scope(context: &Context, record: &json::Value, scope: &str) -> bool {
+    let Some(root) = serving_root(context, record) else {
+        return false
+    }
+    let base = resolve::canonical_root(scope).unwrap_or_else(fn() { scope.to_string() })
+    root == base
+}
+
+// ---------------------------------------------------------------------------
+// Limits
+// ---------------------------------------------------------------------------
+/// One in-flight transfer, released when the body is dropped.
+pub struct Slot {
+    key: String
+    seq: u64
+}
+
+static SLOTS: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new())
+
+static SLOT_SEQ: AtomicU64 = AtomicU64::new(0)
+
+/// Takes one of `limit` concurrent slots for `token`, or reports that the link
+/// is at its fan-out ceiling.
+fn acquire_slot(token: &str, limit: i64) -> Option<Slot> {
+    if limit <= 0 {
+        return Some(
+            Slot {
+                key: String::new(),
+                seq: 0,
+            },
+        )
+    }
+    let mut slots = SLOTS.lock()
+    let mut live: u64 = 0
+    for at in 0..slots.len() {
+        if (*slots)[at].0 == token {
+            live += 1
+        }
+    }
+    if i64::saturating_from(live) >= limit {
+        return None
+    }
+    let seq = SLOT_SEQ.fetch_add(1) + 1
+    slots.push((token.to_string(), seq))
+    Some(
+        Slot {
+            key: token.to_string(),
+            seq,
+        },
+    )
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if self.key.is_empty() {
+            return
+        }
+        let mut slots = SLOTS.lock()
+        let mut index = 0
+        while index < slots.len() {
+            let same_key = (*slots)[index].0.as_str() == self.key.as_str()
+            let same_seq = (*slots)[index].1 == self.seq
+            if same_key && same_seq {
+                let _ = slots.remove(index)
+                return
+            }
+            index += 1
+        }
+    }
+}
+
+/// One (token, address) byte window.
+struct Window {
+    key: String
+    start: i64
+    bytes: u64
+}
+
+static WINDOWS: Mutex<Vec<Window>> = Mutex::new(Vec::new())
+
+/// Charges `bytes` against `token`'s window for `ip`, or reports how long to
+/// wait.
+fn admit_bytes(token: &str, ip: &str, bytes: u64, limit: u64) -> Result<(), i64> {
+    if limit == 0 {
+        return Ok(())
+    }
+    let now = time::now_unix()
+    let key = format("{token}\n{ip}")
+    let mut windows = WINDOWS.lock()
+    let mut index = 0
+    while index < windows.len() {
+        let expired = now - (*windows)[index].start >= BYTE_WINDOW_SECS
+        if expired {
+            let _ = windows.remove(index)
+            continue
+        }
+        index += 1
+    }
+    for at in 0..windows.len() {
+        if (*windows)[at].key.as_str() == key.as_str() {
+            let used = (*windows)[at].bytes
+            if used + bytes > limit {
+                let left = BYTE_WINDOW_SECS - (now - (*windows)[at].start)
+                return Err(
+                    if left > 0 {
+                        left
+                    } else {
+                        1
+                    },
+                )
+            }
+            (*windows)[at].bytes = used + bytes
+            return Ok(())
+        }
+    }
+    windows.push(
+        Window {
+            key,
+            start: now,
+            bytes,
+        },
+    )
+    Ok(())
+}
+
+/// Whether `token` may serve one more file body, claiming it when it may.
+fn claim_download(token: &str) -> bool {
+    let mut shares = SHARES.lock()
+    for index in 0..shares.records.len() {
+        if token_equals(&text_of(&shares.records[index], "token"), token) {
+            let max = number_of(&shares.records[index], "maxdownloads")
+            let used = number_of(&shares.records[index], "downloads")
+            if max > 0 && used >= max {
+                return false
+            }
+            let next = (used + 1).to_json()
+            let Some(object) = shares.records[index].as_object() else {
+                return false
+            }
+            let mut copy = object.clone()
+            copy.insert("downloads", next)
+            shares.records[index] = json::Value::Object(copy)
+            mark_dirty()
+            return true
+        }
+    }
+    false
+}
+
+/// Records `bytes` against a share's lifetime upload counter.
+fn record_upload_bytes(token: &str, bytes: u64) {
+    let mut shares = SHARES.lock()
+    for index in 0..shares.records.len() {
+        if token_equals(&text_of(&shares.records[index], "token"), token) {
+            let used = number_of(&shares.records[index], "uploadedbytes")
+            let Some(object) = shares.records[index].as_object() else {
+                return
+            }
+            let mut copy = object.clone()
+            copy.insert("uploadedbytes", (used + i64::saturating_from(bytes)).to_json())
+            shares.records[index] = json::Value::Object(copy)
+            mark_dirty()
+            return
+        }
+    }
+}
+
+/// Drops expired records, which the 60 s tick calls.
+pub fn purge_expired(now: i64) -> usize {
+    let mut shares = SHARES.lock()
+    let before = shares.records.len()
+    let mut kept: Vec<json::Value> = Vec::new()
+    for record in &shares.records {
+        if is_expired(number_of(record, "expires"), now) {
+            continue
+        }
+        kept.push(record.clone())
+    }
+    let removed = before - kept.len()
+    if removed > 0 {
+        shares.records = kept
+        mark_dirty()
+    }
+    removed
+}
+
+// ---------------------------------------------------------------------------
+// The API
+// ---------------------------------------------------------------------------
+/// One parsed `/_fileapi/shares` request.
+#[derive(Deserialize)]
+struct SharesRequest {
+    #[json(default = "list_command", error = "`command` is not a string", check = "known_command")]
+    command: String
+    #[json(default, alias = "dirname", alias = "foldername", alias = "filename", alias = "filepath", error = "`path` is not a string")]
+    path: String
+    #[json(default, error = "`expiresdays` is not an integer")]
+    expiresdays: i64
+    #[json(default, error = "`writable` is not a boolean")]
+    writable: bool
+    #[json(default, error = "`password` is not a string")]
+    password: String
+    #[json(default, error = "`maxdownloads` is not an integer")]
+    maxdownloads: i64
+    #[json(default, error = "`uploadonly` is not a boolean")]
+    uploadonly: bool
+    #[json(default, error = "`maxdownloadbytesperminute` is not an integer")]
+    maxdownloadbytesperminute: i64
+    #[json(default, error = "`maxconcurrentdownloads` is not an integer")]
+    maxconcurrentdownloads: i64
+    #[json(default, error = "`token` is not a string")]
+    token: String
+}
+
+fn list_command() -> String {
+    "list".to_string()
+}
+
+fn known_command(command: &String) -> Result<(), String> {
+    if command != "create" && command != "list" && command != "revoke" {
+        return Err(
+            format("unknown variant `{command}`, expected one of `create`, `list`, `revoke`"),
+        )
+    }
+    Ok(())
+}
+
+/// The request body, strictly: only the fields above, and no others.
+fn parse_request(value: &json::Value) -> Result<SharesRequest, String> {
+    let Some(object) = value.as_object() else {
+        return Err("invalid type: expected a map")
+    }
+    let known: [&'static str; 11] = [
+        "command",
+        "path",
+        "dirname",
+        "foldername",
+        "filename",
+        "filepath",
+        "expiresdays",
+        "writable",
+        "password",
+        "maxdownloads",
+        "uploadonly",
+    ]
+    let also_known: [&'static str; 3] = [
+        "maxdownloadbytesperminute",
+        "maxconcurrentdownloads",
+        "token",
+    ]
+    for (key, _value) in object.iter() {
+        let mut ok = key == "csrf_token"
+        for name in known {
+            if key == name {
+                ok = true
+            }
+        }
+        for name in also_known {
+            if key == name {
+                ok = true
+            }
+        }
+        if !ok {
+            return Err(format("unknown field `{key}`"))
+        }
+    }
+    json::from_value(value).map_err(fn(why) { why.message().to_string() })
+}
+
+/// The scheme, host and basepath a minted link starts with.
+///
+/// The advertised address, not the request's `Host`: a share link is handed to
+/// somebody else, and one built from the caller's own spelling works only where
+/// it was copied.
+fn base_url(context: &Context) -> String {
+    let config = context.config()
+    let ip = pkg::sys::host::preferred_ip()
+    share_base(pkg::tls_setup::scheme(&config), &ip, config.port, &config.basepath)
+}
+
+/// `scheme://ip:port/basepath`; `scheme` follows TLS.
+fn share_base(scheme: &str, ip: &str, port: u16, basepath: &str) -> String {
+    format("{scheme}://{ip}:{port}{basepath}")
+}
+
+/// `POST /_fileapi/shares`: `create`, `list` or `revoke`.
+pub fn shares_api(context: &Context, request: &mut Request) -> Response {
+    let body = request.read_json_default()?
+    let parsed = match parse_request(&body) {
+        Ok(found) => found
+        Err(message) => {
+            return Response::error("invalid-request", &format("Invalid request: {message}"))
+        }
+    }
+    let serverroot = page::served_root(context, request)
+    let config = context.config()
+    let now = time::now_unix()
+    if parsed.command == "create" {
+        if parsed.path.is_empty() {
+            return Response::error("invalid-request", "Missing path")
+        }
+        let decoded = match percent::decode(&parsed.path) {
+            Ok(found) => found
+            Err(_) => parsed.path.clone()
+        }
+        // Scoped: a user may only mint a share for a path they can see.
+        // Resolving against the global root would let a confined account mint
+        // a public link to any file on the server.
+        let found = resolve::read_with_flags(&serverroot, &decoded, config.flags, Audience::Served)
+        if found.is_none() {
+            return Response::error("not-found", "Could not find the file or folder to share")
+        }
+        if parsed.expiresdays < 0 {
+            return Response::error(
+                "invalid-request",
+                "expiresdays must be 0 (never) or a positive number of days",
+            )
+        }
+        let expires = if parsed.expiresdays > 0 {
+            now + parsed.expiresdays.min(MAX_EXPIRES_DAYS) * SECONDS_PER_DAY
+        } else {
+            0
+        }
+        let uploadonly = parsed.uploadonly
+        let writable = parsed.writable || uploadonly
+        let passwordhash = if parsed.password.is_empty() {
+            String::new()
+        } else {
+            let Some(hash) = argon2::hash_password(&parsed.password) else {
+                return Response::error(
+                    "io-failed",
+                    "Could not secure the share password — no link was created",
+                )
+            }
+            hash
+        }
+        let maxdownloads = parsed.maxdownloads.max(0)
+        let token = rand::hex_text(TOKEN_BYTES)
+        let record = json!({
+            "created": now,
+            "downloads": 0,
+            "expires": expires,
+            "maxconcurrentdownloads": parsed.maxconcurrentdownloads,
+            "maxdownloadbytesperminute": parsed.maxdownloadbytesperminute,
+            "maxdownloads": maxdownloads,
+            "password": &passwordhash,
+            "path": &decoded,
+            "root": &serverroot,
+            "token": &token,
+            "uploadedbytes": 0,
+            "uploadonly": uploadonly,
+            "writable": writable,
+        })
+        {
+            let mut shares = SHARES.lock()
+            shares.records.push(record)
+        }
+        mark_dirty()
+        flush(true)
+        let url = format("{}/s/{token}", base_url(context))
+        let answer = json!({"token": &token, "url": &url})
+        return Response::json(200, &answer)
+    }
+    if parsed.command == "list" {
+        let base = base_url(context)
+        let mut rows: Vec<json::Value> = Vec::new()
+        for record in snapshot() {
+            if !within_scope(context, &record, &serverroot) {
+                continue
+            }
+            let token = text_of(&record, "token")
+            let writable = allows_upload(&record)
+            let row = json!({
+                "created": number_of(&record, "created"),
+                "downloads": number_of(&record, "downloads"),
+                "expires": number_of(&record, "expires"),
+                "haspassword": password_hash(&record).is_some(),
+                "maxdownloads": number_of(&record, "maxdownloads"),
+                "path": &text_of(&record, "path"),
+                "readonly": !writable,
+                "token": &token,
+                "uploadedbytes": number_of(&record, "uploadedbytes"),
+                "uploadonly": is_upload_only(&record),
+                "url": &format("{base}/s/{token}"),
+                "writable": writable,
+            })
+            rows.push(row)
+        }
+        let answer = json!({"shares": rows})
+        return Response::json(200, &answer)
+    }
+    if parsed.token.is_empty() {
+        return Response::error("invalid-request", "Missing token")
+    }
+    let mut removed = false
+    {
+        let mut shares = SHARES.lock()
+        let mut kept: Vec<json::Value> = Vec::new()
+        for record in &shares.records {
+            let same = token_equals(&text_of(record, "token"), &parsed.token)
+            if same && within_scope(context, record, &serverroot) {
+                removed = true
+                continue
+            }
+            kept.push(record.clone())
+        }
+        shares.records = kept
+    }
+    if !removed {
+        return Response::error("not-found", "No such share")
+    }
+    mark_dirty()
+    flush(true)
+    let answer = json!({"revoked": &parsed.token})
+    Response::json(200, &answer)
+}
+
+// ---------------------------------------------------------------------------
+// Serving
+// ---------------------------------------------------------------------------
+/// The session this request carries, if any.
+fn session_of(context: &Context, request: &Request) -> Option<Session> {
+    access::cookie_session(context, request)
+}
+
+/// Whether this request may open a password-protected share.
+fn unlocked(session: &Option<Session>, token: &str) -> bool {
+    let Some(found) = session else {
+        return false
+    }
+    for unlocked_share in &found.unlocked_shares {
+        if token_equals(unlocked_share, token) {
+            return true
+        }
+    }
+    false
+}
+
+/// Remembers that this browser may open `token`, re-issuing the cookie.
+fn remember_unlocked(context: &Context, session: &Session, token: &str) -> Session {
+    let mut next = session.clone()
+    let mut index = 0
+    while index < next.unlocked_shares.len() {
+        if token_equals(&next.unlocked_shares[index], token) {
+            return next
+        }
+        index += 1
+    }
+    next.unlocked_shares.push(token.to_string())
+    while next.unlocked_shares.len() > MAX_UNLOCKED_SHARES {
+        let _ = next.unlocked_shares.remove(0)
+    }
+    next
+}
+
+/// The password prompt, as a self-contained page.
+///
+/// A share recipient has no session, no CSRF token and no script from this app,
+/// so the only way to send anything is a plain form POST.
+fn password_form(context: &Context, token: &str, wrong: bool) -> Response {
+    let action = format("{}/s/{}", context.basepath(), percent::encode_component(token))
+    let mut body = String::new()
+    body.push_str("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">")
+    body.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+    body.push_str("<meta name=\"robots\" content=\"noindex,nofollow\">")
+    body.push_str("<title>Password required</title>")
+    body.push_str(
+        "<style>body{font-family:system-ui,sans-serif;max-width:30em;margin:4em auto;padding:0 1em}",
+    )
+    body.push_str(
+        "input,button{font:inherit;padding:.4em;width:100%;box-sizing:border-box;margin:.3em 0}",
+    )
+    body.push_str(".err{color:#c00}</style></head>")
+    body.push_str("<body><h1>Password required</h1>")
+    if wrong {
+        body.push_str("<p class=\"err\">That password was not right.</p>")
+    }
+    body.push_str("<form method=\"post\" action=\"")
+    body.push_str(&html::escape(&action))
+    body.push_str(
+        "\"><input type=\"password\" name=\"sharepassword\" placeholder=\"Password\" autofocus required>",
+    )
+    body.push_str("<button type=\"submit\">Open</button></form></body></html>")
+    Response::html(200, &body)
+}
+
+/// The drop-box page: an upload form and nothing else.
+fn dropbox_page(context: &Context, token: &str) -> Response {
+    let encoded = percent::encode_component(token)
+    let action = format("{}/s/{encoded}/upload/", context.basepath())
+    let mut body = String::new()
+    body.push_str("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">")
+    body.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+    body.push_str("<meta name=\"robots\" content=\"noindex,nofollow\">")
+    body.push_str("<title>Upload files</title>")
+    body.push_str(
+        "<style>body{font-family:system-ui,sans-serif;max-width:34em;margin:4em auto;padding:0 1em}",
+    )
+    body.push_str("input,button{font:inherit;padding:.4em;margin:.3em 0}</style></head>")
+    body.push_str("<body><h1>Upload files</h1>")
+    body.push_str("<p>Files you send land in this drop box. Nothing here is readable.</p>")
+    body.push_str("<input type=\"file\" id=\"pick\" multiple>")
+    body.push_str("<button id=\"send\" type=\"button\">Upload</button>")
+    body.push_str("<p id=\"status\"></p>\n<script>\n")
+    body.push_str("document.getElementById('send').addEventListener('click', async function () {\n")
+    body.push_str("  var pick = document.getElementById('pick');\n")
+    body.push_str("  var status = document.getElementById('status');\n")
+    body.push_str("  var i;\n")
+    body.push_str("  for (i = 0; i < pick.files.length; i++) {\n")
+    body.push_str("    var f = pick.files[i];\n")
+    body.push_str("    status.textContent = 'Uploading ' + f.name + '...';\n")
+    body.push_str("    var r = await fetch(\"")
+    body.push_str(&action)
+    body.push_str("\" + encodeURIComponent(f.name), {method: 'POST', body: f});\n")
+    body.push_str(
+        "    status.textContent = f.name + ': ' + (r.ok ? 'sent' : 'failed (' + r.status + ')');\n",
+    )
+    body.push_str("  }\n});\n</script></body></html>")
+    Response::html(200, &body)
+}
+
+/// The read-only listing of a shared folder.
+fn listing_page(context: &Context, token: &str, tail: &str, dir: &str) -> Response {
+    let mut entries: Vec<(String, bool)> = Vec::new()
+    if let Ok(found) = fs::read_dir(dir) {
+        for entry in &found {
+            let name = String::from_utf8_lossy(&entry.name)
+            if pkg::fsops::names::is_reserved_name(&name) {
+                continue
+            }
+            let is_dir = entry.kind == 2
+            let child = resolve::join(dir, &name)
+            if pkg::fsops::folderpolicy::excluded(&child, is_dir, Audience::Served) {
+                continue
+            }
+            if is_dir && path_hidden(context, &child) {
+                continue
+            }
+            entries.push((name, is_dir))
+        }
+    }
+    entries.sort_by(
+        fn(left, right) {
+            if left.1 != right.1 {
+                return if left.1 {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                }
+            }
+            left.0.to_lowercase().cmp(&right.0.to_lowercase())
+        },
+    )
+    let mut base_segments: Vec<String> = Vec::new()
+    for segment in tail.split('/') {
+        if !segment.is_empty() {
+            base_segments.push(segment.to_string())
+        }
+    }
+    let root_link = format("{}/s/{}", context.basepath(), percent::encode_component(token))
+    let mut rows = String::new()
+    if base_segments.len() > 0 {
+        let mut href = root_link.clone()
+        let mut index = 0
+        while index + 1 < base_segments.len() {
+            href.push('/')
+            href.push_str(&percent::encode_component(&base_segments[index]))
+            index += 1
+        }
+        rows.push_str("<li><a href=\"")
+        rows.push_str(&html::escape(&href))
+        rows.push_str("\">\u{1F4C1} ../</a></li>\n")
+    }
+    for item in &entries {
+        let name = &item.0
+        let is_dir = item.1
+        let mut href = root_link.clone()
+        for segment in &base_segments {
+            href.push('/')
+            href.push_str(&percent::encode_component(segment))
+        }
+        href.push('/')
+        href.push_str(&percent::encode_component(name))
+        let icon = if is_dir {
+            "\u{1F4C1}"
+        } else {
+            "\u{1F4C4}"
+        }
+        let display = if is_dir {
+            format("{name}/")
+        } else {
+            name.clone()
+        }
+        rows.push_str("<li><a href=\"")
+        rows.push_str(&html::escape(&href))
+        rows.push_str("\">")
+        rows.push_str(icon)
+        rows.push(' ')
+        rows.push_str(&html::escape(&display))
+        rows.push_str("</a></li>\n")
+    }
+    let title = if tail.is_empty() {
+        "Shared folder".to_string()
+    } else {
+        format("Shared folder / {tail}")
+    }
+    let zipurl = format("{}/s/{}/zip", context.basepath(), percent::encode_component(token))
+    let mut body = String::new()
+    body.push_str("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">")
+    body.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+    body.push_str("<meta name=\"robots\" content=\"noindex,nofollow\">")
+    body.push_str("<title>")
+    body.push_str(&html::escape(&title))
+    body.push_str("</title>")
+    body.push_str(
+        "<style>body{font-family:system-ui,sans-serif;max-width:52em;margin:2em auto;padding:0 1em;line-height:1.6}",
+    )
+    body.push_str("h1{font-size:1.2em;word-break:break-all}ul{list-style:none;padding:0}")
+    body.push_str("li{padding:.25em 0;border-bottom:1px solid #8884}a{text-decoration:none}")
+    body.push_str("a:hover{text-decoration:underline}</style></head>")
+    body.push_str("<body><h1>")
+    body.push_str(&html::escape(&title))
+    body.push_str("</h1><p><a href=\"")
+    body.push_str(&html::escape(&zipurl))
+    body.push_str("\">\u{2B07} Download everything as a ZIP</a></p><ul>\n")
+    body.push_str(&rows)
+    body.push_str(
+        "</ul><p style=\"color:#888;font-size:.85em\">Read-only shared link</p></body></html>",
+    )
+    Response::html(200, &body)
+}
+
+/// A share body's slot rides on the body, so it is released when the transfer
+/// ends rather than when the handler returns.
+struct SlotStream {
+    inner: Box<dyn BodyStream + Send>
+    _slot: Slot
+}
+
+impl BodyStream for SlotStream {
+    fn next_chunk(&mut self, out: &mut Vec<u8>) -> Result<bool, SfsError> {
+        self.inner.next_chunk(out)
+    }
+}
+
+fn hold_slot(mut response: Response, slot: Slot) -> Response {
+    let taken = std::mem::replace(&mut response.body, ResponseBody::Empty)
+    response.body = match taken {
+        ResponseBody::SizedStream(inner, length) => {
+            ResponseBody::SizedStream(
+                Box::new(
+                    SlotStream {
+                        inner,
+                        _slot: slot,
+                    },
+                ),
+                length,
+            )
+        }
+        ResponseBody::Stream(inner) => {
+            ResponseBody::Stream(
+                Box::new(
+                    SlotStream {
+                        inner,
+                        _slot: slot,
+                    },
+                ),
+            )
+        }
+        other => other
+    }
+    response
+}
+
+/// The effective per-link limits: what the record asks, with the server
+/// defaults filled in by `limits_of`.
+#[derive(Deserialize, Default)]
+#[json(lenient)]
+struct Limits {
+    #[json(rename = "maxdownloadbytesperminute")]
+    bytes_per_window: i64
+    #[json(rename = "maxconcurrentdownloads")]
+    concurrent: i64
+}
+
+fn limits_for(context: &Context, record: &json::Value) -> Limits {
+    let config = context.config()
+    let default_bytes = match config.number("sharemaxdownloadbytes", 21474836480) {
+        value if value > 0 => value
+        _ => 21474836480
+    }
+    let default_concurrent = config.number("sharemaxconcurrentdownloads", 6)
+    limits_of(record, default_bytes, default_concurrent)
+}
+
+/// `record`'s asked limits, with `0` taking the server defaults.
+fn limits_of(record: &json::Value, default_bytes: i64, default_concurrent: i64) -> Limits {
+    let mut limits: Limits = json::from_value(record).unwrap_or_default()
+    limits.bytes_per_window = with_default(limits.bytes_per_window, default_bytes)
+    limits.concurrent = with_default(limits.concurrent, default_concurrent)
+    limits
+}
+
+/// Negative means unlimited (0); zero takes the server default.
+fn with_default(asked: i64, default: i64) -> i64 {
+    match asked {
+        value if value < 0 => 0
+        0 => default
+        value => value
+    }
+}
+
+/// The `Retry-After` refusal both throttles answer with.
+fn throttled(retry_after: i64) -> Response {
+    let mut response = Response::text(
+        429,
+        "Too many downloads from this link at once. Try again in a moment.",
+    )
+    response.set_header("Retry-After", &format("{retry_after}"))
+    response
+}
+
+/// `GET /s/{token}` and `GET /s/{token}/{tail}`.
+pub fn serve_share(context: &Context, request: &Request) -> Response {
+    let Some(found) = request.param("token") else {
+        return Response::text(404, "Share not found")
+    }
+    let token = found.to_string()
+    let tail = match request.param("tail") {
+        Some(found) => found.to_string()
+        None => String::new()
+    }
+    let Some(record) = find(&token) else {
+        return Response::text(404, "Share not found")
+    }
+    let now = time::now_unix()
+    if is_expired(number_of(&record, "expires"), now) {
+        return Response::text(410, "This share link has expired")
+    }
+    let session = session_of(context, request)
+    if password_hash(&record).is_some() && !unlocked(&session, &token) {
+        return password_form(context, &token, false)
+    }
+    if is_upload_only(&record) {
+        return dropbox_page(context, &token)
+    }
+    let Some(serverroot) = serving_root(context, &record) else {
+        return Response::text(404, "Shared item no longer exists")
+    }
+    let sharepath = text_of(&record, "path")
+    let Some(base) = resolve::strict(&serverroot, &sharepath, Audience::Served) else {
+        return Response::text(404, "Shared item no longer exists")
+    }
+    let target = if tail.is_empty() {
+        base.clone()
+    } else {
+        let joined = if sharepath.ends_with('/') {
+            format("{sharepath}{tail}")
+        } else {
+            format("{sharepath}/{tail}")
+        }
+        let Some(resolved) = resolve::strict(&serverroot, &joined, Audience::Served) else {
+            return Response::text(404, "Not found")
+        }
+        // Defense in depth: a token never escapes its own subtree.
+        if !resolve::under(&resolved, &base) {
+            return Response::text(403, "Forbidden")
+        }
+        resolved
+    }
+    if path_hidden(context, &target) {
+        return Response::text(404, "Not found")
+    }
+    let Ok(metadata) = fs::stat(&target) else {
+        return Response::text(404, "Not found")
+    }
+    if metadata.is_file() {
+        let limits = limits_for(context, &record)
+        let Some(slot) = acquire_slot(&token, limits.concurrent) else {
+            return throttled(5)
+        }
+        // The token already authorized this body: the read gate the file route
+        // applies is for a request with no credential, and this one has the
+        // share token.
+        let body = serve::serve_file_trusted(context, request, &target, &tail)
+        // A refusal sends nothing, so it must not spend one of a metered
+        // link's downloads.
+        if body.status != 200 {
+            return body
+        }
+        let bytes = metadata.len()
+        if let Err(retry_after) = admit_bytes(
+            &token,
+            &request.peer,
+            bytes,
+            u64::try_from(limits.bytes_per_window).unwrap_or(0),
+        ) {
+            return throttled(retry_after)
+        }
+        // Only a metered link counts: an unlimited one has no budget to spend,
+        // and counting anyway would show the operator a number that means
+        // nothing.
+        if number_of(&record, "maxdownloads") > 0 && !claim_download(&token) {
+            return Response::text(410, "This share link has reached its download limit")
+        }
+        return hold_slot(body, slot)
+    }
+    if metadata.is_dir() {
+        return listing_page(context, &token, &tail, &target)
+    }
+    Response::text(404, "Not found")
+}
+
+/// `GET /s/{token}/zip`: a shared folder as one streamed archive.
+pub fn serve_zip(context: &Context, request: &Request) -> Response {
+    let Some(found) = request.param("token") else {
+        return Response::text(404, "Share not found")
+    }
+    let token = found.to_string()
+    let Some(record) = find(&token) else {
+        return Response::text(404, "Share not found")
+    }
+    if is_expired(number_of(&record, "expires"), time::now_unix()) {
+        return Response::text(410, "This share link has expired")
+    }
+    let session = session_of(context, request)
+    if password_hash(&record).is_some() && !unlocked(&session, &token) {
+        return password_form(context, &token, false)
+    }
+    if is_upload_only(&record) {
+        return Response::text(403, "This link does not serve files")
+    }
+    let Some(serverroot) = serving_root(context, &record) else {
+        return Response::text(404, "Shared item no longer exists")
+    }
+    let Some(base) = resolve::strict(
+        &serverroot,
+        &text_of(&record, "path"),
+        Audience::Served,
+    ) else {
+        return Response::text(404, "Shared item no longer exists")
+    }
+    if path_hidden(context, &base) {
+        return Response::text(404, "Shared item no longer exists")
+    }
+    let is_dir = match fs::stat(&base) {
+        Ok(meta) => meta.is_dir()
+        Err(_) => false
+    }
+    if !is_dir {
+        return Response::text(400, "This link is a file, not a folder")
+    }
+    let limits = limits_for(context, &record)
+    let Some(slot) = acquire_slot(&token, limits.concurrent) else {
+        return throttled(5)
+    }
+    // A ZIP is streamed as it is built, so no honest byte count exists yet.
+    // What is enforced is the window already filled: a client that just pulled
+    // its budget through the file route does not sidestep it by asking for the
+    // folder as one archive.
+    if limits.bytes_per_window > 0 {
+        if let Err(retry_after) = admit_bytes(
+            &token,
+            &request.peer,
+            0,
+            u64::try_from(limits.bytes_per_window).unwrap_or(0),
+        ) {
+            return throttled(retry_after)
+        }
+    }
+    if number_of(&record, "maxdownloads") > 0 && !claim_download(&token) {
+        return Response::text(410, "This share link has reached its download limit")
+    }
+    let entry = match paths::last_separator(&base) {
+        Some(at) => String::from(&base[at + 1..])
+        None => "shared"
+    }
+    let sources = Vec::from(
+        &[
+            zipwrite::Source {
+                disk: base,
+                entry: entry.clone(),
+            },
+        ],
+    )
+    let filename = flate::zip::safe_archive_name(&entry)
+    hold_slot(zipstream::stream_zip(sources, &filename), slot)
+}
+
+/// `POST /s/{token}`: the password form.
+pub fn unlock(context: &Context, request: &mut Request) -> Response {
+    let Some(found) = request.param("token") else {
+        return Response::text(404, "Share not found")
+    }
+    let token = found.to_string()
+    let Some(record) = find(&token) else {
+        return Response::text(404, "Share not found")
+    }
+    let Some(stored) = password_hash(&record) else {
+        // "no password" is answered as "not found", never as "this link needs
+        // none" — otherwise the form is an oracle for which tokens exist.
+        return Response::text(404, "Share not found")
+    }
+    if is_expired(number_of(&record, "expires"), time::now_unix()) {
+        return Response::text(410, "This share link has expired")
+    }
+    let Ok(fields) = request.read_form(65536) else {
+        return password_form(context, &token, true)
+    }
+    let supplied = match fields.get(&"sharepassword".to_string()) {
+        Some(found) => found.clone()
+        None => String::new()
+    }
+    let bucket = format("share:{token}")
+    if let Err(retry_after) = pkg::auth::ratelimit::check(
+        &bucket,
+        Some(&stored),
+        time::now_unix(),
+    ) {
+        return throttled(retry_after)
+    }
+    if !argon2::password_matches(&stored, &supplied) {
+        return password_form(context, &token, true)
+    }
+    let session = session_of(context, request).unwrap_or_else(
+        fn() { session::Session::visitor(time::now_unix(), context.config().passwordepoch) },
+    )
+    let next = remember_unlocked(context, &session, &token)
+    let config = context.config()
+    let name = session::cookie_name(config.port)
+    let path = if config.basepath.is_empty() {
+        "/".to_string()
+    } else {
+        config.basepath.clone()
+    }
+    let cookie = session::set_cookie(
+        &next,
+        &config.sessionkey,
+        &name,
+        &path,
+        access::max_age_secs(config.sessionmaxagehours),
+        session::secure_cookie(),
+    )
+    let mut response = Response::new(303)
+    response.set_header(
+        "Location",
+        &format("{}/s/{}", context.basepath(), percent::encode_component(&token)),
+    )
+    response.set_header("Set-Cookie", &cookie)
+    response
+}
+
+/// `POST /s/{token}/upload/{tail}`: an anonymous upload into a writable share.
+pub fn upload(context: &Context, request: &mut Request) -> Response {
+    let Some(found) = request.param("token") else {
+        return Response::text(404, "Share not found")
+    }
+    let token = found.to_string()
+    let tail = match request.param("tail") {
+        Some(found) => found.to_string()
+        None => String::new()
+    }
+    let Some(record) = find(&token) else {
+        return Response::text(404, "Share not found")
+    }
+    if is_expired(number_of(&record, "expires"), time::now_unix()) {
+        return Response::text(410, "This share link has expired")
+    }
+    if !allows_upload(&record) {
+        return Response::text(403, "This share link is read-only")
+    }
+    let session = session_of(context, request)
+    if password_hash(&record).is_some() && !unlocked(&session, &token) {
+        return Response::text(403, "This share link is password protected")
+    }
+    let config = context.config()
+    if (config.flags & pkg::config::flags::DISABLE_UPLOAD) != 0 {
+        return Response::error("feature-disabled", "Upload is disabled by server configuration.")
+    }
+    if tail.is_empty() {
+        return Response::text(400, "No filename specified")
+    }
+    let (dirpart, filename) = match tail.rfind('/') {
+        Some(at) => (String::from(&tail[..at]), String::from(&tail[at + 1..]))
+        None => (String::new(), tail.clone())
+    }
+    if !is_safe_upload_filename(&filename) {
+        return Response::text(400, "Invalid filename")
+    }
+    let Some(serverroot) = serving_root(context, &record) else {
+        return Response::text(404, "Shared item no longer exists")
+    }
+    let sharepath = text_of(&record, "path")
+    let Some(base) = resolve::strict(&serverroot, &sharepath, Audience::Served) else {
+        return Response::text(404, "Shared item no longer exists")
+    }
+    let dirpath = if dirpart.is_empty() {
+        base.clone()
+    } else {
+        let joined = format("{}/{dirpart}", sharepath.trim_end_matches('/'))
+        let Some(found) = resolve::strict(&serverroot, &joined, Audience::Served) else {
+            return Response::text(404, "Not found")
+        }
+        found
+    }
+    if !resolve::under(&dirpath, &base) {
+        return Response::text(403, "Forbidden")
+    }
+    let is_dir = match fs::stat(&dirpath) {
+        Ok(meta) => meta.is_dir()
+        Err(_) => false
+    }
+    if !is_dir {
+        return Response::text(404, "Not found")
+    }
+    let mut destpath = resolve::join(&dirpath, &filename)
+    // A drop box never replaces a file: its sender cannot see the folder, so a
+    // name collision is an accident, never an intent to clobber.
+    if is_upload_only(&record) && fs::exists(&destpath) {
+        let Some(free) = free_name(&dirpath, &filename) else {
+            return Response::text(409, "A file with this name already exists")
+        }
+        destpath = free
+    }
+    let ceiling = match config.number("sharemaxuploadbytes", 1073741824) {
+        value if value > 0 => u64::saturating_from(value)
+        _ => 1073741824u64
+    }
+    // The body arrives at the client's pace: leave the worker pool.
+    let _ = std::net::detach()
+    let mut writer = WholeWriter::open(&destpath, &serverroot, ceiling)?
+    loop {
+        let mut chunk = [0u8; 65536]
+        let got = match request.body.read(&mut chunk) {
+            Ok(count) => count
+            Err(why) => {
+                writer.abort()
+                return Response::error(why.code, &why.message)
+            }
+        }
+        if got == 0 {
+            break
+        }
+        if let Err(why) = writer.write(&chunk[..got]) {
+            writer.abort()
+            return Response::error(why.code, &why.message)
+        }
+    }
+    let written = writer.finish()?
+    record_upload_bytes(&token, written)
+    let stored = match paths::last_separator(&destpath) {
+        Some(at) => String::from(&destpath[at + 1..])
+        None => String::from(filename)
+    }
+    let answer = json!({"filename": &stored})
+    Response::json(200, &answer)
+}
+
+/// `name` in `dir`, or the first `stem (N).ext` that is free.
+fn free_name(dir: &str, name: &str) -> Option<String> {
+    let (stem, ext) = match name.rfind('.') {
+        Some(at) => {
+            match at {
+                0 => (name.to_string(), String::new())
+                _ => (String::from(&name[..at]), String::from(&name[at..]))
+            }
+        }
+        None => (name.to_string(), String::new())
+    }
+    for counter in 2..1000 {
+        let candidate = format("{dir}/{stem}{} ({counter}){ext}", "")
+        if !fs::exists(&candidate) {
+            return Some(candidate)
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+/// A fresh directory under the temp dir, canonicalized after it exists.
+fn scratch(tag: &str) -> String {
+    let base = format(
+        "{}",
+        std::fs::TempDir::with_prefix(&format("sfs-share-{tag}-")).unwrap().keep(),
+    )
+    resolve::display_root(&base)
+}
+
+#[test]
+fn the_share_base_carries_the_served_scheme() {
+    assert(share_base("https", "1.2.3.4", 8, "/b") == "https://1.2.3.4:8/b", "https")
+    assert(share_base("http", "1.2.3.4", 8, "") == "http://1.2.3.4:8", "http")
+}
+
+#[test]
+fn a_token_is_found_only_by_its_own_value() {
+    let token = rand::hex_text(TOKEN_BYTES)
+    assert(token.len() == 64, "32 bytes spelled in hex")
+    assert(token_equals(&token, &token), "itself")
+    assert(!token_equals(&token, "0"), "a shorter value")
+    assert(!token_equals(&token, &format("{token}0")), "a longer value")
+}
+
+#[test]
+fn expiry_is_the_reference_rule() {
+    assert(!is_expired(0, 1_000), "0 never expires")
+    assert(is_expired(999, 1_000), "a past stamp")
+    assert(!is_expired(1_001, 1_000), "a future stamp")
+    assert(is_expired(1_000, 1_000), "the instant itself")
+}
+
+#[test]
+fn the_byte_window_refuses_past_its_budget_and_recovers() {
+    let token = format("t{}", time::now_ns())
+    assert(admit_bytes(&token, "1.2.3.4", 10, 100).is_ok(), "a first charge")
+    assert(admit_bytes(&token, "1.2.3.4", 80, 100).is_ok(), "up to the budget")
+    assert(admit_bytes(&token, "1.2.3.4", 11, 100).is_err(), "one past it")
+    assert(admit_bytes(&token, "5.6.7.8", 100, 100).is_ok(), "another address")
+}
+
+#[test]
+fn the_concurrency_cap_counts_per_token() {
+    let token = format("c{}", time::now_ns())
+    let first = acquire_slot(&token, 1)
+    assert(first.is_some(), "the first transfer")
+    assert(acquire_slot(&token, 1).is_none(), "the second is refused")
+    assert(acquire_slot("other", 1).is_some(), "a different link is unaffected")
+    drop(first)
+    assert(acquire_slot(&token, 1).is_some(), "released with the slot")
+}
+
+#[test]
+fn a_drop_box_never_replaces_a_file() {
+    let dir = scratch("dropbox")
+    assert(fs::write_file(&format("{dir}/photo.jpg"), b"one", 420).is_ok(), "a file")
+    let free = free_name(&dir, "photo.jpg").unwrap()
+    assert(free.ends_with("photo (2).jpg"), "the next free name")
+}
+
+#[test]
+fn a_mistyped_limit_takes_the_server_default() {
+    let cases: [(&str, i64, i64); 6] = [
+        ("{\"maxdownloadbytesperminute\":\"5\",\"maxconcurrentdownloads\":null}", 100, 6),
+        ("{\"maxdownloadbytesperminute\":-1,\"maxconcurrentdownloads\":-2}", 0, 0),
+        ("{\"maxdownloadbytesperminute\":7.0,\"maxconcurrentdownloads\":3}", 100, 3),
+        ("{\"maxdownloadbytesperminute\":18446744073709551615}", 100, 6),
+        ("{}", 100, 6),
+        ("[1]", 100, 6),
+    ]
+    for case in &cases {
+        let record = json::from_str::<json::Value>(case.0).unwrap()
+        let limits = limits_of(&record, 100, 6)
+        assert(limits.bytes_per_window == case.1, case.0)
+        assert(limits.concurrent == case.2, case.0)
+    }
+}
+
+#[test]
+fn each_shares_key_is_read_or_refused() {
+    let cases: [(&str, &str); 36] = [
+        ("{}", "list||0|false||0|false|0|0|"),
+        (
+            "{\"command\":\"create\",\"path\":\"/p\",\"expiresdays\":2,\"writable\":true,\"password\":\"w\",\"maxdownloads\":3,\"uploadonly\":true,\"maxdownloadbytesperminute\":4,\"maxconcurrentdownloads\":5,\"token\":\"t\"}",
+            "create|/p|2|true|w|3|true|4|5|t",
+        ),
+        ("{\"command\":\"revoke\",\"csrf_token\":\"x\"}", "revoke||0|false||0|false|0|0|"),
+        ("{\"command\":5}", "`command` is not a string"),
+        ("{\"command\":null}", "`command` is not a string"),
+        (
+            "{\"command\":\"x\",\"path\":5}",
+            "unknown variant `x`, expected one of `create`, `list`, `revoke`",
+        ),
+        ("{\"dirname\":\"/d\"}", "list|/d|0|false||0|false|0|0|"),
+        ("{\"filepath\":\"/f\",\"dirname\":\"/d\"}", "list|/d|0|false||0|false|0|0|"),
+        ("{\"dirname\":5,\"path\":\"/p\"}", "list|/p|0|false||0|false|0|0|"),
+        ("{\"path\":1,\"expiresdays\":\"x\"}", "`path` is not a string"),
+        ("{\"foldername\":null}", "`path` is not a string"),
+        ("{\"expiresdays\":\"1\"}", "`expiresdays` is not an integer"),
+        ("{\"expiresdays\":null}", "`expiresdays` is not an integer"),
+        ("{\"expiresdays\":-3}", "list||-3|false||0|false|0|0|"),
+        ("{\"expiresdays\":1.5}", "`expiresdays` is not an integer"),
+        ("{\"expiresdays\":18446744073709551615}", "`expiresdays` is not an integer"),
+        ("{\"expiresdays\":2.0}", "`expiresdays` is not an integer"),
+        ("{\"writable\":1}", "`writable` is not a boolean"),
+        ("{\"writable\":null}", "`writable` is not a boolean"),
+        ("{\"writable\":\"true\",\"expiresdays\":\"x\"}", "`expiresdays` is not an integer"),
+        ("{\"password\":5}", "`password` is not a string"),
+        ("{\"password\":null}", "`password` is not a string"),
+        ("{\"maxdownloads\":true}", "`maxdownloads` is not an integer"),
+        ("{\"uploadonly\":0}", "`uploadonly` is not a boolean"),
+        ("{\"maxdownloadbytesperminute\":\"5\"}", "`maxdownloadbytesperminute` is not an integer"),
+        ("{\"maxconcurrentdownloads\":[]}", "`maxconcurrentdownloads` is not an integer"),
+        ("{\"token\":1}", "`token` is not a string"),
+        (
+            "{\"token\":null,\"maxconcurrentdownloads\":\"x\"}",
+            "`maxconcurrentdownloads` is not an integer",
+        ),
+        ("{\"token\":1,\"password\":2}", "`password` is not a string"),
+        ("{\"other\":1}", "unknown field `other`"),
+        ("{\"command\":5,\"other\":1}", "unknown field `other`"),
+        ("{\"maxdownloads\":-1}", "list||0|false||-1|false|0|0|"),
+        ("[1]", "invalid type: expected a map"),
+        ("null", "invalid type: expected a map"),
+        ("5", "invalid type: expected a map"),
+        ("\"s\"", "invalid type: expected a map"),
+    ]
+    for case in &cases {
+        let body = json::from_str::<json::Value>(case.0).unwrap()
+        let got = match parse_request(&body) {
+            Ok(found) => format(
+                "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                found.command,
+                found.path,
+                found.expiresdays,
+                found.writable,
+                found.password,
+                found.maxdownloads,
+                found.uploadonly,
+                found.maxdownloadbytesperminute,
+                found.maxconcurrentdownloads,
+                found.token,
+            )
+            Err(why) => why
+        }
+        assert_eq(got.as_str(), case.1)
+    }
+}

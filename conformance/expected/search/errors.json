@@ -1,0 +1,11 @@
+[
+  {"status": 200},
+  {"json": {"code": "invalid-request", "errors": ["Search filters apply only to a folder search, not to filepath, recent or slideshow"]}, "status": 400},
+  {"json": {"code": "invalid-request", "errors": ["Unknown filetype \"spreadsheet\"; expected one of image, video, audio, document, archive"]}, "status": 400},
+  {"json": {"code": "invalid-request", "errors": ["No folder name given"]}, "status": 400},
+  {"json": {"code": "not-found", "errors": ["Could not find /nope"]}, "status": 404},
+  {"json": {"code": "not-found", "errors": ["Could not find /a.txt"]}, "status": 404},
+  {"json": {"code": "feature-disabled", "errors": ["Semantic search is off on this server (enablesemanticsearch)."]}, "status": 403},
+  {"json": {"code": "invalid-request", "errors": ["minsize is larger than maxsize"]}, "status": 400},
+  {"json": {"code": "not-found", "errors": ["Could not find /nope.txt"]}, "status": 404}
+]

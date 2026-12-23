@@ -1,0 +1,18 @@
+{
+  "fixture": "media",
+  "requires": ["magick"],
+  "steps": [
+    {
+      "path": "/_thumbnailer/photo.jpg",
+      "compare": ["status", "headers:Content-Type,Cache-Control"]
+    },
+    {
+      "path": "/_thumbnailer/photo.jpg",
+      "compare": ["status", "headers:Content-Type,Cache-Control"]
+    },
+    {
+      "path": "/_thumbnailer/missing.jpg",
+      "compare": ["status", "body"]
+    }
+  ]
+}

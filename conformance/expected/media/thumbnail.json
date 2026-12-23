@@ -1,0 +1,5 @@
+[
+  {"header Cache-Control": "private, max-age=3600", "header Content-Type": "image/webp", "status": 200},
+  {"header Cache-Control": "private, max-age=3600", "header Content-Type": "image/webp", "status": 200},
+  {"body": "{\"error\":\"Could not find /missing.jpg\"}", "status": 404}
+]

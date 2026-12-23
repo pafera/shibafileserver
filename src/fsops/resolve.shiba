@@ -1,0 +1,496 @@
+//! Turns a request-supplied "/file/path" into an on-disk path under the
+//! canonical root.
+//!
+//! The read resolver is restrictive by default — an out-of-root symlink target
+//! is refused unless the operator opted out — and in that mode returns the
+//! CANONICAL path, so a handler that opens the result later cannot be
+//! redirected by a symlink swapped in after the check. Creation targets go
+//! through [`new_for_write`], which canonicalizes the nearest existing
+//! ancestor: the read path's refusal needs the target to exist, so it never
+//! covered a write.
+use std::path::{Component, Path}
+use std::sync::Mutex
+
+use pkg::config::{flags, paths}
+use pkg::fsops::folderpolicy
+use pkg::fsops::reserved
+use pkg::fsops::reserved::{Audience}
+use pkg::sys::fs
+use pkg::util::error::SfsError
+use pkg::util::percent
+
+/// One memoized root: the configured spelling and its canonical form.
+struct RootEntry {
+    key: String
+    value: String
+}
+
+static ROOTS: Mutex<Vec<RootEntry>> = Mutex::new(Vec::new())
+
+/// `dir` joined with `name`.
+pub fn join(dir: &str, name: &str) -> String {
+    paths::join(dir, name)
+}
+
+/// The canonical form of `serverroot`, memoized per spelling.
+///
+/// A root does not move while the process runs, so its canonical form is
+/// cached: a 10k-file batch would otherwise `realpath` it tens of thousands of
+/// times. Only successful lookups are cached, so a transient failure retries.
+pub fn canonical_root(serverroot: &str) -> Option<String> {
+    let hit = cached_root(serverroot)
+    if let Some(found) = hit {
+        return Some(found)
+    }
+    let canonical = realpath_text(serverroot)?
+    remember_root(serverroot, &canonical)
+    Some(canonical)
+}
+
+fn cached_root(serverroot: &str) -> Option<String> {
+    let cache = ROOTS.lock()
+    for entry in &*cache {
+        if entry.key == serverroot {
+            return Some(entry.value.clone())
+        }
+    }
+    None
+}
+
+fn remember_root(serverroot: &str, canonical: &str) {
+    let mut cache = ROOTS.lock()
+    cache.push(
+        RootEntry {
+            key: serverroot.to_string(),
+            value: canonical.to_string(),
+        },
+    )
+}
+
+/// The canonical path `path` names, or `None` when it does not exist.
+pub fn realpath_text(path: &str) -> Option<String> {
+    match fs::realpath(path) {
+        Ok(found) => Some(found.as_str().to_string())
+        Err(_) => None
+    }
+}
+
+/// Whether `path` is `base` or lies below it, component by component.
+pub fn under(path: &str, base: &str) -> bool {
+    let path_ref = Path::new(path)
+    let base_ref = Path::new(base)
+    let mut have = path_ref.components()
+    let mut want = base_ref.components()
+    loop {
+        let Some(expected) = want.next() else {
+            return true
+        }
+        let Some(given) = have.next() else {
+            return false
+        }
+        if given != expected {
+            return false
+        }
+    }
+}
+
+/// Lexically resolves `relpath` under the canonical root, without requiring it
+/// to exist.
+///
+/// **It does not canonicalize, so it cannot see a symlink.** Every containment
+/// guarantee it makes is about the spelling of the path, not about where the
+/// filesystem sends it; a creation, rename or PUT target must go through
+/// [`new_for_write`].
+pub fn lexical(serverroot: &str, relpath: &str) -> Option<String> {
+    let root = canonical_root(serverroot)?
+    let stripped = relpath.strip_prefix("/").unwrap_or_else(fn() { relpath })
+    let joined = paths::join(&root, stripped)
+    let joined_ref = Path::new(&joined)
+    let mut parts: Vec<&str> = Vec::new()
+    // Windows: the drive (`C:`) or share the root starts with.
+    let mut prefix = ""
+    for component in joined_ref.components() {
+        // The root is not a part: `..` past it must still fail.
+        if component == Component::RootDir {
+            continue
+        }
+        if let Component::Prefix(text) = component {
+            prefix = text
+            continue
+        }
+        if component == ".." {
+            if parts.len() == 0 {
+                return None
+            }
+            let _dropped = parts.pop()
+        } else if component != "." {
+            parts.push(component.as_str())
+        }
+    }
+    // The platform's separator, as `realpath` spells the root.
+    let mut normalized = String::from(prefix)
+    for &part in &parts {
+        normalized.push(std::path::SEPARATOR)
+        normalized.push_str(part)
+    }
+    if normalized.len() == prefix.len() {
+        normalized.push(std::path::SEPARATOR)
+    }
+    if !under(&normalized, &root) {
+        return None
+    }
+    Some(normalized)
+}
+
+/// Resolves a request-supplied path to an on-disk path under the canonical
+/// root, refusing a path that escapes it.
+///
+/// `audience` is who is asking: the reserved and hidden checks are asked of it,
+/// so a SHELL caller reaches the server's own paths while every tier below it
+/// does not.
+pub fn read_with_flags(
+    serverroot: &str,
+    relpath: &str,
+    siteflags: i64,
+    audience: Audience,
+) -> Option<String> {
+    let normalized = lexical(serverroot, relpath)?
+    if fs::lstat(&normalized).is_err() {
+        return None
+    }
+    let restrictive = (siteflags & flags::ALLOW_SYMLINK_TARGETS_OUTSIDE_ROOT) == 0 ||
+        (siteflags & flags::RESTRICT_SYMLINK_TARGETS) != 0
+    if restrictive {
+        let root = canonical_root(serverroot)?
+        let canonical = realpath_text(&normalized)?
+        if !under(&canonical, &root) {
+            return None
+        }
+        // The config dir, log and thumbnail cache are never served to a
+        // tier that cannot already read them.
+        if reserved::is_reserved(&canonical, audience) {
+            return None
+        }
+        // A subtree marked hidden resolves to nothing at all, which is what
+        // makes the listing filter more than decoration.
+        if folderpolicy::is_hidden(serverroot, &normalized, audience) {
+            return None
+        }
+        // A symlink INTO a hidden folder is judged by where it lands.
+        if canonical != normalized && folderpolicy::is_hidden(serverroot, &canonical, audience) {
+            return None
+        }
+        return Some(canonical)
+    }
+    if folderpolicy::is_hidden(serverroot, &normalized, audience) {
+        return None
+    }
+    let target = match realpath_text(&normalized) {
+        Some(found) => found
+        None => normalized.clone()
+    }
+    if reserved::is_reserved(&target, audience) {
+        return None
+    }
+    if target != normalized {
+        if let Some(root) = canonical_root(serverroot) {
+            if under(&target, &root) && folderpolicy::is_hidden(serverroot, &target, audience) {
+                return None
+            }
+        }
+    }
+    Some(normalized)
+}
+
+/// [`read_with_flags`] that always enforces canonical containment, whatever the
+/// symlink flags say, and always returns the canonical path.
+///
+/// For the endpoints where a symlink must never escape the root even when the
+/// operator opted into permissive behaviour (public share links).
+pub fn strict(serverroot: &str, relpath: &str, audience: Audience) -> Option<String> {
+    let resolved = lexical(serverroot, relpath)?
+    let canonical = realpath_text(&resolved)?
+    let base = canonical_root(serverroot).unwrap_or_else(fn() { serverroot.to_string() })
+    if !under(&canonical, &base) || reserved::is_reserved(&canonical, audience) {
+        return None
+    }
+    if folderpolicy::is_hidden(serverroot, &resolved, audience) {
+        return None
+    }
+    if canonical != resolved && folderpolicy::is_hidden(serverroot, &canonical, audience) {
+        return None
+    }
+    Some(canonical)
+}
+
+/// Resolves a path that is about to be CHANGED: the read resolver plus the
+/// `.shibapolicy` write check.
+///
+/// `Err(not-found)` covers both "does not exist" and "sits in a hidden
+/// subtree", which is the conflation [`folderpolicy::deny_write`] makes on
+/// purpose: an error that distinguished them would be an oracle.
+pub fn for_write(serverroot: &str, filepath: &str, siteflags: i64, audience: Audience) -> Result<
+    String,
+    SfsError,
+> {
+    let resolved = read_with_flags(serverroot, filepath, siteflags, audience).ok_or_else(
+        fn() { SfsError::not_found() },
+    )?
+    if let Some(err) = folderpolicy::deny_write(serverroot, &resolved, audience) {
+        return Err(err)
+    }
+    Ok(resolved)
+}
+
+/// Resolves a path that does not exist yet and proves the directory it will be
+/// created in is genuinely inside the served root.
+///
+/// The lexical resolver cannot see a symlink, which is fine for the leaf and
+/// wrong for everything above it: with any in-tree symlink pointing outside the
+/// root, `newfile` or a WebDAV `PUT` wrote outside the tree. So: resolve
+/// lexically, walk up to the nearest ancestor that exists, canonicalize THAT,
+/// require it under the canonical root, and re-join the tail.
+pub fn new_under_root(serverroot: &str, relpath: &str, audience: Audience) -> Option<String> {
+    let root = canonical_root(serverroot)?
+    let target = lexical(serverroot, relpath)?
+    let mut existing = target.clone()
+    let mut tail: Vec<String> = Vec::new()
+    loop {
+        if fs::lstat(&existing).is_ok() {
+            break
+        }
+        let existing_text = existing.clone()
+        let existing_ref = Path::new(&existing_text)
+        let Some(found) = existing_ref.parent() else {
+            return None
+        }
+        let parent = found.as_str().to_string()
+        let Some(found) = existing_ref.file_name() else {
+            return None
+        }
+        let name = found.to_string()
+        tail.push(name)
+        existing = parent
+    }
+    let canonical_existing = realpath_text(&existing)?
+    if !under(&canonical_existing, &root) {
+        return None
+    }
+    // The nearest existing ancestor may itself be a symlink to a directory
+    // inside the root; joining onto its canonical form says where the write
+    // will actually land.
+    let mut resolved = canonical_existing
+    let mut index = tail.len()
+    while index > 0 {
+        index -= 1
+        resolved = paths::join(&resolved, &tail[index])
+    }
+    if !under(&resolved, &root) {
+        return None
+    }
+    if reserved::is_reserved(&resolved, audience) {
+        return None
+    }
+    Some(resolved)
+}
+
+/// [`new_under_root`] plus the `.shibapolicy` write check, mirroring
+/// [`for_write`] for a path that does not exist yet. `deny_write` is asked
+/// about the parent when the leaf does not exist, because a policy is declared
+/// by a directory.
+pub fn new_for_write(serverroot: &str, relpath: &str, audience: Audience) -> Result<
+    String,
+    SfsError,
+> {
+    let resolved = new_under_root(serverroot, relpath, audience).ok_or_else(
+        fn() { SfsError::not_found() },
+    )?
+    let policytarget = if fs::exists(&resolved) {
+        resolved.clone()
+    } else {
+        match Path::new(&resolved).parent() {
+            Some(found) => found.as_str().to_string()
+            None => resolved.clone()
+        }
+    }
+    if let Some(err) = folderpolicy::deny_write(serverroot, &policytarget, audience) {
+        return Err(err)
+    }
+    Ok(resolved)
+}
+
+/// [`for_write`] for a path whose ENTRY is about to be removed or relocated: a
+/// symlink leaf resolves to the link itself, never its target.
+///
+/// `for_write` canonicalizes, so deleting an alias inside the tree trashed the
+/// folder it pointed at, and a MOVE carried the target away. Here the parent
+/// goes through [`for_write`] (containment, hidden, readonly) and the link's own
+/// name is re-joined unresolved.
+pub fn entry_for_write(
+    serverroot: &str,
+    filepath: &str,
+    siteflags: i64,
+    audience: Audience,
+) -> Result<String, SfsError> {
+    let lexical_path = lexical(serverroot, filepath).ok_or_else(fn() { SfsError::not_found() })?
+    let is_link = match fs::lstat(&lexical_path) {
+        Ok(meta) => meta.is_symlink()
+        Err(_) => false
+    }
+    if !is_link {
+        let resolved = for_write(serverroot, filepath, siteflags, audience)?
+        authorize_mutation(serverroot, &resolved, audience)?
+        return Ok(resolved)
+    }
+    let root = canonical_root(serverroot).ok_or_else(fn() { SfsError::not_found() })?
+    let lexical_ref = Path::new(&lexical_path)
+    let Some(found) = lexical_ref.file_name() else {
+        return Err(SfsError::not_found())
+    }
+    let name = found.to_string()
+    let parent_rel = lexical_ref.parent().ok_or_else(fn() { SfsError::not_found() })?
+    let relative = parent_rel.strip_prefix(&root).ok_or_else(fn() { SfsError::not_found() })?
+    let parent = for_write(serverroot, &client_path(relative), siteflags, audience)?
+    let entry = paths::join(&parent, &name)
+    let still_link = match fs::lstat(&entry) {
+        Ok(meta) => meta.is_symlink()
+        Err(_) => false
+    }
+    if !still_link {
+        return Err(SfsError::not_found())
+    }
+    authorize_mutation(serverroot, &entry, audience)?
+    Ok(entry)
+}
+
+/// The one gate for removing, relocating or replacing an EXISTING entry,
+/// subtree included. Every delete, move, rename, overwrite and undo reaches it.
+pub fn authorize_mutation(serverroot: &str, path: &str, audience: Audience) -> Result<
+    (),
+    SfsError,
+> {
+    let root = canonical_root(serverroot).ok_or_else(fn() { SfsError::not_found() })?
+    if !under(path, &root) || reserved::is_reserved(path, audience) {
+        return Err(SfsError::not_found())
+    }
+    // The served root itself is never removed or relocated.
+    if path == root {
+        return Err(SfsError::unsupported("the served root itself cannot be changed"))
+    }
+    let Ok(meta) = fs::lstat(path) else {
+        return Err(SfsError::not_found())
+    }
+    // Renaming an ancestor of the config dir would carry it into a served
+    // name.
+    if reserved::contains_reserved(path, audience) {
+        let shown = display_path(&root, path)
+        return Err(
+            SfsError::unsupported(
+                &format("{shown} contains a protected folder (.shibapolicy or server data)"),
+            ),
+        )
+    }
+    // For a symlink the parent's policy governs: the link is what moves.
+    let path_ref = Path::new(path)
+    let governing = if meta.is_symlink() {
+        let Some(found) = path_ref.parent() else {
+            return Err(SfsError::not_found())
+        }
+        found.as_str().to_string()
+    } else {
+        path.to_string()
+    }
+    if let Some(err) = folderpolicy::deny_write(serverroot, &governing, audience) {
+        return Err(err)
+    }
+    if meta.is_dir() {
+        if let Some(err) = folderpolicy::subtree_protection(serverroot, path, audience) {
+            return Err(err)
+        }
+    }
+    Ok(())
+}
+
+/// Resolves a list of "/file/path" entries from a request payload, accumulating
+/// a per-item error instead of failing the whole batch.
+pub fn resolve_file_paths(
+    serverroot: &str,
+    files: &[String],
+    siteflags: i64,
+    audience: Audience,
+) -> (Vec<String>, Vec<String>) {
+    let mut fullpaths: Vec<String> = Vec::new()
+    let mut errors: Vec<String> = Vec::new()
+    for raw in files {
+        let decoded = percent::decode(raw)
+        match decoded {
+            Ok(filepath) => {
+                match read_with_flags(serverroot, &filepath, siteflags, audience) {
+                    Some(found) => {
+                        // Per item rather than whole batch: a selection
+                        // spanning a protected folder and an ordinary one
+                        // should move the files it may and report the rest.
+                        match folderpolicy::deny_write(serverroot, &found, audience) {
+                            Some(err) => {
+                                errors.push(format("{raw}: {}", err.message))
+                            }
+                            None => {
+                                fullpaths.push(found)
+                            }
+                        }
+                    }
+                    None => {
+                        errors.push(format("{raw} was not found"))
+                    }
+                }
+            }
+            Err(_) => {
+                errors.push(format("Invalid path encoding for {raw}"))
+            }
+        }
+    }
+    (fullpaths, errors)
+}
+
+/// Renders an absolute server path for display: relative to the root, with a
+/// leading `/`. A path outside the root degrades to its final component rather
+/// than to itself, so the server's layout cannot leak through the fallback.
+pub fn display_path(serverroot: &str, path: &str) -> String {
+    let path_ref = Path::new(path)
+    let relative = path_ref.strip_prefix(serverroot)
+    if let Some(found) = relative {
+        return client_path(found)
+    }
+    match path_ref.file_name() {
+        Some(found) => found.to_string()
+        None => "?"
+    }
+}
+
+/// The base a walk's absolute paths must be stripped against: the root as the
+/// filesystem spells it, not as it was configured.
+///
+/// On any system where the root is reached through a symlink (`/var` →
+/// `/private/var` on macOS) the walk's paths and the configured root share no
+/// prefix, and a plain strip silently fails.
+pub fn display_root(serverroot: &str) -> String {
+    canonical_root(serverroot).unwrap_or_else(fn() { serverroot.to_string() })
+}
+
+/// A root-relative path as clients and state files spell it: a leading `/` and
+/// `/` between components (`/` alone for the root itself).
+pub fn client_path(relative: &str) -> String {
+    let relative_ref = Path::new(relative)
+    let mut out = String::new()
+    for component in relative_ref.components() {
+        if component == Component::RootDir {
+            continue
+        }
+        out.push('/')
+        out.push_str(component.as_str())
+    }
+    if out.is_empty() {
+        out.push('/')
+    }
+    out
+}

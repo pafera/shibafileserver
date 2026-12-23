@@ -1,0 +1,507 @@
+//! `POST /_fileapi/servertasks`.
+//!
+//! Every command answers with the whole task list, so the panel that edits
+//! tasks reads one shape. The tiers differ per command: `list` and `record` are
+//! WRITE (the browser records an ordinary send), while `run`, `delete`, `add`
+//! and `update` are ADMIN — and a task that carries an argv additionally needs
+//! SHELL, because a task with a command and no sync folder is remote code
+//! execution by another name.
+use std::json
+
+use pkg::auth::scope::AccessLevel
+use pkg::features::page
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::sys::time
+use pkg::tasks
+
+/// Every key the body may carry.
+const KNOWN_KEYS: [&'static str; 5] = ["command", "title", "entry", "task", "csrf_token"]
+
+/// The commands, as the wire spells them.
+const LIST: &str = "list"
+
+const RUN: &str = "run"
+
+const DELETE: &str = "delete"
+
+const RECORD: &str = "record"
+
+const ADD: &str = "add"
+
+const UPDATE: &str = "update"
+
+struct Request0 {
+    command: String
+    title: String
+    operation: String
+    entry_hostname: String
+    entry_filepaths: Vec<String>
+    task: json::Value
+}
+
+fn parse_request(body: &json::Value) -> Result<Request0, String> {
+    let Some(object) = body.as_object() else {
+        return Err("the request body was empty, too large, or unreadable")
+    }
+    let mut known = 0
+    for &known_key in &KNOWN_KEYS {
+        if object.contains_key(known_key) {
+            known += 1
+        }
+    }
+    if object.len() > known {
+        return Err("the request body names a field this endpoint does not take")
+    }
+    let mut command = LIST.to_string()
+    if let Some(value) = object.get("command") {
+        let Some(text) = value.as_str() else {
+            return Err("invalid type for `command`: expected a string")
+        }
+        command = text.to_string()
+    }
+    let mut operation = String::new()
+    let mut entry_hostname = String::new()
+    let mut entry_filepaths: Vec<String> = Vec::new()
+    if let Some(value) = object.get("entry") {
+        let Some(entry) = value.as_object() else {
+            return Err("invalid type for `entry`: expected an object")
+        }
+        operation = string_field(entry, "operation")
+        entry_hostname = string_field(entry, "hostname")
+        if let Some(field) = entry.get("filepaths") {
+            if let Some(rows) = field.as_array() {
+                for row in rows {
+                    if let Some(text) = row.as_str() {
+                        entry_filepaths.push(text.to_string())
+                    }
+                }
+            }
+        }
+    }
+    let mut task = json::Value::Null
+    if let Some(value) = object.get("task") {
+        let Some(_found) = value.as_object() else {
+            return Err("invalid type for `task`: expected an object")
+        }
+        task = value.clone()
+    }
+    Ok(
+        Request0 {
+            command,
+            title: string_field(object, "title"),
+            operation,
+            entry_hostname,
+            entry_filepaths,
+            task,
+        },
+    )
+}
+
+fn string_field(object: &json::Object, name: &str) -> String {
+    match object.get(name) {
+        Some(value) => {
+            match value.as_str() {
+                Some(text) => text.to_string()
+                None => String::new()
+            }
+        }
+        None => String::new()
+    }
+}
+
+/// The document as a caller may see it: passwords blanked, out-of-scope rows
+/// dropped for a scoped account.
+fn redacted(document: &json::Value, scoped: bool, servedroot: &str) -> json::Value {
+    let Some(found) = document.as_object() else {
+        return tasks::empty()
+    }
+    let object = found.clone()
+    let mut out = json::Object::new()
+    for name in ["tasks", "history"] {
+        let rows = match object.get(name) {
+            Some(field) => {
+                match field.as_array() {
+                    Some(found) => found.clone()
+                    None => Vec::new()
+                }
+            }
+            None => Vec::new()
+        }
+        let mut kept: Vec<json::Value> = Vec::new()
+        for row in rows {
+            let Some(found) = row.as_object() else {
+                continue
+            }
+            let mut fields = found.clone()
+            if scoped && !in_scope(&fields, name, servedroot) {
+                continue
+            }
+            if name == "tasks" && fields.contains_key("password") {
+                fields.insert("password", json::Value::text(""))
+            }
+            kept.push(json::Value::object(fields))
+        }
+        out.insert(name.to_string(), json::Value::array(kept))
+    }
+    json::Value::object(out)
+}
+
+/// Whether a row addresses something inside `servedroot`.
+fn in_scope(row: &json::Object, name: &str, servedroot: &str) -> bool {
+    if name == "history" {
+        let paths = match row.get("filepaths") {
+            Some(field) => {
+                match field.as_array() {
+                    Some(found) => found.clone()
+                    None => Vec::new()
+                }
+            }
+            None => Vec::new()
+        }
+        for path in paths {
+            let Some(text) = path.as_str() else {
+                return false
+            }
+            if !text.starts_with(servedroot) {
+                return false
+            }
+        }
+        return true
+    }
+    let folder = tasks::text_of_object(row, "syncfolderpath")
+    if folder.is_empty() {
+        return true
+    }
+    folder.starts_with(servedroot)
+}
+
+/// The document with one task's editable fields replaced or appended.
+fn upsert(document: &json::Value, command: &str, title: &str, task: &json::Value) -> Result<
+    json::Value,
+    (u16, &'static str, String),
+> {
+    let newtitle = tasks::text_of(task, "title")
+    if newtitle.is_empty() {
+        return Err((400, "invalid-request", "Task title cannot be empty"))
+    }
+    let Some(found) = document.as_object() else {
+        return Err((500, "io-failed", "Tasks configuration is malformed"))
+    }
+    let object = found.clone()
+    let mut rows: Vec<json::Object> = Vec::new()
+    if let Some(field) = object.get("tasks") {
+        if let Some(found) = field.as_array() {
+            for row in found {
+                if let Some(fields) = row.as_object() {
+                    rows.push(fields.clone())
+                }
+            }
+        }
+    }
+    if command == "add" {
+        for row in &rows {
+            if tasks::text_of_object(row, "title") == newtitle {
+                return Err(
+                    (409, "destination-exists", format("A task named '{newtitle}' already exists")),
+                )
+            }
+        }
+        let mut row = json::Object::from([
+            ("title", json::Value::text(&newtitle)),
+            ("hostname", json::Value::text(&tasks::text_of(task, "hostname"))),
+            ("password", json::Value::text(&tasks::text_of(task, "password"))),
+            ("syncfolderpath", json::Value::text(&tasks::text_of(task, "syncfolderpath"))),
+            ("command", command_field(task)),
+            ("autosyncminutes", clamped(task).to_json()),
+            ("nextsynctime", time::now_unix().to_json()),
+            ("log", json::Value::array(Vec::new())),
+            ("flags", tasks::int_of(task, "flags", 0).to_json()),
+        ])
+        rows.push(row)
+    } else {
+        if newtitle != title {
+            for row in &rows {
+                if tasks::text_of_object(row, "title") == newtitle {
+                    return Err(
+                        (
+                            409,
+                            "destination-exists",
+                            format("A task named '{newtitle}' already exists"),
+                        ),
+                    )
+                }
+            }
+        }
+        let mut found = false
+        for row in rows.iter_mut() {
+            if tasks::text_of_object(row, "title") != title {
+                continue
+            }
+            row.insert("title", json::Value::text(&newtitle))
+            row.insert("hostname", json::Value::text(&tasks::text_of(task, "hostname")))
+            row.insert("password", json::Value::text(&tasks::text_of(task, "password")))
+            row.insert("syncfolderpath", json::Value::text(&tasks::text_of(task, "syncfolderpath")))
+            row.insert("command", command_field(task))
+            row.insert("autosyncminutes", clamped(task).to_json())
+            found = true
+            break
+        }
+        if !found {
+            return Err((404, "not-found", format("No task named '{title}' was found to update")))
+        }
+    }
+    let mut values: Vec<json::Value> = Vec::new()
+    for row in rows {
+        values.push(json::Value::object(row))
+    }
+    let mut rebuilt = object.clone()
+    rebuilt.insert("tasks", json::Value::array(values))
+    Ok(json::Value::object(rebuilt))
+}
+
+fn command_field(task: &json::Value) -> json::Value {
+    let parts = tasks::command_of(task)
+    let mut rows: Vec<json::Value> = Vec::new()
+    for part in &parts {
+        rows.push(json::Value::text(part))
+    }
+    json::Value::array(rows)
+}
+
+fn clamped(task: &json::Value) -> i64 {
+    let minutes = tasks::int_of(task, "autosyncminutes", 60)
+    if minutes < 0 {
+        return 0
+    }
+    if minutes > 32767 {
+        return 32767
+    }
+    minutes
+}
+
+/// `POST /_fileapi/servertasks`.
+pub fn servertasks(context: &Context, request: &mut Request) -> Response {
+    let body = request.read_json_default()?
+    let parsed = parse_request(&body).or_code("invalid-request")?
+    let admin = request.principal.allows(&AccessLevel::Admin)
+    let shell = request.principal.allows(&AccessLevel::Shell)
+    let write = page::can_write(request)
+    let needed = match parsed.command {
+        "run" => AccessLevel::Admin
+        "delete" => AccessLevel::Admin
+        "add" => AccessLevel::Admin
+        "update" => AccessLevel::Admin
+        _ => AccessLevel::Write
+    }
+    let allowed = match needed {
+        AccessLevel::Admin => admin
+        AccessLevel::Shell => shell
+        _ => write
+    }
+    if !allowed {
+        return Response::error("permission-denied", "AutoSync requires login. Please log in first.")
+    }
+    if (parsed.command == "add" || parsed.command == "update") &&
+        tasks::command_of(&parsed.task).len() > 0 {
+        if !shell {
+            return Response::error(
+                "permission-denied",
+                "A task with a command runs an arbitrary program; only the shell tier may set one.",
+            )
+        }
+    }
+    let servedroot = page::served_root(context, request)
+    let scoped = servedroot != context.serverroot()
+    let document = tasks::load()
+    let answer = match parsed.command {
+        "run" => match run_one(context, &document, &parsed.title) {
+            Ok(output) => {
+                let object = json!({"data": &output})
+                return Response::json(200, &object)
+            }
+            Err((status, code, message)) => {
+                return Response::error_with_status(status, code, &message)
+            }
+        }
+        "delete" => match delete_one(&document, &parsed.title) {
+            Ok(found) => found
+            Err((status, code, message)) => {
+                return Response::error_with_status(status, code, &message)
+            }
+        }
+        "record" => {
+            if parsed.operation.is_empty() || parsed.entry_hostname.is_empty() ||
+                parsed.entry_filepaths.len() == 0 {
+                return Response::error(
+                    "invalid-request",
+                    "record requires operation, hostname, and a non-empty filepaths array",
+                )
+            }
+            tasks::record_history(
+                &parsed.operation,
+                &parsed.entry_hostname,
+                &parsed.entry_filepaths,
+            )
+            tasks::load()
+        }
+        "add" => match upsert(&document, ADD, &parsed.title, &parsed.task) {
+            Ok(updated) => {
+                match tasks::save(&updated) {
+                    Ok(_) => updated
+                    Err(why) => {
+                        return Response::error(
+                            "io-failed",
+                            &format("Could not save server tasks: {why}"),
+                        )
+                    }
+                }
+            }
+            Err((status, code, message)) => {
+                return Response::error_with_status(status, code, &message)
+            }
+        }
+        "update" => match upsert(&document, UPDATE, &parsed.title, &parsed.task) {
+            Ok(updated) => {
+                match tasks::save(&updated) {
+                    Ok(_) => updated
+                    Err(why) => {
+                        return Response::error(
+                            "io-failed",
+                            &format("Could not save server tasks: {why}"),
+                        )
+                    }
+                }
+            }
+            Err((status, code, message)) => {
+                return Response::error_with_status(status, code, &message)
+            }
+        }
+        _ => document
+    }
+    Response::json(200, &redacted(&answer, scoped, &servedroot))
+}
+
+/// `run`: executes the named task now and answers what it wrote.
+fn run_one(context: &Context, document: &json::Value, title: &str) -> Result<
+    String,
+    (u16, &'static str, String),
+> {
+    let Some(object) = document.as_object() else {
+        return Err((500, "io-failed", "Tasks configuration is malformed"))
+    }
+    let rows = match object.get("tasks") {
+        Some(field) => {
+            match field.as_array() {
+                Some(found) => found.clone()
+                None => Vec::new()
+            }
+        }
+        None => Vec::new()
+    }
+    let mut target = None
+    for row in &rows {
+        if tasks::text_of(row, "title") == title {
+            target = Some(row.clone())
+            break
+        }
+    }
+    let task = target.ok_or_else(fn() { (404, "not-found", format("No task named '{title}'")) })?
+    if !tasks::try_start(title) {
+        return Err((409, "destination-exists", format("Task '{title}' is already running")))
+    }
+    // A task waits on rsync or a peer: leave the worker pool.
+    let _ = std::net::detach()
+    let output = tasks::execute(context, &task)
+    tasks::finish(title)
+    let minutes = tasks::int_of(&task, "autosyncminutes", 60)
+    let interval = tasks::interval_minutes(minutes, 0)
+    tasks::note_run(title, &output, false, time::now_unix(), interval)
+    Ok(output)
+}
+
+/// `delete`: removes the named task.
+fn delete_one(document: &json::Value, title: &str) -> Result<
+    json::Value,
+    (u16, &'static str, String),
+> {
+    let Some(found) = document.as_object() else {
+        return Err((500, "io-failed", "Tasks configuration is malformed"))
+    }
+    let object = found.clone()
+    let mut rows: Vec<json::Value> = Vec::new()
+    let mut found = false
+    if let Some(field) = object.get("tasks") {
+        if let Some(entries) = field.as_array() {
+            for row in entries {
+                if tasks::text_of(row, "title") == title {
+                    found = true
+                    continue
+                }
+                rows.push(row.clone())
+            }
+        }
+    }
+    if !found {
+        return Err((404, "not-found", format("No task named '{title}'")))
+    }
+    let mut rebuilt = object.clone()
+    rebuilt.insert("tasks", json::Value::array(rows))
+    let updated = json::Value::object(rebuilt)
+    match tasks::save(&updated) {
+        Ok(_) => Ok(updated)
+        Err(why) => Err((500, "io-failed", format("Could not save server tasks: {why}")))
+    }
+}
+
+#[test]
+fn a_task_with_an_empty_title_is_refused() {
+    let document = tasks::empty()
+    let Ok(task) = json::parse("{\"hostname\":\"box\"}") else {
+        panic("the fixture should parse")
+    }
+    assert(
+        upsert(&document, ADD, "", &task).is_err(),
+        "assertion failed: upsert(&document, ADD, \\\"\\\", &task).is_err()",
+    )
+    let Ok(named) = json::parse(
+        "{\"title\":\"nightly\",\"hostname\":\"box\",\"autosyncminutes\":30}",
+    ) else {
+        panic("the fixture should parse")
+    }
+    let Ok(added) = upsert(&document, ADD, "", &named) else {
+        panic("a named task should be added")
+    }
+    let Err((status, code, _)) = upsert(&added, ADD, "", &named) else {
+        panic("a duplicate title must be refused")
+    }
+    assert_eq(status, 409)
+    assert_eq(code, "destination-exists")
+}
+
+#[test]
+fn a_password_is_blanked_in_the_answer() {
+    let text = "{\"tasks\":[{\"title\":\"a\",\"password\":\"secret\",\"syncfolderpath\":\"/x\"}],\"history\":[]}"
+    let Ok(document) = json::parse(text) else {
+        panic("the fixture should parse")
+    }
+    let shown = redacted(&document, false, "/root")
+    let Some(object) = shown.as_object() else {
+        panic("the answer is an object")
+    }
+    let Some(field) = object.get("tasks") else {
+        panic("the answer carries tasks")
+    }
+    let Some(found) = field.as_array() else {
+        panic("tasks is an array")
+    }
+    let rows = found.clone()
+    let Some(fields) = rows[0].as_object() else {
+        panic("a task is an object")
+    }
+    let Some(value) = fields.get("password") else {
+        panic("the password key is kept")
+    }
+    assert_eq(value.as_str(), Some(""))
+}

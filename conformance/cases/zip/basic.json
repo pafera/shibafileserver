@@ -1,0 +1,35 @@
+{
+  "fixture": "basic",
+  "steps": [
+    {"page": true, "path": "/", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/zip",
+      "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+      "body": "csrf_token={{csrf}}&request=%7B%22folder%22%3A%22%2F%22%2C%22files%22%3A%5B%22%2Fa.txt%22%2C%22%2Fb%22%5D%2C%22name%22%3A%22test%22%7D",
+      "compare": ["status", "headers:Content-Type,Content-Disposition,Cache-Control,X-Content-Type-Options"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/zip",
+      "no_csrf": true,
+      "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+      "body": "request=%7B%22folder%22%3A%22%2F%22%2C%22files%22%3A%5B%22%2Fa.txt%22%5D%7D",
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/zip",
+      "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+      "body": "csrf_token={{csrf}}&request=%7B%22folder%22%3A%22%2F%22%2C%22files%22%3A%5B%5D%7D",
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/zip",
+      "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+      "body": "csrf_token={{csrf}}&request=%7B%22folder%22%3A%22%2F%22%2C%22files%22%3A%5B%22%2Fnope.txt%22%5D%7D",
+      "compare": ["status", "body"]
+    }
+  ]
+}

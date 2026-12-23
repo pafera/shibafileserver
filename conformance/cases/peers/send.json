@@ -1,0 +1,25 @@
+{
+  "fixture": "basic",
+  "config": {"writepassword": "w"},
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {"method": "POST", "path": "/_fileapi/send",
+     "json": {"ip": "127.0.0.1", "port": "9999", "password": "p", "filepath": "/a.txt"},
+     "compare": ["status", "json"]},
+    {"method": "POST", "path": "/_fileapi/send",
+     "json": {"ip": "8.8.8.8", "port": "9999", "password": "p", "filepath": "/a.txt"},
+     "compare": ["status", "json"]},
+    {"method": "POST", "path": "/_fileapi/send",
+     "json": {"ip": "10.0.0.2", "port": "9999", "password": "p"},
+     "compare": ["status", "json"]},
+    {"method": "POST", "path": "/_fileapi/send",
+     "json": {"ip": "10.0.0.2", "port": "9999", "password": "p", "filepath": "/nope.txt"},
+     "compare": ["status", "body"]},
+    {"method": "POST", "path": "/_fileapi/send",
+     "json": {"ip": "10.0.0.2", "port": "9999", "password": "p", "filepaths": ["/nope.txt", "/also-nope.txt"]},
+     "compare": ["status", "body"]},
+    {"method": "POST", "path": "/_fileapi/send",
+     "json": {"ip": "10.0.0.2", "port": "9999", "password": "p", "filepath": "/a.txt", "other": 1},
+     "compare": ["status"]}
+  ]
+}

@@ -1,0 +1,59 @@
+{
+  "fixture": "listing",
+  "config": {"writepassword": "w"},
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/upload/up1.txt/%2F",
+      "body": "hello upload\n",
+      "compare": ["status", "json"]
+    },
+    {"fs": "/up1.txt", "compare": ["exists", "content"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/upload/up2.txt/b",
+      "body": "into a folder",
+      "compare": ["status", "json"]
+    },
+    {"fs": "/b/up2.txt", "compare": ["exists", "content"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/upload/up1.txt/b",
+      "body": "one name, another folder",
+      "compare": ["status", "json"]
+    },
+    {"fs": "/b/up1.txt", "compare": ["exists", "content"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/upload/.shibapolicy/%2F",
+      "body": "x",
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/upload/-rf/%2F",
+      "body": "x",
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/upload/a%2Fb/%2F",
+      "body": "x",
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/upload/up3.txt/nosuchdir",
+      "body": "x",
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/upload/up4.txt/a.txt",
+      "body": "x",
+      "compare": ["status", "json"]
+    },
+    {"fs": "/", "compare": ["listing"]}
+  ]
+}

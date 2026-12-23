@@ -1,0 +1,14 @@
+{
+  "fixture": "media",
+  "requires": ["magick", "pdftoppm"],
+  "steps": [
+    {
+      "path": "/_thumbnailer/doc.pdf",
+      "compare": ["status", "headers:Content-Type,Cache-Control"]
+    },
+    {
+      "path": "/_thumbnailer/doc.pdf",
+      "compare": ["status", "headers:Content-Type"]
+    }
+  ]
+}

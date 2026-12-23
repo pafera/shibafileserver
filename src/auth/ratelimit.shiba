@@ -1,0 +1,332 @@
+//! The password rate limiter.
+//!
+//! The clock is passed in, so a test can drive the whole schedule without
+//! sleeping. Two counters per bucket, because merging them made the lockout
+//! unreachable: `count` is a 60 s window that refuses further attempts, and
+//! `total` is monotonic and turns into a 15 min lock at ten failures.
+use std::sync::LazyLock
+use std::sync::Mutex
+
+use pkg::crypto
+
+/// Failures in one window before the bucket is refused.
+const MAX_ATTEMPTS: i64 = 5
+
+/// The window those failures are counted in.
+const WINDOW_SECS: i64 = 60
+
+/// Cumulative failures that turn into a lockout.
+const LOCKOUT_THRESHOLD: i64 = 10
+
+/// How long that lockout lasts.
+const LOCKOUT_SECS: i64 = 900
+
+/// How long a credential that verified from a bucket skips the limiter.
+const TRUSTED_TTL_SECS: i64 = 86400
+
+/// The most trusted credentials remembered; past it the table is cleared.
+const MAX_TRUSTED: usize = 1024
+
+/// Server-wide failures that cost nothing.
+const GLOBAL_FREE_FAILURES: i64 = 30
+
+/// The longest server-wide delay, in seconds.
+const GLOBAL_BACKOFF_CAP_SECS: i64 = 60
+
+/// How long a quiet server remembers its failures.
+const GLOBAL_DECAY_SECS: i64 = 900
+
+/// One address's counters.
+struct Bucket {
+    key: String
+    count: i64
+    window_start: i64
+    total: i64
+    locked_until: i64
+}
+
+/// One credential this address has authenticated with.
+struct Trusted {
+    bucket: String
+    credential: String
+    at: i64
+}
+
+struct Limiter {
+    buckets: Vec<Bucket>
+    trusted: Vec<Trusted>
+    global_failures: i64
+    global_last: i64
+}
+
+static LIMITER: LazyLock<Mutex<Limiter>> = LazyLock::new(make_limiter)
+
+fn make_limiter() -> Mutex<Limiter> {
+    Mutex::new(
+        Limiter {
+            buckets: Vec::new(),
+            trusted: Vec::new(),
+            global_failures: 0,
+            global_last: 0,
+        },
+    )
+}
+
+/// The bucket a client address belongs to: its IP, with an IPv6 client
+/// collapsed to its /64 so one phone cannot mint a fresh bucket per address.
+pub fn bucket_for(peer: &str) -> String {
+    let host = if peer.starts_with('[') {
+        match peer.find(']') {
+            Some(at) => String::from(&peer[1..at])
+            None => peer.to_string()
+        }
+    } else {
+        match peer.rfind(':') {
+            Some(at) => String::from(&peer[..at])
+            None => peer.to_string()
+        }
+    }
+    let mapped = match host.strip_prefix("::ffff:") {
+        Some(rest) => rest.to_string()
+        None => host
+    }
+    if mapped.contains(':') {
+        let mut groups: Vec<&str> = Vec::new()
+        for group in mapped.split(':') {
+            if groups.len() < 4 {
+                groups.push(group)
+            }
+        }
+        let mut out = String::new()
+        for (index, &item) in groups.iter().enumerate() {
+            if index > 0 {
+                out.push(':')
+            }
+            out.push_str(item)
+        }
+        return format("{out}/64")
+    }
+    mapped
+}
+
+/// Whether an attempt from `bucket` may proceed, refusing with the seconds
+/// to wait. A credential this bucket has authenticated with recently always
+/// may.
+pub fn check(bucket: &str, credential: Option<&str>, now: i64) -> Result<(), i64> {
+    let mut guard = LIMITER.lock()
+    if trusted(&guard, bucket, credential, now) {
+        return Ok(())
+    }
+    match evaluate(&mut guard, bucket, now) {
+        Some(wait) => Err(wait)
+        None => Ok(())
+    }
+}
+
+/// Checks and counts one attempt, under one lock, before the expensive
+/// verification runs. `false` means the bucket is refusing.
+///
+/// A trusted credential is let through uncounted, which is what keeps a
+/// working client from paying for the limiter on every request.
+pub fn reserve(bucket: &str, credential: Option<&str>, now: i64) -> bool {
+    let mut guard = LIMITER.lock()
+    if trusted(&guard, bucket, credential, now) {
+        return true
+    }
+    if let Some(_) = evaluate(&mut guard, bucket, now) {
+        return false
+    }
+    let index = entry_index(&mut guard, bucket, now)
+    guard.buckets[index].count = guard.buckets[index].count + 1
+    guard.buckets[index].total = guard.buckets[index].total + 1
+    guard.global_failures = guard.global_failures + 1
+    guard.global_last = now
+    if guard.buckets[index].total >= LOCKOUT_THRESHOLD {
+        guard.buckets[index].locked_until = now + LOCKOUT_SECS
+    }
+    true
+}
+
+/// Counts one failed attempt without checking first, for the setup token.
+pub fn record_attempt(bucket: &str, now: i64) {
+    let mut guard = LIMITER.lock()
+    let index = entry_index(&mut guard, bucket, now)
+    guard.buckets[index].count = guard.buckets[index].count + 1
+    guard.buckets[index].total = guard.buckets[index].total + 1
+    guard.global_failures = guard.global_failures + 1
+    guard.global_last = now
+    if guard.buckets[index].total >= LOCKOUT_THRESHOLD {
+        guard.buckets[index].locked_until = now + LOCKOUT_SECS
+    }
+}
+
+/// Gives back the slot `reserve` took, after the credential verified.
+pub fn refund(bucket: &str) {
+    let mut guard = LIMITER.lock()
+    for index in 0..guard.buckets.len() {
+        if guard.buckets[index].key == bucket {
+            if guard.buckets[index].count > 0 {
+                guard.buckets[index].count = guard.buckets[index].count - 1
+            }
+            if guard.buckets[index].total > 0 {
+                guard.buckets[index].total = guard.buckets[index].total - 1
+            }
+            if guard.buckets[index].total < LOCKOUT_THRESHOLD {
+                guard.buckets[index].locked_until = 0
+            }
+        }
+    }
+    if guard.global_failures > 0 {
+        guard.global_failures = guard.global_failures - 1
+    }
+}
+
+/// Remembers that `credential` works from `bucket`, for a day.
+pub fn note_success(bucket: &str, credential: &str, now: i64) {
+    let mut guard = LIMITER.lock()
+    let hashed = crypto::sha256_hex(credential.as_bytes())
+    for index in 0..guard.trusted.len() {
+        if guard.trusted[index].bucket == bucket && guard.trusted[index].credential == hashed {
+            guard.trusted[index].at = now
+            return
+        }
+    }
+    if guard.trusted.len() >= MAX_TRUSTED {
+        guard.trusted.clear()
+    }
+    guard.trusted.push(
+        Trusted {
+            bucket: bucket.to_string(),
+            credential: hashed,
+            at: now,
+        },
+    )
+}
+
+/// Forgets every bypass, which a password change does.
+pub fn forget_trusted() {
+    let mut guard = LIMITER.lock()
+    guard.trusted.clear()
+}
+
+/// Forgets one bucket's counters, which a verified setup token does.
+pub fn clear_attempts(bucket: &str) {
+    let mut guard = LIMITER.lock()
+    let mut kept: Vec<Bucket> = Vec::new()
+    let mut removed = 0
+    for entry in &guard.buckets {
+        if entry.key == bucket {
+            removed += entry.total
+            continue
+        }
+        kept.push(
+            Bucket {
+                key: entry.key.clone(),
+                count: entry.count,
+                window_start: entry.window_start,
+                total: entry.total,
+                locked_until: entry.locked_until,
+            },
+        )
+    }
+    guard.buckets = kept
+    guard.global_failures = guard.global_failures - removed
+    if guard.global_failures < 0 {
+        guard.global_failures = 0
+    }
+}
+
+/// How long the server as a whole asks a verifier to wait, in seconds.
+///
+/// It is a delay, not a refusal: the caller sleeps this long before it does the
+/// work, which bounds the whole machine rather than one address.
+pub fn global_delay(now: i64) -> i64 {
+    let mut guard = LIMITER.lock()
+    if guard.global_failures > GLOBAL_FREE_FAILURES {
+        if now - guard.global_last >= GLOBAL_DECAY_SECS {
+            guard.global_failures = 0
+            return 0
+        }
+    }
+    let excess = guard.global_failures - GLOBAL_FREE_FAILURES
+    if excess <= 0 {
+        return 0
+    }
+    let mut delay: i64 = 1
+    for step in 1..excess {
+        delay *= 2
+    }
+    if delay > GLOBAL_BACKOFF_CAP_SECS {
+        delay = GLOBAL_BACKOFF_CAP_SECS
+    }
+    delay
+}
+
+/// The refusal for `bucket` at `now`, if any: the seconds to wait.
+fn evaluate(state: &mut Limiter, bucket: &str, now: i64) -> Option<i64> {
+    let mut index = 0
+    while index < state.buckets.len() {
+        if state.buckets[index].key != bucket {
+            index += 1
+            continue
+        }
+        if state.buckets[index].locked_until > now {
+            return Some(state.buckets[index].locked_until - now)
+        }
+        if state.buckets[index].locked_until != 0 && state.buckets[index].locked_until <= now {
+            // A lockout that ran its course clears the cumulative count, which
+            // bounds guessing to ten per quarter hour rather than a ban.
+            state.buckets[index].locked_until = 0
+            state.buckets[index].total = 0
+            state.buckets[index].count = 0
+            state.buckets[index].window_start = now
+            return None
+        }
+        if now - state.buckets[index].window_start >= WINDOW_SECS {
+            state.buckets[index].window_start = now
+            state.buckets[index].count = 0
+        }
+        if state.buckets[index].count >= MAX_ATTEMPTS {
+            return Some(state.buckets[index].window_start + WINDOW_SECS - now)
+        }
+        return None
+    }
+    None
+}
+
+/// The index of `bucket`'s entry, creating it when it is new.
+fn entry_index(state: &mut Limiter, bucket: &str, now: i64) -> usize {
+    for index in 0..state.buckets.len() {
+        if state.buckets[index].key == bucket {
+            if now - state.buckets[index].window_start >= WINDOW_SECS {
+                state.buckets[index].window_start = now
+                state.buckets[index].count = 0
+            }
+            return index
+        }
+    }
+    state.buckets.push(
+        Bucket {
+            key: bucket.to_string(),
+            count: 0,
+            window_start: now,
+            total: 0,
+            locked_until: 0,
+        },
+    )
+    state.buckets.len() - 1
+}
+
+/// Whether this credential already verified from this bucket recently.
+fn trusted(state: &Limiter, bucket: &str, credential: Option<&str>, now: i64) -> bool {
+    let Some(given) = credential else {
+        return false
+    }
+    let hashed = crypto::sha256_hex(given.as_bytes())
+    for entry in &state.trusted {
+        if entry.bucket == bucket && entry.credential == hashed {
+            return now - entry.at < TRUSTED_TTL_SECS
+        }
+    }
+    false
+}

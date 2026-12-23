@@ -1,0 +1,436 @@
+//! The audit trail: who changed what, most recent ten thousand.
+//!
+//! One JSON object per line, so a record is appended rather than the whole file
+//! rewritten, and a truncated final line costs one entry rather than the file.
+//!
+//! Ten thousand rather than "everything": this is a *recent activity* record,
+//! not a compliance archive, and an unbounded file on a small install is a disk
+//! that fills with the history of its own deletions. At roughly 150 bytes an
+//! entry that is about 1.5 MB.
+//!
+//! Every mutation reaches here through `auth::scope::audit`, which is the single
+//! choke point — so a new handler joins the trail by writing the audit line it
+//! was writing anyway.
+use std::json
+use std::sync::Mutex
+use std::sync::atomic::AtomicBool
+use std::sync::atomic::AtomicI64
+
+use pkg::config::paths
+use pkg::config::persist
+use pkg::sys::time
+use pkg::util::log
+use pkg::util::text_items
+
+/// File holding the trail, in the config directory.
+pub const AUDIT_FILE: &str = "shibafileserveraudit.cfg"
+
+/// How many entries the trail keeps before the oldest fall off.
+const MAX_ENTRIES: usize = 10_000
+
+/// Paths retained per entry.
+///
+/// `scope::audit` already elides beyond eight in its text line; the record
+/// keeps the same eight plus the true total, so a ten-thousand-file batch is
+/// one entry rather than ten thousand paths.
+const PATHS_PER_ENTRY: usize = 8
+
+/// One recorded mutation.
+#[derive(Clone, Serialize, Deserialize)]
+#[json(lenient)]
+pub struct AuditEntry {
+    /// Unix timestamp.
+    pub when: i64
+    /// Account name, `token:<name>`, or the shared actor. Whatever the
+    /// principal resolver produced.
+    pub who: String
+    /// The verb the handler passed — `deleted`, `moved or copied`.
+    pub action: String
+    /// The served root the mutation happened under, absolute. Never returned
+    /// to a caller; it exists so the reader can filter.
+    pub root: String
+    /// Up to [`PATHS_PER_ENTRY`] of the affected paths, root-relative.
+    #[json(with = "text_items")]
+    pub paths: Vec<String>
+    /// How many paths the operation actually named, which may exceed what
+    /// `paths` retained.
+    #[json(with = "wrapping_count")]
+    pub total: usize
+}
+
+impl AuditEntry {
+    /// The wire form, which omits `root`: a scoped caller learning the absolute
+    /// path of its own confinement is a small leak with no use on the reading
+    /// side.
+    pub fn to_wire_json(&self) -> json::Value {
+        json!({
+            "when": self.when,
+            "who": &self.who,
+            "action": &self.action,
+            "paths": self.paths_as_values(),
+            "total": self.total,
+        })
+    }
+    fn paths_as_values(&self) -> Vec<json::Value> {
+        let mut values: Vec<json::Value> = Vec::new()
+        for path in &self.paths {
+            values.push(json::Value::text(path))
+        }
+        values
+    }
+    /// Parses one persisted record.
+    ///
+    /// Tolerant: this is state we wrote ourselves, and a half-readable record is
+    /// still worth showing — a partial audit trail beats a discarded one. An
+    /// entry with no `action` is the one thing refused, because it cannot be
+    /// rendered as anything.
+    fn read(value: &json::Value) -> Option<AuditEntry> {
+        let mut entry: AuditEntry = json::from_value(value).ok()?
+        if entry.action.is_empty() {
+            return None
+        }
+        if entry.total < entry.paths.len() {
+            entry.total = entry.paths.len()
+        }
+        Some(entry)
+    }
+}
+
+/// `total` as it was always read: an integer, else 0, cast (a negative wraps).
+mod wrapping_count {
+    use std::json
+
+    pub fn to_json(value: &usize) -> json::Value {
+        value.to_json()
+    }
+
+    pub fn from_json(value: &json::Value) -> Result<usize, json::JsonError> {
+        Ok(value.as_i64().unwrap_or(0) as usize)
+    }
+}
+
+/// The trail, loaded on first use.
+struct Trail {
+    entries: Vec<AuditEntry>
+    loaded: bool
+}
+
+static TRAIL: Mutex<Trail> = Mutex::new(
+    Trail {
+        entries: Vec::new(),
+        loaded: false,
+    },
+)
+
+/// Set when the trail has an unwritten change.
+static DIRTY: AtomicBool = AtomicBool::new(false)
+
+/// Set once the flush is registered, so a batch does not register it per entry.
+static REGISTERED: Mutex<bool> = Mutex::new(false)
+
+/// When the trail was last written, so the rewrite is throttled.
+///
+/// The flush cycle wakes every five seconds, and a trail of ten thousand
+/// entries is the largest state file this server keeps. Rewriting it on every
+/// tick would mean 17 000 writes a day whether or not anything happened, on a
+/// phone's flash storage. The interval is thirty seconds: a record survives a
+/// clean shutdown regardless (the forced flush ignores this), and a crash loses
+/// at most half a minute of history.
+static LAST_WRITE: AtomicI64 = AtomicI64::new(0)
+
+/// The least time between two rewrites of the trail.
+const REWRITE_INTERVAL_SECS: i64 = 30
+
+/// Reads the trail off disk once.
+///
+/// One record per line, so a line this build cannot read costs that line and
+/// not the file. A file with nothing readable in it is moved aside rather than
+/// overwritten: a corrupt trail loaded as empty is recoverable only until the
+/// first flush lands on top of it.
+fn ensure_loaded(trail: &mut Trail) {
+    if trail.loaded {
+        return
+    }
+    trail.loaded = true
+    let path = paths::state_path(AUDIT_FILE)
+    let raw = match std::fs::read_to_string(path.as_str()) {
+        Ok(found) => found
+        Err(why) => {
+            if *why.kind() != std::io::ErrorKind::NotFound {
+                log::write_line(&format("[audit] could not read {path}: {}", why.message()))
+            }
+            return
+        }
+    }
+    let mut unreadable = 0
+    for line in raw.split('\n') {
+        if line.trim().is_empty() {
+            continue
+        }
+        match json::parse(line) {
+            Ok(value) => match AuditEntry::read(&value) {
+                Some(entry) => trail.entries.push(entry)
+                None => unreadable += 1
+            }
+            Err(_) => unreadable += 1
+        }
+    }
+    if unreadable > 0 {
+        log::write_line(&format("[audit] skipped {unreadable} unreadable line(s) in {path}"))
+    }
+    // A tampered or older file may hold more than the ring: keep the newest.
+    while trail.entries.len() > MAX_ENTRIES {
+        let _ = trail.entries.remove(0)
+    }
+}
+
+/// Records one mutation.
+///
+/// Called from [`pkg::auth::scope::audit`], the single choke point every
+/// mutating handler passes through.
+pub fn record(who: &str, action: &str, root: &str, paths: &[String]) {
+    let mut kept: Vec<String> = Vec::new()
+    let mut index = 0
+    while index < paths.len() && index < PATHS_PER_ENTRY {
+        kept.push(paths[index].clone())
+        index += 1
+    }
+    let entry = AuditEntry {
+        when: time::now_unix(),
+        who: who.to_string(),
+        action: action.to_string(),
+        root: root.to_string(),
+        paths: kept,
+        total: paths.len(),
+    }
+    {
+        let mut trail = TRAIL.lock()
+        ensure_loaded(&mut *trail)
+        trail.entries.push(entry)
+        while trail.entries.len() > MAX_ENTRIES {
+            let _ = trail.entries.remove(0)
+        }
+    }
+    DIRTY.store(true)
+    let mut registered = REGISTERED.lock()
+    if !*registered {
+        *registered = true
+        persist::register(flush)
+    }
+    // Every audit record is also a webhook event; a server with no hooks
+    // configured queues nothing, and one with hooks has already been told.
+    pkg::webhooks::note_mutation(who, action, root, paths)
+}
+
+/// The most recent entries visible from `root`, newest first.
+///
+/// `root` is the caller's own served root. An entry is visible when the root it
+/// was recorded under is `root` itself or lives beneath it — so an unscoped
+/// operator sees everything and a scoped account sees only its own subtree.
+pub fn entries(root: &str, limit: usize) -> Vec<AuditEntry> {
+    let mut trail = TRAIL.lock()
+    ensure_loaded(&mut *trail)
+    let mut out: Vec<AuditEntry> = Vec::new()
+    let all = &trail.entries
+    let mut index = all.len()
+    while index > 0 && out.len() < limit {
+        index -= 1
+        let entry = &all[index]
+        // A record written by a path that could not name its root is shown
+        // only to a caller who is not scoped at all — the fail-closed
+        // direction.
+        let visible = if entry.root.is_empty() {
+            root.is_empty()
+        } else {
+            pkg::fsops::resolve::under(&entry.root, root)
+        }
+        if visible {
+            out.push(entry.clone())
+        }
+    }
+    out
+}
+
+/// How many entries the trail currently holds.
+pub fn len() -> usize {
+    let mut trail = TRAIL.lock()
+    ensure_loaded(&mut *trail)
+    trail.entries.len()
+}
+
+/// Writes the trail when it changed, at most every [`REWRITE_INTERVAL_SECS`].
+///
+/// The whole file, not an append: the ring evicts from the front, and an append
+/// cannot express that. It is bounded at ten thousand entries, so the rewrite
+/// is small — but it is still the largest file here, and writing it every five
+/// seconds would cost 17 000 writes a day on a disk that nothing changed on.
+///
+/// `force` is the shutdown path, and it bypasses the throttle: a server that
+/// stopped ten seconds after the last mutation must still write it, and the
+/// timer is the only thing that would have said no.
+pub fn flush(force: bool) {
+    if !force {
+        let now = time::now_unix()
+        let last = LAST_WRITE.load()
+        if last != 0 && now - last < REWRITE_INTERVAL_SECS {
+            return
+        }
+    }
+    let dirty = DIRTY.swap(false)
+    if !dirty {
+        return
+    }
+    let mut payload = String::new()
+    {
+        let mut trail = TRAIL.lock()
+        ensure_loaded(&mut *trail)
+        for entry in trail.entries.iter() {
+            payload.push_str(&json::to_string(&entry.to_json()))
+            payload.push('\n')
+        }
+    }
+    let path = paths::state_path(AUDIT_FILE)
+    match paths::write_atomic(&path, payload.as_bytes()) {
+        Ok(_) => {
+            LAST_WRITE.store(time::now_unix())
+        }
+        Err(why) => {
+            DIRTY.store(true)
+            log::write_line(&format("[audit] could not write {path}: {}", why.message()))
+        }
+    }
+}
+
+/// Forgets every loaded record. For a test that must not see another's state.
+pub fn reset_for_test() {
+    {
+        let mut trail = TRAIL.lock()
+        trail.entries.clear()
+        trail.loaded = true
+    }
+    DIRTY.store(false)
+}
+
+#[test]
+fn the_wire_form_omits_the_absolute_root() {
+    let mut paths: Vec<String> = Vec::new()
+    paths.push("/a.txt")
+    let entry = AuditEntry {
+        when: 1000,
+        who: "shared",
+        action: "deleted",
+        root: "/private/var/files",
+        paths,
+        total: 1,
+    }
+    let wire = json::to_string(&entry.to_wire_json())
+    assert(
+        wire == "{\"when\":1000,\"who\":\"shared\",\"action\":\"deleted\",\"paths\":[\"/a.txt\"],\"total\":1}",
+        "the wire form has no root",
+    )
+    let disk = json::to_string(&entry.to_json())
+    assert(
+        disk.contains("/private/var/files"),
+        "the on-disk form keeps the root, because the reader filters on it",
+    )
+}
+
+#[test]
+fn only_eight_paths_are_retained_but_the_total_is_the_truth() {
+    reset_for_test()
+    let mut paths: Vec<String> = Vec::new()
+    for index in 0..12 {
+        paths.push(format("/file{index}"))
+    }
+    record("shared", "deleted", "/root", &paths)
+    let entries = entries("/root", 10)
+    assert(entries.len() == 1, "one entry for the batch")
+    assert(entries[0].paths.len() == 8, "eight paths kept")
+    assert(entries[0].total == 12, "the true total")
+}
+
+#[test]
+fn entries_come_back_newest_first() {
+    reset_for_test()
+    let mut first: Vec<String> = Vec::new()
+    first.push("/one")
+    let mut second: Vec<String> = Vec::new()
+    second.push("/two")
+    record("shared", "deleted", "/root", &first)
+    record("shared", "moved", "/root", &second)
+    let entries = entries("/root", 10)
+    assert(entries.len() == 2, "both")
+    assert(entries[0].action == "moved", "the newest is first")
+    assert(entries[1].action == "deleted", "the oldest is last")
+}
+
+#[test]
+fn a_scoped_caller_sees_only_its_own_subtree() {
+    reset_for_test()
+    let mut inside: Vec<String> = Vec::new()
+    inside.push("/a")
+    let mut outside: Vec<String> = Vec::new()
+    outside.push("/b")
+    record("shared", "deleted", "/root/private", &inside)
+    record("shared", "deleted", "/root/public", &outside)
+    let scoped = entries("/root/private", 10)
+    assert(scoped.len() == 1, "only the entry from its own subtree")
+    assert(scoped[0].root == "/root/private", "and it is the right one")
+    let all = entries("/root", 10)
+    assert(all.len() == 2, "the unscoped root sees both")
+}
+
+#[test]
+fn the_limit_is_honoured() {
+    reset_for_test()
+    let mut paths: Vec<String> = Vec::new()
+    paths.push("/a")
+    record("shared", "deleted", "/root", &paths)
+    record("shared", "deleted", "/root", &paths)
+    record("shared", "deleted", "/root", &paths)
+    assert(entries("/root", 2).len() == 2, "the limit caps what comes back")
+    assert(len() == 3, "but the trail still holds all three")
+}
+
+#[test]
+fn a_record_with_no_action_is_refused_but_the_rest_of_the_file_loads() {
+    let good = json!({"when": 5, "who": "shared", "action": "deleted", "root": "/root"})
+    let parsed = AuditEntry::read(&good)
+    assert(parsed.is_some(), "a good record parses")
+    let bad = json!({"who": "shared"})
+    let refused = AuditEntry::read(&bad)
+    assert(refused.is_none(), "an entry with no action cannot be rendered")
+}
+
+#[test]
+fn a_total_smaller_than_the_paths_is_corrected_upward() {
+    let object = json!({"action": "deleted", "paths": ["/a", "/b"], "total": 0})
+    let parsed = AuditEntry::read(&object).unwrap()
+    assert(parsed.total == 2, "a nonsense total is repaired, not shown as 0")
+}
+
+#[test]
+fn a_mistyped_member_reads_as_empty() {
+    let odd = json!({
+        "action": "moved",
+        "when": "now",
+        "who": 3,
+        "root": null,
+        "paths": ["/a", 4, null, "/b"],
+        "total": -1,
+    })
+    let entry = AuditEntry::read(&odd).unwrap()
+    assert(entry.when == 0 && entry.who == "" && entry.root == "", "mistyped scalars")
+    assert(entry.paths.len() == 2 && entry.paths[1] == "/b", "non-strings dropped")
+    assert(entry.total == 18446744073709551615, "a negative total wraps as it did")
+    let other = json!({"action": "x", "paths": "/a", "total": 1.0, "when": -5})
+    let entry = AuditEntry::read(&other).unwrap()
+    assert(
+        entry.paths.len() == 0 && entry.total == 0 && entry.when == -5,
+        "non-array paths, a float",
+    )
+    let missing = AuditEntry::read(&json!({"action": "x"})).unwrap()
+    assert(missing.total == 0 && missing.who == "" && missing.when == 0, "missing members")
+    assert(AuditEntry::read(&json!({"action": 5})).is_none(), "a mistyped action")
+    assert(AuditEntry::read(&json!(["action"])).is_none(), "not an object")
+}

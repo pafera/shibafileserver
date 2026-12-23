@@ -1,0 +1,511 @@
+//! Who a request acts as, and the one place a password is verified.
+//!
+//! Every credential check goes through [`verified`], which owns the rate
+//! limiter and the sixty-second memo: a second path that verified a password
+//! itself would be a path with no throttle.
+use std::json
+use std::sync::Condvar
+use std::sync::LazyLock
+use std::sync::Mutex
+use std::time::Duration
+use std::time::Instant
+
+use pkg::auth::ratelimit
+use pkg::auth::revocations
+use pkg::auth::scope::{AccessLevel, Principal}
+use pkg::auth::session
+use pkg::auth::session::Session
+use pkg::auth::tokens
+use pkg::auth::totp
+use pkg::auth::users
+use pkg::config::load::StaticConfig
+use pkg::crypto
+use pkg::crypto::argon2
+use pkg::features::health
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::sys::time
+
+/// How long a verified credential is remembered, so a header that arrives on
+/// every request does not pay for Argon2 every time.
+const MEMO_SECS: i64 = 60
+
+/// One identity a password resolved to.
+#[derive(Clone)]
+pub struct Credential {
+    /// The actor an audit entry records.
+    pub name: String
+    pub level: AccessLevel
+    /// The account's scope under the served root; `/` is the whole root.
+    pub scope: String
+    /// The account stamp a session records, empty for a shared password.
+    pub stamp: String
+    pub is_token: bool
+    /// Whether this is a named account, which is what a session records as its
+    /// `user_name`: a shared password has no account to match later.
+    pub is_account: bool
+}
+
+struct Memo {
+    key: String
+    credential: Credential
+    at: i64
+}
+
+static MEMO: LazyLock<Mutex<Vec<Memo>>> = LazyLock::new(make_memo)
+
+fn make_memo() -> Mutex<Vec<Memo>> {
+    Mutex::new(Vec::new())
+}
+
+/// How long a waiter gives the leader of a verification before it answers
+/// "not verified".
+const FLIGHT_WAIT: Duration = Duration::new(3, 0)
+
+/// How old a flight may be before a waiter presumes its leader died. A
+/// verification takes tens of milliseconds; a leader that panicked leaves its
+/// entry behind, and without this the key would wait on it forever.
+const FLIGHT_STALE_SECS: i64 = 30
+
+/// One candidate being verified right now.
+struct Flight {
+    key: String
+    at: i64
+}
+
+static FLIGHTS: LazyLock<Mutex<Vec<Flight>>> = LazyLock::new(make_flights)
+
+fn make_flights() -> Mutex<Vec<Flight>> {
+    Mutex::new(Vec::new())
+}
+
+/// Signalled, under the `FLIGHTS` lock, whenever a flight is released.
+static FLIGHT_DONE: Condvar = Condvar::new()
+
+/// The principal a request acts as.
+pub fn resolve(context: &Context, request: &Request) -> Principal {
+    let now = time::now_unix()
+    let config = context.config()
+    let cookie = session::from_request(
+        request,
+        &config.sessionkey,
+        &session::cookie_name(config.port),
+    )
+    let mut level: Option<AccessLevel> = None
+    let mut actor = "anonymous".to_string()
+    let mut scope = "/".to_string()
+    let mut is_token = false
+    if let Some(found) = &cookie {
+        // A session that is no longer valid still confines: a stale scope
+        // narrows what an anonymous caller may reach, never widens it.
+        if !found.user_root.is_empty() {
+            scope = found.user_root.clone()
+        }
+        if let Some(found_level) = session_level(found, &config, now) {
+            level = Some(found_level)
+            actor = match found.user_name.is_empty() {
+                // A shared password has no account name, so the level is what
+                // tells two of them apart — in the audit trail and in the
+                // resumable-upload key, which digests this name.
+                true => format("<shared:{}>", found_level.as_str())
+                false => found.user_name.clone()
+            }
+        }
+    }
+    // A SHELL session is not upgraded by a header: it is already the top.
+    let session_holds_shell = level == Some(AccessLevel::Shell)
+    if !session_holds_shell {
+        if let Some(password) = request.header("X-Shiba-Password") {
+            if let Some(credential) = verified(context, &request.peer, password, now, true) {
+                let wins = match level {
+                    Some(current) => credential.level.outranks(&current)
+                    None => true
+                }
+                if wins {
+                    level = Some(credential.level)
+                    actor = if credential.is_token {
+                        format("token:{}", credential.name)
+                    } else {
+                        credential.name
+                    }
+                    scope = credential.scope
+                    is_token = credential.is_token
+                }
+            }
+        }
+    }
+    let mut principal = Principal::scoped(&actor, level, &config.serverroot, &scope)
+    principal.is_token = is_token
+    principal
+}
+
+/// The session the request's cookie carries, when its MAC verifies — whether
+/// or not it is still a valid login.
+pub fn cookie_session(context: &Context, request: &Request) -> Option<Session> {
+    let config = context.config()
+    session::from_request(request, &config.sessionkey, &session::cookie_name(config.port))
+}
+
+/// The session the request carries, when it is still a valid login.
+pub fn current_session(context: &Context, request: &Request, now: i64) -> Option<Session> {
+    let config = context.config()
+    let found = cookie_session(context, request)
+    let session = found?
+    match session_level(&session, &config, now) {
+        Some(_) => Some(session)
+        None => None
+    }
+}
+
+/// The tier a session still reaches, or `None` when it has expired, was
+/// revoked, or no longer matches the account it names.
+pub fn session_level(found: &Session, config: &StaticConfig, now: i64) -> Option<AccessLevel> {
+    let Some(found_level) = &found.access_level else {
+        return None
+    }
+    let level = *found_level
+    if found.issued_at_epoch < config.passwordepoch {
+        return None
+    }
+    if found.issued_at <= 0 {
+        return None
+    }
+    if found.issued_at > now + session::FUTURE_SKEW_SECS {
+        return None
+    }
+    if now - found.issued_at >= max_age_secs(config.sessionmaxagehours) {
+        return None
+    }
+    if found.sid.is_empty() {
+        return None
+    }
+    if revocations::is_revoked(&found.sid, now) {
+        return None
+    }
+    if !found.user_name.is_empty() {
+        let accounts = users::load(&config.document, &config.serverroot)
+        let index = users::find(&accounts, &found.user_name)?
+        let expected = users::stamp(&accounts[index])
+        if !crypto::ct_eq(found.account_stamp.as_bytes(), expected.as_bytes()) {
+            return None
+        }
+    }
+    Some(level)
+}
+
+/// The tier a password reaches, through the limiter and the memo. `None` means
+/// the password did not verify OR the bucket is refusing; the caller tells
+/// them apart with [`ratelimit::check`].
+///
+/// `cap` says whether the second factor applies: a header credential is capped
+/// one tier below the guarded level, while an interactive login keeps the real
+/// tier because it verified a code as well.
+pub fn verified(
+    context: &Context,
+    peer: &str,
+    password: &str,
+    now: i64,
+    cap: bool,
+) -> Option<Credential> {
+    let bucket = ratelimit::bucket_for(peer)
+    let key = format("{bucket}\u{0}{cap}\u{0}{}", crypto::sha256_hex(password.as_bytes()))
+    if let Some(found) = memo_lookup(&key, now) {
+        return Some(found)
+    }
+    // One verification per candidate, not one per caller. Argon2 takes tens of
+    // milliseconds, so a burst of identical logins — eight browser workers
+    // sharing one password — would otherwise each spend a limiter slot, and the
+    // sixth would be refused with a 429 although the password was right. A
+    // later caller waits for the first one's answer in the memo.
+    if !claim_flight(&key, now) {
+        // Waits up to FLIGHT_WAIT: leave the worker pool.
+        let _ = std::net::detach()
+        return wait_flight(&key, now)
+    }
+    let answer = verify_now(context, &bucket, password, now, cap, &key)
+    release_flight(&key)
+    answer
+}
+
+/// Verifies one candidate whose flight the caller holds.
+fn verify_now(
+    context: &Context,
+    bucket: &str,
+    password: &str,
+    now: i64,
+    cap: bool,
+    key: &str,
+) -> Option<Credential> {
+    if !ratelimit::reserve(bucket, Some(password), now) {
+        return None
+    }
+    let credential = classify(context, password, now, cap)
+    match &credential {
+        Some(found) => {
+            ratelimit::refund(bucket)
+            ratelimit::note_success(bucket, password, now)
+            memo_store(key, found, now)
+        }
+        // A credential that did not verify is the other half of the denial
+        // tally. A rate-limited attempt does not count: nothing was guessed
+        // wrong, the bucket refused before anything was compared.
+        None => health::note_denial()
+    }
+    credential
+}
+
+/// Claims the flight for `key`, or `false` when one is already in progress.
+pub fn claim_flight(key: &str, now: i64) -> bool {
+    let mut guard = FLIGHTS.lock()
+    let mut index = 0
+    while index < guard.len() {
+        let (same, fresh) = match guard.get(index) {
+            Some(found) => (found.key == key, now - found.at < FLIGHT_STALE_SECS)
+            None => (false, false)
+        }
+        if same && fresh {
+            return false
+        }
+        if same {
+            guard.remove(index)
+            continue
+        }
+        index += 1
+    }
+    guard.push(
+        Flight {
+            key: key.to_string(),
+            at: now,
+        },
+    )
+    true
+}
+
+/// Drops the flight `key` holds.
+pub fn release_flight(key: &str) {
+    let mut guard = FLIGHTS.lock()
+    let mut index = 0
+    while index < guard.len() {
+        let same = match guard.get(index) {
+            Some(found) => found.key == key
+            None => false
+        }
+        if same {
+            guard.remove(index)
+            continue
+        }
+        index += 1
+    }
+    FLIGHT_DONE.notify_all()
+}
+
+/// Whether a live flight for `key` exists.
+pub fn flight_live(key: &str, now: i64) -> bool {
+    let guard = FLIGHTS.lock()
+    live_in(&*guard, key, now)
+}
+
+fn live_in(flights: &Vec<Flight>, key: &str, now: i64) -> bool {
+    for index in 0..flights.len() {
+        let (same, stale) = match flights.get(index) {
+            Some(found) => (found.key == key, now - found.at >= FLIGHT_STALE_SECS)
+            None => (false, false)
+        }
+        if same && !stale {
+            return true
+        }
+    }
+    false
+}
+
+/// The leader's answer for `key`: its credential once the memo has it, or
+/// `None` when its candidate did not verify.
+///
+/// The leader stores the memo before `release_flight`, so once the flight is
+/// gone the memo is final. Gone without an entry means the candidate did not
+/// verify; re-verifying it here would spend a second slot on the same guess.
+pub fn wait_flight(key: &str, now: i64) -> Option<Credential> {
+    let started = Instant::now()
+    {
+        let mut guard = FLIGHTS.lock()
+        while live_in(&*guard, key, now) {
+            let waited = started.elapsed()
+            if waited >= FLIGHT_WAIT {
+                break
+            }
+            let _ = FLIGHT_DONE.wait_timeout(&mut guard, FLIGHT_WAIT - waited)
+        }
+    }
+    memo_lookup(key, now)
+}
+
+/// The identity `password` names, before the second factor caps it.
+pub fn classify(context: &Context, password: &str, now: i64, cap: bool) -> Option<Credential> {
+    let config = context.config()
+    let mut found: Option<Credential> = None
+    let shared: [(&str, AccessLevel); 4] = [
+        (&config.shellpassword, AccessLevel::Shell),
+        (&config.adminpassword, AccessLevel::Admin),
+        (&config.writepassword, AccessLevel::Write),
+        (&config.readpassword, AccessLevel::Read),
+    ]
+    // Every entry is compared even after one matches: the time taken must not
+    // say which credential the guess was close to.
+    for (stored, level) in shared {
+        if argon2::password_matches(stored, password) {
+            if found.is_none() {
+                found = Some(
+                    Credential {
+                        name: "<shared:header>",
+                        level,
+                        scope: "/",
+                        stamp: String::new(),
+                        is_token: false,
+                        is_account: false,
+                    },
+                )
+            }
+        }
+    }
+    let accounts = users::load(&config.document, &config.serverroot)
+    if let Some(index) = users::identify(&accounts, password) {
+        let account = &accounts[index]
+        if found.is_none() {
+            found = Some(
+                Credential {
+                    name: account.name.clone(),
+                    level: account.level,
+                    scope: account.root.clone(),
+                    stamp: users::stamp(account),
+                    is_token: false,
+                    is_account: true,
+                },
+            )
+        }
+    }
+    let tokens_table = tokens::load(&config.document, &config.serverroot)
+    if let Some(index) = tokens::identify(&tokens_table, password, now) {
+        let token = &tokens_table[index]
+        if found.is_none() {
+            found = Some(
+                Credential {
+                    name: token.name.clone(),
+                    level: token.level,
+                    scope: token.root.clone(),
+                    stamp: String::new(),
+                    is_token: true,
+                    is_account: false,
+                },
+            )
+        }
+    }
+    let mut credential = found
+    if let Some(current) = &mut credential {
+        // The second factor guards the tiers the operator named; a token is
+        // exempt because it is already a per-client secret.
+        if cap && !current.is_token && guards(&config, &current.level) {
+            current.level = current.level.capped()
+        }
+    }
+    credential
+}
+
+/// The tier `totpscope` puts behind the second factor.
+pub fn totp_scope(config: &StaticConfig) -> AccessLevel {
+    match text_key(&config.document, "totpscope").as_str() {
+        "write" => AccessLevel::Write
+        _ => AccessLevel::Shell
+    }
+}
+
+/// Whether a credential at `level` needs a code, which is true only when a
+/// usable secret is configured and the level reaches the guarded tier.
+pub fn guards(config: &StaticConfig, level: &AccessLevel) -> bool {
+    let secret = text_key(&config.document, "totpsecret")
+    if secret.is_empty() {
+        return false
+    }
+    if totp::usable_secret(&secret).is_none() {
+        return false
+    }
+    level.allows(&totp_scope(config))
+}
+
+/// `sessionmaxagehours`, clamped: a value that is not positive is the 24-hour
+/// default rather than an endless session.
+pub fn max_age_secs(hours: i64) -> i64 {
+    let effective = match hours {
+        h if h <= 0 => 24
+        h => h
+    }
+    effective * 3600
+}
+
+/// A string key from the config document, or the empty string.
+pub fn text_key(document: &json::Value, name: &str) -> String {
+    match document.get(name) {
+        Some(value) => {
+            match value.as_str() {
+                Some(text) => text.to_string()
+                None => String::new()
+            }
+        }
+        None => String::new()
+    }
+}
+
+/// Drops every memoized credential check and every rate-limiter exemption.
+///
+/// Called after a settings save: the stored hashes may have just changed, and a
+/// credential that was rotated must not keep working for the rest of the memo's
+/// sixty seconds — nor keep its exemption from the per-IP block.
+pub fn forget_credentials() {
+    let mut guard = MEMO.lock()
+    guard.clear()
+    ratelimit::forget_trusted()
+}
+
+fn memo_lookup(key: &str, now: i64) -> Option<Credential> {
+    let guard = MEMO.lock()
+    for index in 0..guard.len() {
+        let Some(entry) = guard.get(index) else {
+            break
+        }
+        if entry.key == key {
+            if now - entry.at < MEMO_SECS {
+                return Some(entry.credential.clone())
+            }
+            return None
+        }
+    }
+    None
+}
+
+fn memo_store(key: &str, credential: &Credential, now: i64) {
+    let mut guard = MEMO.lock()
+    if guard.len() >= 512 {
+        guard.clear()
+    }
+    let mut index = 0
+    while index < guard.len() {
+        let matched = match guard.get(index) {
+            Some(found) => found.key == key
+            None => false
+        }
+        if matched {
+            if let Some(entry) = guard.get_mut(index) {
+                entry.credential = credential.clone()
+                entry.at = now
+            }
+            return
+        }
+        index += 1
+    }
+    guard.push(
+        Memo {
+            key: key.to_string(),
+            credential: credential.clone(),
+            at: now,
+        },
+    )
+}

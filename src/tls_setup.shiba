@@ -1,0 +1,157 @@
+//! The certificate pair this process serves with, and whether it serves TLS.
+//!
+//! A first run with a password set mints a self-signed pair; a pair that no
+//! longer matches is moved aside rather than overwritten, because the operator
+//! may have installed it deliberately.
+use std::env
+use std::sync::Arc
+use std::sync::atomic::AtomicBool
+
+use tls::TlsContext
+
+use pkg::config::load::StaticConfig
+use pkg::config::paths
+use pkg::config::persist
+use pkg::sys::fs
+use pkg::sys::host
+use pkg::sys::tls::Acceptor
+use pkg::util::log
+
+/// The certificate file, in the config directory.
+pub const CERT_FILE: &str = "shibafileserver.crt"
+
+/// The private key file beside it.
+pub const KEY_FILE: &str = "shibafileserver.key"
+
+/// Whether this process ended up serving TLS, recorded once at startup.
+///
+/// The cookie's `Secure` flag and the page's scheme both need the answer, and
+/// neither has the config in hand where it is asked.
+static ACTIVE: AtomicBool = AtomicBool::new(false)
+
+/// Whether this process serves TLS.
+pub fn active() -> bool {
+    ACTIVE.load()
+}
+
+/// Whether this process serves TLS.
+///
+/// `SHIBAFILESERVER_TLS_ENABLED` wins in both directions: a falsey value turns TLS off
+/// on a secured server, and a truthy one turns it on for a server with no
+/// password at all — which is how one machine tries it out.
+pub fn enabled(config: &StaticConfig) -> bool {
+    match env::var("SHIBAFILESERVER_TLS_ENABLED") {
+        Ok(text) => truthy(&text)
+        Err(_) => config.is_secured()
+    }
+}
+
+/// The env-var spelling of "on": `1`, `true`, `yes` or `on`, any case.
+fn truthy(text: &str) -> bool {
+    let lowered = text.trim().to_lowercase()
+    lowered == "1" || lowered == "true" || lowered == "yes" || lowered == "on"
+}
+
+/// The acceptor the connection loop wraps sockets with.
+///
+/// A failure here is fatal to startup on purpose: a server an operator believes
+/// is encrypted must not quietly come up in the clear.
+pub fn acceptor(config: &StaticConfig) -> Result<Acceptor, String> {
+    let secure = enabled(config)
+    ACTIVE.store(secure)
+    if !secure {
+        return Ok(Acceptor::plain())
+    }
+    let pair = ensure_pair(config)?
+    let context = TlsContext::new(pair.0.as_slice(), pair.1.as_slice())?
+    Ok(Acceptor::secure(Arc::new(context)))
+}
+
+/// The certificate and key this server serves with, minted when absent.
+pub fn ensure_pair(config: &StaticConfig) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let cert_path = paths::state_path(CERT_FILE)
+    let key_path = paths::state_path(KEY_FILE)
+    let cert = fs::read_file(&cert_path)
+    let key = fs::read_file(&key_path)
+    let mut both = false
+    if let (Ok(cert_bytes), Ok(key_bytes)) = (&cert, &key) {
+        if tls::pair_matches(cert_bytes, key_bytes) {
+            return Ok((cert_bytes.clone(), key_bytes.clone()))
+        }
+        both = true
+    }
+    if both {
+        log::write_line(
+            "[tls] the certificate and its key do not belong together — moving both aside and generating a new pair",
+        )
+        persist::quarantine(&cert_path, "tls", "mismatched")
+        persist::quarantine(&key_path, "tls", "mismatched")
+    }
+    generate_pair(config, &cert_path, &key_path)
+}
+
+/// Mints a self-signed pair for this machine's names and writes it 0600.
+fn generate_pair(config: &StaticConfig, cert_path: &str, key_path: &str) -> Result<
+    (Vec<u8>, Vec<u8>),
+    String,
+> {
+    let mut names: Vec<String> = Vec::new()
+    let trimmed = config.hostname.trim()
+    if trimmed.is_empty() {
+        names.push("localhost")
+    } else {
+        names.push(trimmed.to_string())
+    }
+    names.push("127.0.0.1")
+    names.push("::1")
+    // The LAN address is the one a phone reaches this machine on, so its name
+    // belongs in the certificate: without it the browser warns on the address
+    // the operator actually uses.
+    let lan = host::preferred_ip()
+    if !lan.is_empty() && lan != "127.0.0.1" {
+        names.push(lan)
+    }
+    let pair = tls::generate(&names)?
+    // The key first: a crash between the two writes leaves a key with no
+    // certificate, which the next start regenerates, rather than a certificate
+    // whose key does not exist.
+    if let Err(why) = paths::write_atomic(key_path, pair.1.as_slice()) {
+        return Err(format("cannot write {key_path}: {}", why.message()))
+    }
+    if let Err(why) = paths::write_atomic(cert_path, pair.0.as_slice()) {
+        return Err(format("cannot write {cert_path}: {}", why.message()))
+    }
+    log::write_line(&format("Generated a self-signed certificate for {}", names.join(", ")))
+    Ok(pair)
+}
+
+/// The SHA-256 of the certificate on disk, as the uppercase colon-separated
+/// hex an operator compares with what the browser shows.
+pub fn certificate_fingerprint() -> Option<String> {
+    let cert_path = paths::state_path(CERT_FILE)
+    let Ok(pem) = fs::read_file(&cert_path) else {
+        return None
+    }
+    let der = tls::pem_fingerprint(pem.as_slice())?
+    Some(tls::fingerprint_text(der.as_slice()))
+}
+
+/// The scheme this server answers on.
+pub fn scheme(config: &StaticConfig) -> &'static str {
+    if enabled(config) {
+        "https"
+    } else {
+        "http"
+    }
+}
+
+#[test]
+fn the_env_spelling_of_on_is_the_four_usual_words() {
+    assert(truthy("1"), "1")
+    assert(truthy("TRUE"), "any case")
+    assert(truthy(" yes "), "and padding")
+    assert(truthy("on"), "on")
+    assert(!truthy("0"), "0 is off")
+    assert(!truthy("off"), "off is off")
+    assert(!truthy(""), "and an empty value is off")
+}

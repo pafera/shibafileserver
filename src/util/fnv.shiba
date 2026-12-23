@@ -1,0 +1,37 @@
+//! Incremental FNV-1a, the hash behind the listing ETag.
+/// The FNV-1a 64-bit offset basis.
+const OFFSET_BASIS: u64 = 14695981039346656037
+
+/// The FNV-1a 64-bit prime.
+const PRIME: u64 = 1099511628211
+
+/// `value` as sixteen lowercase hex digits, which is how the ETag spells it.
+pub fn hex64(value: u64) -> String {
+    format("{value:016x}")
+}
+
+/// The incremental form of `std::hash::fnv1a`, for a hash accumulated in pieces — the
+/// search index's fingerprint is fed one field at a time rather than buffered
+/// into one allocation.
+pub struct Hasher { hash: u64 }
+
+impl Hasher {
+    pub const fn new() -> Hasher {
+        Hasher { hash: OFFSET_BASIS }
+    }
+    pub fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.hash ^= byte as u64
+            self.hash = self.hash.wrapping_mul(PRIME)
+        }
+    }
+    pub fn write_i64(&mut self, value: i64) {
+        self.write(&value.to_le_bytes())
+    }
+    pub fn write_u64(&mut self, value: u64) {
+        self.write(&value.to_le_bytes())
+    }
+    pub fn value(&self) -> u64 {
+        self.hash
+    }
+}

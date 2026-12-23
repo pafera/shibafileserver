@@ -1,0 +1,403 @@
+//! The file system calls the server needs, over `std::fs`.
+//!
+//! This is a thin wrapper: it adds the policy the server wants and nothing
+//! else. The one thing `std` does not have is the staging-then-rename write,
+//! which the state files depend on.
+use std::fs
+use std::fs::{File, Metadata, OpenOptions, Permissions}
+use std::io
+use std::io::{Read, Write}
+use std::path::PathBuf
+use std::process
+use std::sync::atomic::AtomicU64
+use std::time::SystemTime
+
+/// The staging counter that makes two concurrent writers of one file unique.
+static NEXT_STAGE: AtomicU64 = AtomicU64::new(0)
+
+/// One entry of a directory, with its name's bytes intact.
+pub struct DirEnt {
+    /// The last component, exactly as the system reported it.
+    pub name: Vec<u8>
+    /// 1 for a file, 2 for a directory, 4 for a symbolic link, 0 otherwise.
+    pub kind: u8
+}
+
+/// What `path` is, following a symbolic link.
+pub fn stat(path: &str) -> Result<Metadata, io::Error> {
+    fs::metadata(path)
+}
+
+/// What `path` is, without following a symbolic link.
+pub fn lstat(path: &str) -> Result<Metadata, io::Error> {
+    fs::symlink_metadata(path)
+}
+
+/// The canonical path `path` names, with every link resolved.
+pub fn realpath(path: &str) -> Result<PathBuf, io::Error> {
+    fs::canonicalize(path)
+}
+
+/// What the symbolic link `path` names.
+pub fn read_link(path: &str) -> Result<PathBuf, io::Error> {
+    fs::read_link(path)
+}
+
+/// Whether `path` exists, following a symbolic link.
+pub fn exists(path: &str) -> bool {
+    fs::exists(path)
+}
+
+/// The whole contents of `path`.
+pub fn read_file(path: &str) -> Result<Vec<u8>, io::Error> {
+    fs::read(path)
+}
+
+/// Replace `path` with `bytes`, creating it with `mode`.
+/// The first `limit` bytes of `path`.
+///
+/// A header reader needs a few dozen bytes of a file that may be a
+/// twenty-megabyte photo, so this stops at the limit rather than reading the
+/// whole thing and throwing it away.
+pub fn read_prefix(path: &str, limit: usize) -> Result<Vec<u8>, io::Error> {
+    let mut file = File::open(path)?
+    let mut out: Vec<u8> = Vec::new()
+    let mut chunk = [0u8; 65536]
+    while out.len() < limit {
+        let room = limit - out.len()
+        let want = if room < chunk.len() {
+            room
+        } else {
+            chunk.len()
+        }
+        let got = file.read(&mut chunk[..want])?
+        if got == 0 {
+            break
+        }
+        out.extend_from_slice(&chunk[..got])
+    }
+    Ok(out)
+}
+
+/// Opens `path` for writing, created with `mode` or emptied.
+pub fn create_truncated(path: &str, mode: u32) -> Result<File, io::Error> {
+    let mut options = OpenOptions::new()
+    options.write(true)
+    options.create(true)
+    options.truncate(true)
+    options.mode(mode)
+    options.open(path)
+}
+
+pub fn write_file(path: &str, bytes: &[u8], mode: u32) -> Result<(), io::Error> {
+    let mut options = OpenOptions::new()
+    options.write(true)
+    options.create(true)
+    options.truncate(true)
+    options.mode(mode)
+    let mut file = options.open(path)?
+    file.write_all(bytes)?
+    file.sync_all()
+}
+
+/// Rename `from` to `to`, replacing `to` when it exists.
+pub fn rename(from: &str, to: &str) -> Result<(), io::Error> {
+    fs::rename(from, to)
+}
+
+/// Rename `from` to `to`, failing with `AlreadyExists` when `to` does.
+pub fn rename_noreplace(from: &str, to: &str) -> Result<(), io::Error> {
+    fs::rename_noreplace(from, to)
+}
+
+/// The directory for temporary files, as text.
+///
+/// `std::env::temp_dir()` answers `/tmp` on Windows, which is no drive at all:
+/// files land in `\tmp` on whatever drive is current, and a `file:///tmp/...`
+/// URL handed to a Windows program does not resolve. So on Windows this reads
+/// `TEMP`, then `TMP`, as Windows itself does.
+pub fn temp_dir() -> String {
+    if std::env::consts::OS == "windows" {
+        for name in ["TEMP", "TMP"] {
+            if let Ok(found) = std::env::var(name) {
+                if !found.is_empty() {
+                    return found
+                }
+            }
+        }
+    }
+    format("{}", std::env::temp_dir().display())
+}
+
+/// Create the directory `path` with permission bits `mode`.
+pub fn mkdir(path: &str, mode: u32) -> Result<(), io::Error> {
+    fs::create_dir_with_mode(path, mode)
+}
+
+/// Create `path` and every missing parent of it.
+pub fn mkdir_all(path: &str) -> Result<(), io::Error> {
+    fs::create_dir_all(path)
+}
+
+/// Remove the empty directory `path`.
+pub fn rmdir(path: &str) -> Result<(), io::Error> {
+    fs::remove_dir(path)
+}
+
+/// Remove the file `path`.
+pub fn unlink(path: &str) -> Result<(), io::Error> {
+    fs::remove_file(path)
+}
+
+/// Create the symbolic link `link`, which names `target`.
+pub fn symlink(target: &str, link: &str) -> Result<(), io::Error> {
+    fs::symlink(target, link)
+}
+
+/// Give `path` the permission bits `mode`.
+pub fn chmod(path: &str, mode: u32) -> Result<(), io::Error> {
+    fs::set_permissions(path, Permissions::from_mode(mode))
+}
+
+/// Set when `path` was last modified.
+pub fn set_mtime(path: &str, time: SystemTime) -> Result<(), io::Error> {
+    fs::set_modified(path, time)
+}
+
+/// When `path` was last modified, in whole seconds since the epoch.
+pub fn mtime_secs(meta: &Metadata) -> i64 {
+    i64::saturating_from(meta.modified().duration_since_epoch().as_secs())
+}
+
+/// The inode of `meta`.
+///
+/// Part of a file's identity, not decoration: a rename swap keeps the size and
+/// the mtime, so a digest recorded against those alone would be handed to a
+/// different file.
+pub fn ino(meta: &Metadata) -> u64 {
+    meta.ino()
+}
+
+/// The writable bytes and the total bytes of the file system holding `path`.
+pub fn space(path: &str) -> Result<(u64, u64), io::Error> {
+    let info = fs::available_space(path)?
+    Ok((info.available, info.total))
+}
+
+/// Every entry of the directory `path`, with names as bytes.
+pub fn read_dir(path: &str) -> Result<Vec<DirEnt>, io::Error> {
+    let listing = fs::read_dir(path)?
+    let mut entries: Vec<DirEnt> = Vec::new()
+    for entry in listing {
+        let entry = entry?
+        let kind = match entry.file_type() {
+            Ok(found) => kind_of(found)
+            Err(_) => 0
+        }
+        entries.push(
+            DirEnt {
+                name: entry.file_name_os().as_bytes().to_vec(),
+                kind,
+            },
+        )
+    }
+    Ok(entries)
+}
+
+/// The `DirEnt::kind` of a `FileType`.
+fn kind_of(kind: fs::FileType) -> u8 {
+    if kind.is_dir() {
+        return 2
+    }
+    if kind.is_file() {
+        return 1
+    }
+    if kind.is_symlink() {
+        return 4
+    }
+    0
+}
+
+/// Remove `path` and everything under it, never following a symbolic link.
+pub fn remove_tree(path: &str) -> Result<(), io::Error> {
+    let mut pending: Vec<String> = Vec::new()
+    pending.push(path.to_string())
+    let mut directories: Vec<String> = Vec::new()
+    while pending.len() > 0 {
+        let current = pending.pop().unwrap()
+        let found = fs::symlink_metadata(current.as_str())?
+        if found.is_dir() {
+            directories.push(current.clone())
+            for entry in fs::read_dir(current.as_str())? {
+                let entry = entry?
+                pending.push(entry.path().as_str().to_string())
+            }
+        } else {
+            fs::remove_file(current.as_str())?
+        }
+    }
+    while directories.len() > 0 {
+        let directory = directories.pop().unwrap()
+        fs::remove_dir(directory.as_str())?
+    }
+    Ok(())
+}
+
+/// Copy `from` to `to` in 64 KiB pieces, keeping the permission bits and the
+/// modification time. With `noreplace`, an existing `to` is `AlreadyExists`.
+pub fn copy_file(from: &str, to: &str, noreplace: bool) -> Result<u64, io::Error> {
+    let source = fs::metadata(from)?
+    let mut reader = File::open(from)?
+    let mut options = OpenOptions::new()
+    options.write(true)
+    if noreplace {
+        options.create_new(true)
+    } else {
+        options.create(true)
+        options.truncate(true)
+    }
+    options.mode(source.permissions().mode())
+    let mut target = options.open(to)?
+    let mut buffer = [0u8; 65536]
+    let mut copied: u64 = 0
+    loop {
+        let got = reader.read(&mut buffer)?
+        if got == 0 {
+            break
+        }
+        target.write_all(&buffer[..got])?
+        copied += got as u64
+    }
+    target.sync_all()?
+    fs::set_permissions(to, source.permissions())?
+    fs::set_modified(to, source.modified())?
+    Ok(copied)
+}
+
+/// Create `path` and open it for writing, failing when ANYTHING is already
+/// there — including a symbolic link, dangling or not.
+///
+/// `File::create` follows a link, so a link planted at a staging name between a
+/// caller's checks and this open would redirect the write. `O_CREAT|O_EXCL`
+/// fails on any existing entry, and POSIX requires it to fail on a symlink
+/// "regardless of the contents of the symbolic link".
+pub fn create_new(path: &str, mode: u32) -> Result<File, io::Error> {
+    let mut options = OpenOptions::new()
+    options.write(true)
+    options.create_new(true)
+    options.mode(mode)
+    options.open(path)
+}
+
+/// Open `path` for appending, creating it when it is absent.
+pub fn open_append(path: &str, mode: u32) -> Result<File, io::Error> {
+    let mut options = OpenOptions::new()
+    options.write(true)
+    options.append(true)
+    options.create(true)
+    options.mode(mode)
+    options.open(path)
+}
+
+/// Shorten `path` to `length` bytes, removing it entirely when that is zero.
+pub fn truncate_to(path: &str, length: u64) -> Result<(), io::Error> {
+    if length == 0 {
+        return fs::remove_file(path)
+    }
+    let mut options = OpenOptions::new()
+    options.write(true)
+    let file = options.open(path)?
+    file.set_len(length)
+}
+
+/// Write `bytes` to `path` atomically: stage a `0600` sibling, fsync it, then
+/// rename it over `path`. A crash leaves the old file or the new one.
+pub fn write_atomic(path: &str, bytes: &[u8], mode: u32) -> Result<(), io::Error> {
+    let staged = stage_atomic(path, bytes, mode)?
+    match fs::rename(staged.as_str(), path) {
+        Ok(()) => {
+            Ok(())
+        }
+        Err(error) => {
+            let _ = fs::remove_file(staged.as_str())
+            Err(error)
+        }
+    }
+}
+
+/// Stage `bytes` beside `path` as `<name>.tmp.<pid>.<n>`, fsynced, and return
+/// the staging path for the caller to rename.
+pub fn stage_atomic(path: &str, bytes: &[u8], mode: u32) -> Result<PathBuf, io::Error> {
+    let mut attempt = 0
+    loop {
+        let staged = format("{path}.tmp.{}.{}", process::id(), NEXT_STAGE.fetch_add(1))
+        let mut options = OpenOptions::new()
+        options.write(true)
+        options.create_new(true)
+        options.mode(mode)
+        match options.open(staged.as_str()) {
+            Ok(mut file) => {
+                let Err(error) = fill(&mut file, bytes) else {
+                    return Ok(PathBuf::from(&staged))
+                }
+                let _ = fs::remove_file(staged.as_str())
+                return Err(error)
+            }
+            Err(error) => {
+                if attempt < 8 && *error.kind() == io::ErrorKind::AlreadyExists {
+                    attempt += 1
+                } else {
+                    return Err(error)
+                }
+            }
+        }
+    }
+}
+
+/// Write `bytes` to `file` and wait for the disk to have them.
+fn fill(file: &mut File, bytes: &[u8]) -> Result<(), io::Error> {
+    file.write_all(bytes)?
+    file.sync_all()
+}
+
+/// Whether `err` is a `rename` failure that means "source and destination are on
+/// different filesystems", where an atomic rename is impossible and a copy plus
+/// a source removal is the correct fallback.
+///
+/// EXDEV (errno 18) is the portable signal. macOS additionally reports a
+/// cross-volume rename as EPERM (errno 1), so that counts too — but only on
+/// macOS, so a genuine permission failure elsewhere is not mistaken for a volume
+/// boundary. Every other error is NOT cross-volume and must be surfaced
+/// unchanged: treating them all as cross-volume would copy and then REMOVE the
+/// source on an unrelated failure.
+pub fn is_cross_volume(err: &io::Error) -> bool {
+    let Some(code) = err.raw_os_error() else {
+        return false
+    }
+    if code == 18 {
+        return true
+    }
+    code == 1 && std::env::consts::OS == "macos"
+}
+
+#[test]
+fn only_a_volume_boundary_is_cross_volume() {
+    // EXDEV, everywhere.
+    assert(is_cross_volume(&io::Error::from_raw_os_error(18)), "EXDEV is the portable signal")
+    // ENOSPC is the case that matters: it is an `Other`-kind error too, and
+    // treating it as a volume boundary would copy, fail, and then remove the
+    // source anyway.
+    assert(
+        !is_cross_volume(&io::Error::from_raw_os_error(28)),
+        "a full disk is not a volume boundary",
+    )
+    assert(!is_cross_volume(&io::Error::from_raw_os_error(13)), "nor is EACCES")
+}
+
+#[test]
+fn an_error_with_no_errno_is_not_cross_volume() {
+    assert(
+        !is_cross_volume(&io::Error::other("not from the OS")),
+        "a synthesised error names no volume boundary",
+    )
+}

@@ -1,0 +1,490 @@
+//! The upload endpoints: `POST /_fileapi/upload/{filename}/{dirname}` and its
+//! `HEAD` sibling.
+//!
+//! The URL carries the file name FIRST and the destination folder second, each
+//! percent-encoded as one segment, so an encoded `%2F` cannot invent a
+//! directory level.
+//!
+//! A request with no `Content-Range` body is the whole file. One with it is a
+//! slice of a resumable transfer: the header names the offset the slice starts
+//! at, and the server verifies that against the staging file's real length
+//! rather than seeking there. Two clients that both believed they were right
+//! would otherwise interleave into a corrupt file that still reported success.
+//!
+//! Every upload stages into `<name>.shiba-part` and publishes with a rename,
+//! so a connection dropped at 90% leaves the previous file intact and the
+//! bytes so far resumable.
+use std::json
+
+use pkg::auth::scope
+use pkg::features::health
+use pkg::features::page
+use pkg::features::quota
+use pkg::fsops::folderpolicy
+use pkg::fsops::names
+use pkg::fsops::reserved
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::fsops::upload
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::sys::fs
+use pkg::util::error::SfsError
+use pkg::util::percent
+
+/// The ceiling when `maxuploadbytes` is unset or zero.
+pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 10737418240
+
+/// Request header naming one resumable transfer. Client-chosen and stable
+/// across retries.
+pub const UPLOAD_ID_HEADER: &str = "X-Shiba-Upload-Id"
+
+/// `HEAD` header carrying the file's total size, which a `HEAD` has no
+/// `Content-Range` to state and the staging key needs.
+pub const UPLOAD_LENGTH_HEADER: &str = "X-Shiba-Upload-Length"
+
+/// Response header carrying how many bytes of a staged upload the server
+/// already holds. The client resumes from exactly this offset.
+pub const UPLOAD_OFFSET_HEADER: &str = "X-Shiba-Upload-Offset"
+
+/// `POST /_fileapi/upload/{tail:.*}`.
+///
+/// The tier, the `disableupload` flag and the CSRF token are the policy table's
+/// job, which runs before this; what is left is the file.
+pub fn upload(context: &Context, request: &mut Request) -> Response {
+    let config = context.config()
+    let configured = config.number("maxuploadbytes", 0)
+    let cap = if configured > 0 {
+        configured as u64
+    } else {
+        DEFAULT_MAX_UPLOAD_BYTES
+    }
+    // Refused before a byte of the body is read, which is the only way a client
+    // learns not to send ten gigabytes it would then have to drain.
+    if let Some(declared) = content_length(request) {
+        if declared > cap {
+            return Response::error(
+                "too-large",
+                &format("Upload rejected: Content-Length {declared} exceeds limit of {cap} bytes"),
+            )
+        }
+    }
+    let serverroot = page::served_root(context, request)
+    let siteflags = config.flags
+    let audience = request.principal.audience()
+    let disallowed = string_list(&config.document, "disallowuploadtypes")
+    let tail = match request.param("tail") {
+        Some(found) => found.to_string()
+        None => String::new()
+    }
+    // `unspecified` whatever the slug: PaferaFileServer's upload resolver
+    // flattens its typed error to a message and answers with the default code,
+    // and a client that branches on `code` sees that.
+    let destpath = resolve_destination(
+        &serverroot,
+        &tail,
+        siteflags,
+        audience,
+        &disallowed,
+    ).or_code("unspecified")?
+    let content_range = match request.header("Content-Range") {
+        Some(found) => Some(found.to_string())
+        None => None
+    }
+    // Quota admission before a byte of the body is read. A 507 after ten
+    // gigabytes have arrived is a 507 that wasted ten gigabytes, and the
+    // declared length is the only number available this early.
+    if let Some(declared) = content_length(request) {
+        if let Some(refusal) = quota::admission(context, request, &destpath, declared) {
+            return refusal
+        }
+    }
+    let response = match content_range {
+        Some(raw) => {
+            upload_slice(request, &raw, &destpath, &serverroot, cap)
+        }
+        None => upload_whole(request, &destpath, &serverroot, cap)
+    }
+    // The measured count is now stale: a client that uploads and immediately
+    // asks how much room is left must not hear the number from before its own
+    // write.
+    if response.status == 200 || response.status == 201 {
+        quota::note_tree_changed()
+    }
+    response
+}
+
+/// `HEAD /_fileapi/upload/{tail:.*}`: how much of an interrupted upload the
+/// server still holds.
+///
+/// `HEAD` rather than a `POST /uploadoffset`: the question is "what is the
+/// state of this resource", the resource already has a URL, and a body-less
+/// method costs a client nothing to ask before every large transfer.
+pub fn upload_offset(context: &Context, request: &mut Request) -> Response {
+    let config = context.config()
+    let serverroot = page::served_root(context, request)
+    let siteflags = config.flags
+    let audience = request.principal.audience()
+    let disallowed = string_list(&config.document, "disallowuploadtypes")
+    let tail = match request.param("tail") {
+        Some(found) => found.to_string()
+        None => String::new()
+    }
+    let Ok(destpath) = resolve_destination(
+        &serverroot,
+        &tail,
+        siteflags,
+        audience,
+        &disallowed,
+    ) else {
+        // A bare 404: a probe names no body, and telling an unauthorized caller
+        // whether a path resolves is the information the upload gate withholds.
+        return Response::new(404)
+    }
+    let Some(uploadid) = request_upload_id(request) else {
+        return Response::new(400)
+    }
+    let mut key = String::new()
+    if let Some(text) = request.header(UPLOAD_LENGTH_HEADER) {
+        if let Some(total) = parse_decimal(text.trim()) {
+            key = upload::resumable_key(&request.principal.name, &uploadid, total)
+        }
+    }
+    let offset = upload::staged_offset(&destpath, &key)
+    let mut response = Response::new(200)
+    response.set_header(UPLOAD_OFFSET_HEADER, &format("{offset}"))
+    response.set_header("Cache-Control", "no-store")
+    response
+}
+
+/// The whole body is the file.
+fn upload_whole(request: &mut Request, destpath: &str, root: &str, cap: u64) -> Response {
+    let mut writer = upload::WholeWriter::open(destpath, root, cap)?
+    // Digested as the body streams past, never by re-reading the published
+    // file: a second full read of a large upload would roughly double its cost,
+    // and a digest taken afterwards attests to what is on disk rather than to
+    // what crossed the wire.
+    let mut hasher = digest::sha256::Sha256::new()
+    // The body arrives at the client's pace: leave the worker pool.
+    let _ = std::net::detach()
+    let mut buffer = [0u8; 65536]
+    loop {
+        let got = match request.body.read(&mut buffer) {
+            Ok(found) => found
+            Err(why) => {
+                writer.abort()
+                return Response::error(why.code, &why.message)
+            }
+        }
+        if got == 0 {
+            break
+        }
+        let chunk = &buffer[..got]
+        writer.write(chunk)?
+        hasher.update(chunk)
+    }
+    let size = writer.finish()?
+    let digest = hasher.finish()
+    let mut changed: Vec<String> = Vec::new()
+    changed.push(destpath.to_string())
+    scope::audit(&request.principal, "uploaded", &changed)
+    let object = json!({"size": size, "sha256": pkg::crypto::to_hex(&digest)})
+    Response::json(200, &object)
+}
+
+/// The body is one slice of a resumable transfer.
+fn upload_slice(
+    request: &mut Request,
+    raw: &str,
+    destpath: &str,
+    root: &str,
+    cap: u64,
+) -> Response {
+    let Some(range) = upload::parse_content_range(raw) else {
+        return Response::error(
+            "invalid-request",
+            "Invalid Content-Range header. Expected 'bytes <start>-<end>/<total>'.",
+        )
+    }
+    let Some(uploadid) = request_upload_id(request) else {
+        return Response::error(
+            "invalid-request",
+            &format("Invalid {UPLOAD_ID_HEADER}: expected 1-128 of [A-Za-z0-9_-]."),
+        )
+    }
+    if range.total > cap {
+        return Response::error(
+            "too-large",
+            &format("Upload rejected: {} bytes exceeds the limit of {cap} bytes", range.total),
+        )
+    }
+    let key = upload::resumable_key(&request.principal.name, &uploadid, range.total)
+    let Some(partpath) = upload::staging_path(destpath, &key) else {
+        return Response::error("invalid-path", "Invalid upload destination")
+    }
+    // The first slice starts a fresh staging file. Truncating here (and only
+    // here) is what lets a client abandon a stale partial by restarting at 0.
+    let current = if range.start == 0 {
+        let _ = fs::unlink(&partpath)
+        0u64
+    } else {
+        staged_length(&partpath)
+    }
+    if range.start != current {
+        return offset_mismatch(current, range.start)
+    }
+    let mut sink = upload::SliceSink::open(&partpath, range.start, range.byte_count())?
+    // The body arrives at the client's pace: leave the worker pool.
+    let _ = std::net::detach()
+    let mut buffer = [0u8; 65536]
+    loop {
+        let got = match request.body.read(&mut buffer) {
+            Ok(found) => found
+            Err(why) => {
+                // The slice is abandoned, but everything before it stays: that
+                // is the point of the feature. Rolling back to the slice's own
+                // start leaves the next resume a clean boundary.
+                sink.rollback()
+                return Response::error(why.code, &why.message)
+            }
+        }
+        if got == 0 {
+            break
+        }
+        sink.write(&buffer[..got])?
+        health::note_uploaded_bytes(got as u64)
+    }
+    let end = sink.finish()?
+    let offset = match end {
+        upload::SliceEnd::Written(at) => at
+        // Short, not wrong: the connection ended early. Report where the file
+        // really is so the client resumes from there.
+        upload::SliceEnd::Short(at) => return offset_mismatch(at, range.start)
+    }
+    if range.is_final() {
+        upload::publish_replacing(&partpath, destpath, root)?
+        // Only the final slice: an intermediate one publishes nothing, and one
+        // line per chunk would bury a trail whose value is being short.
+        let mut changed: Vec<String> = Vec::new()
+        changed.push(destpath.to_string())
+        scope::audit(&request.principal, "uploaded", &changed)
+    }
+    let object = json!({"offset": offset, "complete": range.is_final()})
+    let mut response = Response::json(200, &object)
+    response.set_header(UPLOAD_OFFSET_HEADER, &format("{offset}"))
+    response
+}
+
+/// 409: the request was well-formed, it just described a state the server is
+/// not in.
+///
+/// The true offset travels in the same header a `HEAD` would have used, so the
+/// client's recovery path is identical either way and it never has to restart
+/// from zero.
+fn offset_mismatch(offset: u64, started: u64) -> Response {
+    let mut errors: Vec<json::Value> = Vec::new()
+    errors.push(
+        json::Value::String(format("Upload is at offset {offset}; the chunk started at {started}.")),
+    )
+    let object = json!({"errors": errors, "offset": offset})
+    let mut response = Response::json(409, &object)
+    response.set_header(UPLOAD_OFFSET_HEADER, &format("{offset}"))
+    response
+}
+
+/// Splits an upload URL tail into `(filename, dirname)` and resolves the
+/// directory under the served root.
+///
+/// Shared by the `POST` and `HEAD` handlers so the two cannot disagree about
+/// which file a URL names: a `HEAD` reporting the offset of a different staging
+/// file than the `POST` appends to would hand back a resume point that silently
+/// corrupts the transfer.
+fn resolve_destination(
+    serverroot: &str,
+    tail: &str,
+    siteflags: i64,
+    audience: Audience,
+    disallowed: &[String],
+) -> Result<String, SfsError> {
+    let mut parts: Vec<String> = Vec::new()
+    for raw in tail.split('/') {
+        let Ok(found) = percent::decode(raw) else {
+            return Err(SfsError::new("unspecified", "Invalid upload path encoding"))
+        }
+        parts.push(found)
+    }
+    if parts.len() < 2 {
+        return Err(SfsError::new("unspecified", "URL wrong"))
+    }
+    let filename = parts[0].clone()
+    let dirname = parts[1].clone()
+    // The filesystem-touching resolver, not the lexical one: a symlinked
+    // destination folder inside the tree stays a valid target, and one pointing
+    // outside it is refused unless the operator opted in.
+    let Some(fulldir) = resolve::read_with_flags(serverroot, &dirname, siteflags, audience) else {
+        return Err(SfsError::new("unspecified", format("{dirname} was not found")))
+    }
+    let Ok(meta) = fs::stat(&fulldir) else {
+        return Err(SfsError::new("unspecified", format("{dirname} was not found")))
+    }
+    if !meta.is_dir() {
+        return Err(SfsError::new("unspecified", format("{dirname} was not found")))
+    }
+    if !upload::is_safe_upload_filename(&filename) {
+        return Err(SfsError::new("unspecified", "Invalid upload filename"))
+    }
+    if let Some(why) = names::reserved_name_error(&filename) {
+        return Err(why)
+    }
+    if let Some(why) = names::disallowed_type_error(&filename, disallowed) {
+        return Err(why)
+    }
+    // A read-only subtree refuses uploads too. Without this a folder marked
+    // read-only would refuse renames and deletes while accepting a file that
+    // overwrote one of its contents.
+    if let Some(why) = folderpolicy::deny_write(serverroot, &fulldir, audience) {
+        return Err(why)
+    }
+    let destpath = resolve::join(&fulldir, &filename)
+    // Never publish over (or plant) one of the server's own files.
+    if reserved::is_reserved(&destpath, audience) {
+        return Err(SfsError::new("unspecified", format("{dirname} was not found")))
+    }
+    // Publishing soft-deletes what it replaces, so a file named like a subfolder
+    // would trash that folder without its own `.shibapolicy` ever being asked.
+    if let Ok(meta) = fs::stat(&destpath) {
+        if meta.is_dir() {
+            return Err(SfsError::new("unspecified", format("{filename} is a folder")))
+        }
+    }
+    if let Some(why) = folderpolicy::deny_write(serverroot, &destpath, audience) {
+        return Err(why)
+    }
+    Ok(destpath)
+}
+
+/// The upload id a request carries: empty when absent, `None` when it is not
+/// 1-128 of `[A-Za-z0-9_-]`.
+fn request_upload_id(request: &Request) -> Option<String> {
+    let Some(raw) = request.header(UPLOAD_ID_HEADER) else {
+        return Some(String::new())
+    }
+    if raw.len() < 1 || raw.len() > 128 {
+        return None
+    }
+    for byte in raw.as_bytes() {
+        let digit = *byte >= b'0' && *byte <= b'9'
+        let upper = *byte >= b'A' && *byte <= b'Z'
+        let lower = *byte >= b'a' && *byte <= b'z'
+        if !digit && !upper && !lower && *byte != b'-' && *byte != b'_' {
+            return None
+        }
+    }
+    Some(raw.to_string())
+}
+
+/// The declared body length, or `None` when the request carries none.
+fn content_length(request: &Request) -> Option<u64> {
+    match request.header("Content-Length") {
+        Some(found) => parse_decimal(found.trim())
+        None => None
+    }
+}
+
+/// A `u64` from decimal text, refusing a sign, a stray byte or an overflow.
+fn parse_decimal(text: &str) -> Option<u64> {
+    if text.is_empty() || text.len() > 20 {
+        return None
+    }
+    let mut value = 0u64
+    for byte in text.as_bytes() {
+        if *byte < b'0' || *byte > b'9' {
+            return None
+        }
+        if value > 1844674407370955161u64 {
+            return None
+        }
+        let digit = (*byte - 48) as u64
+        value *= 10
+        if value > 18446744073709551615u64 - digit {
+            return None
+        }
+        value += digit
+    }
+    Some(value)
+}
+
+/// The length of a staging file, or 0 when it is not one.
+fn staged_length(path: &str) -> u64 {
+    match fs::stat(path) {
+        Ok(meta) => if meta.is_file() {
+            meta.len()
+        } else {
+            0
+        }
+        Err(_) => 0
+    }
+}
+
+/// A list-valued config key, as strings.
+fn string_list(document: &json::Value, name: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    let Some(object) = document.as_object() else {
+        return out
+    }
+    let Some(value) = object.get(name) else {
+        return out
+    }
+    let Some(items) = value.as_array() else {
+        return out
+    }
+    for item in items {
+        if let Some(text) = item.as_str() {
+            out.push(text.to_string())
+        }
+    }
+    out
+}
+
+#[test]
+fn an_upload_id_is_one_to_128_url_safe_characters() {
+    assert(
+        request_upload_id_of("abc-DEF_123").is_some(),
+        "letters, digits, dash and underscore are the alphabet",
+    )
+    // A present but empty header names no transfer, so it is refused; an
+    // ABSENT header is the empty id and is accepted — that is
+    // `request_upload_id`'s own `Option::None` branch, which has no header to
+    // hand this rule.
+    assert(request_upload_id_of("").is_none(), "a present but empty id names no transfer")
+    assert(request_upload_id_of("a b").is_none(), "a space is not in the alphabet")
+    assert(request_upload_id_of("a/b").is_none(), "nor is a separator")
+    assert(request_upload_id_of("a.b").is_none(), "nor is a dot")
+}
+
+/// [`request_upload_id`]'s rule without a request behind it.
+fn request_upload_id_of(raw: &str) -> Option<String> {
+    if raw.len() < 1 || raw.len() > 128 {
+        return None
+    }
+    for byte in raw.as_bytes() {
+        let digit = *byte >= b'0' && *byte <= b'9'
+        let upper = *byte >= b'A' && *byte <= b'Z'
+        let lower = *byte >= b'a' && *byte <= b'z'
+        if !digit && !upper && !lower && *byte != b'-' && *byte != b'_' {
+            return None
+        }
+    }
+    Some(raw.to_string())
+}
+
+#[test]
+fn a_declared_length_is_decimal_and_cannot_overflow() {
+    assert(parse_decimal("0").unwrap() == 0, "zero")
+    assert(parse_decimal("1024").unwrap() == 1024, "an ordinary length")
+    assert(parse_decimal("").is_none(), "nothing declared")
+    assert(parse_decimal("-1").is_none(), "a sign is not a length")
+    assert(parse_decimal("1 2").is_none(), "nor is a space inside")
+    assert(parse_decimal("99999999999999999999999").is_none(), "past u64, refused not wrapped")
+}

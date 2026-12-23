@@ -1,0 +1,23 @@
+[
+  {"status": 200},
+  {"lines": [{"l": "[1/1] Deleting /a.txt…", "t": "i"}, {"l": "✅ Deleted 1 file(s)", "t": "i"}, {"c": 0, "t": "d"}], "status": 200},
+  {"json": {}, "status": 200},
+  {"lines": [{"l": "[1/1] Undeleting /a.txt.deleted…", "t": "i"}, {"c": [{"dest": "/a.txt", "dstMtime": "<now>", "dstSize": 0, "source": "/a.txt.deleted", "srcMtime": 1700000000, "srcSize": 6}], "op": "undelete", "t": "C"}, {"c": -3, "t": "d"}], "status": 200},
+  {"exists": true},
+  {"exists": true},
+  {"lines": [{"l": "[1/1] Resolving /a.txt.deleted…", "t": "i"}, {"l": "✅ Resolved 1 file(s)", "t": "i"}, {"c": 0, "t": "d"}], "status": 200},
+  {"content": "", "exists": true},
+  {"content": "hello\n", "exists": true},
+  {"exists": false},
+  {"lines": [{"l": "Unknown operation \"nonsense\". Expected move, copy or undelete.", "t": "x"}, {"c": -1, "t": "d"}], "status": 200},
+  {"lines": [{"l": "Invalid request: unknown variant `nonsense`, expected one of `overwrite`, `keepboth`, `skip`", "t": "x"}, {"c": -1, "t": "d"}], "status": 200},
+  {"lines": [{"l": "[1/1] Deleting /a.txt…", "t": "i"}, {"l": "✅ Deleted 1 file(s)", "t": "i"}, {"c": 0, "t": "d"}], "status": 200},
+  {"json": {}, "status": 200},
+  {"json": {"mtime": "<now>", "size": 4}, "status": 200},
+  {"content": "live"},
+  {"lines": [{"l": "[1/1] Undeleting /a.txt.deleted…", "t": "i"}, {"c": [{"dest": "/a.txt", "dstMtime": "<now>", "dstSize": 4, "source": "/a.txt.deleted", "srcMtime": "<now>", "srcSize": 0}], "op": "undelete", "t": "C"}, {"c": -3, "t": "d"}], "status": 200},
+  {"content": "live"},
+  {"lines": [{"l": "[1/1] Resolving /a.txt.deleted…", "t": "i"}, {"l": "✅ Resolved 1 file(s)", "t": "i"}, {"c": 0, "t": "d"}], "status": 200},
+  {"content": "", "exists": true},
+  {"exists": false}
+]

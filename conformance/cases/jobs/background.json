@@ -1,0 +1,30 @@
+{
+  "fixture": "listing",
+  "config": {"writepassword": "w"},
+  "normalize": [["[0-9a-f]{32}", "ID"]],
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/delete",
+      "json": {"files": ["/a.txt", "/z9.txt", "/z10.txt"]},
+      "compare": ["status", "headers:Content-Type", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/delete",
+      "json": {"files": ["/doc.pdf", "/page.html", "/secret"], "background": 1},
+      "compare": ["status", "headers:Content-Type", "body"]
+    },
+    {"fs": "/a.txt.deleted", "compare": ["exists", "content"]},
+    {"fs": "/doc.pdf.deleted", "compare": ["exists", "content"]},
+    {"fs": "/secret.deleted", "compare": ["exists", "content"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/delete",
+      "json": {"files": ["/b"], "permanentdelete": 1, "background": 1},
+      "compare": ["status", "body"]
+    },
+    {"fs": "/b", "compare": ["exists"]}
+  ]
+}

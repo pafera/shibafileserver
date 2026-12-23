@@ -1,0 +1,24 @@
+{
+  "cleartext": true,
+  "fixture": "basic",
+  "config": {"writepassword": "w", "adminpassword": "a", "enableurldownload": 1, "urldownloadallowprivate": 1},
+  "steps": [
+    {"login": "a", "compare": ["status"]},
+    {"method": "GET", "path": "/_fileapi/getconfig", "compare": ["status"],
+     "capture": {"name": "port", "pattern": "\"port\"\\s*:\\s*\"?(\\d+)"}},
+    {"method": "POST", "path": "/_fileapi/urldownload",
+     "json": {"url": "http://127.0.0.1:{{port}}/_fileapi/version", "folder": "/"},
+     "compare": ["status"]},
+    {"fs": "/version", "compare": ["exists"]},
+    {"method": "POST", "path": "/_fileapi/urldownload",
+     "json": {"url": "http://127.0.0.1:{{port}}/_fileapi/version", "folder": "/",
+              "filename": "again.json"},
+     "compare": ["status"]},
+    {"fs": "/again.json", "compare": ["exists"]},
+    {"method": "POST", "path": "/_fileapi/urldownload",
+     "json": {"url": "http://127.0.0.1:{{port}}/_fileapi/version", "folder": "/",
+              "filename": "again.json"},
+     "compare": ["status"]},
+    {"fs": "/again (2).json", "compare": ["exists"]}
+  ]
+}

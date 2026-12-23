@@ -1,0 +1,611 @@
+use pkg::config::flags
+//! Shared policy for every path that spawns a user-specified command.
+//!
+//! Two call sites must agree on this: the interactive `runshellcommand`
+//! endpoint and the free-command branch of a server task. They previously did
+//! not, and an operator who deliberately left shell commands disabled still had
+//! a full local-execution path through the task runner.
+//!
+//! # What the allowlist is, and is not
+//!
+//! `allowed_commands` (empty by default: nothing runs) constrains only
+//! `argv[0]`. That is not enough on its own: `rsync`, `ssh` and `scp`, the
+//! usual entries, can each run any program when you control the arguments.
+//!
+//! ```text
+//! ssh   -o ProxyCommand='sh -c "id > /tmp/pwned"' nonexistent
+//! rsync -e 'sh -c "id > /tmp/pwned"' a b
+//! scp   -S /path/to/attacker/script a b
+//! ssh   -F /tmp/attacker-config host
+//! ```
+//!
+//! [`check_command_against`] closes that class by refusing the options that make
+//! these tools spawn a helper program of the caller's choosing.
+//!
+//! **It remains a hardening measure, not a sandbox.** `ssh host 'any command'`
+//! still runs an arbitrary command on the remote host, which is the entire point
+//! of the feature. The honest summary: the allowlist plus this option filter
+//! blocks *local* arbitrary execution through the allowed tools.
+//!
+//! # Vetted profiles
+//!
+//! The option filter only knows `rsync`, `ssh` and `scp`. Any other tool an
+//! operator adds is a program whose exec-capable options nobody here has listed
+//! (`git -c alias.x='!sh evil.sh' x`, `sort --compress-program=…`, `tar
+//! --to-command=…`, `find -exec`). So an unscoped SHELL caller may run an
+//! unvetted tool with only the metacharacter check — **not a sandbox** — while a
+//! folder-scoped caller fails closed: only a vetted tool may run, because path
+//! confinement means nothing once the tool can exec.
+use pkg::config::load::StaticConfig
+use pkg::config::paths
+
+/// Options that hand one of the allowed tools an arbitrary program to execute.
+///
+/// - `-e` / `--rsh` — rsync's remote-shell override.
+/// - `--rsync-path` — the command rsync runs on the far side.
+/// - `-o` — ssh/scp config override; reaches `ProxyCommand` and `LocalCommand`.
+/// - `-F` — alternate ssh config file, which can set the same things.
+/// - `-S` — scp's program-for-encrypted-transfer (and ssh's control-socket
+///   path, refused as collateral; no flow here needs it).
+/// - `-I` / `--pkcs11` — ssh's PKCS#11 library, which ssh `dlopen`s into its
+///   own process: loading an attacker-chosen `.so` is local code execution.
+/// - `-D`/`-L`/`-R`/`-W` — port and socket forwarding, which turns the server
+///   into an open relay onto its own network.
+///
+/// A denied letter is refused wherever it appears in a bundled short option, so
+/// rsync's unrelated `-D`/`-L`/`-R`/`-W`/`-S`/`-I` spellings are collateral. A
+/// filter that only inspected the first letter of a cluster was no filter at
+/// all.
+const DENIED_OPTIONS: [&str; 13] = [
+    "-e",
+    "--rsh",
+    "--rsync-path",
+    "-o",
+    "--option",
+    "-F",
+    "-S",
+    "-I",
+    "--pkcs11",
+    "-D",
+    "-L",
+    "-R",
+    "-W",
+]
+
+/// The tools whose argument syntax [`DENIED_OPTIONS`] was written for.
+pub const VETTED_PROGRAMS: [&str; 3] = ["rsync", "ssh", "scp"]
+
+/// The `=`-joined spellings of [`DENIED_OPTIONS`].
+const DENIED_OPTION_PREFIXES: [&str; 4] = ["--rsh=", "--rsync-path=", "--option=", "--pkcs11="]
+
+/// Characters that have no business in an argument here.
+///
+/// Arguments are passed straight to `exec` without a shell, so these are not
+/// directly exploitable — but their presence reliably signals an argument built
+/// to be re-interpreted by *something* downstream (a remote shell, a config
+/// file, a nested `--rsh`), and no legitimate sync path needs them.
+const SHELL_METACHARACTERS: [char; 9] = [';', '|', '&', '$', '`', '\n', '\r', '<', '>']
+
+/// Long options a scoped caller may pass with a value, whose value is then held
+/// to the same path rules as a positional argument.
+///
+/// Most are rsync's path-taking options — every one of which used to escape,
+/// because the option branch skipped the argument without looking past the `=`.
+/// `--log-file=/outside` wrote there, `--write-batch=` wrote file data plus an
+/// executable `.sh` there, and `--files-from=/any/file` echoed the file's lines
+/// back as "failed" filenames, a line-by-line read oracle. The rest take plain
+/// values and are listed only so they are not refused as unrecognised.
+const CONFINED_VALUE_OPTIONS: [&str; 37] = [
+    "--log-file",
+    "--files-from",
+    "--exclude-from",
+    "--include-from",
+    "--compare-dest",
+    "--copy-dest",
+    "--link-dest",
+    "--write-batch",
+    "--only-write-batch",
+    "--read-batch",
+    "--backup-dir",
+    "--partial-dir",
+    "--temp-dir",
+    "--password-file",
+    "--bwlimit",
+    "--timeout",
+    "--contimeout",
+    "--port",
+    "--chmod",
+    "--chown",
+    "--usermap",
+    "--groupmap",
+    "--max-size",
+    "--min-size",
+    "--max-delete",
+    "--modify-window",
+    "--compress-level",
+    "--compress-choice",
+    "--checksum-choice",
+    "--info",
+    "--debug",
+    "--out-format",
+    "--log-file-format",
+    "--block-size",
+    "--suffix",
+    "--skip-compress",
+    "--iconv",
+]
+
+/// Long options whose value is a match pattern, never opened as a file, so an
+/// anchored pattern like `--exclude=/node_modules` is fine.
+const CONFINED_PATTERN_OPTIONS: [&str; 2] = ["--exclude", "--include"]
+
+/// Whether `program` has a vetted option profile.
+pub fn has_vetted_profile(program: &str) -> bool {
+    let name = match paths::last_separator(&program) {
+        Some(at) => &program[at + 1..]
+        None => program
+    }
+    let name = name.strip_suffix(".exe").unwrap_or_else(fn() { name })
+    for &vetted_program in &VETTED_PROGRAMS {
+        if vetted_program == name {
+            return true
+        }
+    }
+    false
+}
+
+/// The entries of `allowed` with no vetted profile, for `doctor`.
+pub fn unvetted_commands(allowed: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    for program in allowed {
+        if !has_vetted_profile(program) {
+            out.push(program.clone())
+        }
+    }
+    out
+}
+
+/// Whether `arg` is one of the denied options in any spelling.
+fn is_denied_option(arg: &str) -> bool {
+    let mut index = 0
+    while index < DENIED_OPTIONS.len() {
+        if DENIED_OPTIONS[index] == arg {
+            return true
+        }
+        index += 1
+    }
+    index = 0
+    while index < DENIED_OPTION_PREFIXES.len() {
+        if arg.starts_with(DENIED_OPTION_PREFIXES[index]) {
+            return true
+        }
+        index += 1
+    }
+    // Short options can be BUNDLED (`-ae` is `-a -e`) as well as joined to
+    // their value (`-oProxyCommand=…`). This used to inspect only the first
+    // letter, so a denied option escaped by moving one position right:
+    // `rsync -ae 'sh -c id' a b` and `ssh -4o ProxyCommand=… host` both
+    // passed. Every letter is checked, and the scan stops at the first
+    // non-alphanumeric because from there the argument is the option's value.
+    if arg.starts_with('-') && !arg.starts_with("--") {
+        let chars: Vec<char> = arg.chars().collect()
+        for at in 1..chars.len() {
+            let letter = chars[at]
+            if !is_alnum(letter) {
+                break
+            }
+            let option = format("-{letter}")
+            index = 0
+            while index < DENIED_OPTIONS.len() {
+                if DENIED_OPTIONS[index] == option {
+                    return true
+                }
+                index += 1
+            }
+        }
+    }
+    false
+}
+
+/// Whether `ch` is an ASCII letter or digit.
+fn is_alnum(ch: char) -> bool {
+    if ch >= 'a' && ch <= 'z' {
+        return true
+    }
+    if ch >= 'A' && ch <= 'Z' {
+        return true
+    }
+    ch >= '0' && ch <= '9'
+}
+
+/// Whether `ch` is an ASCII digit.
+fn is_digit(ch: char) -> bool {
+    ch >= '0' && ch <= '9'
+}
+
+/// Whether `ch` is an ASCII letter.
+fn is_letter(ch: char) -> bool {
+    if ch >= 'a' && ch <= 'z' {
+        return true
+    }
+    ch >= 'A' && ch <= 'Z'
+}
+
+/// Whether `ch` is a shell metacharacter.
+fn is_metacharacter(ch: char) -> bool {
+    for &shell_metacharacter in &SHELL_METACHARACTERS {
+        if shell_metacharacter == ch {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `value` is a Windows drive-absolute path (`C:\x`, `C:/x`), which
+/// starts with neither `/` nor `~` but is still absolute.
+fn is_windows_drive_absolute(value: &str) -> bool {
+    let chars: Vec<char> = value.chars().collect()
+    if chars.len() < 3 {
+        return false
+    }
+    if !is_letter(chars[0]) || chars[1] != ':' {
+        return false
+    }
+    chars[2] == '/' || chars[2] == '\\'
+}
+
+/// Whether a colon appears before the first path separator.
+///
+/// `host:path`, `user@host:path`, `[::1]:path`, `rsync://host/mod` and
+/// `host::module` all have one there, because that is the heuristic scp and
+/// rsync themselves use to tell a remote spec from a local file. A local
+/// filename with a colon in it, `a:b.txt`, has one too — refusing that alongside
+/// the real remote specs is deliberate, so a confined caller cannot smuggle a
+/// colon-first argument past this check by naming a local file that way.
+fn looks_like_remote_spec(value: &str) -> bool {
+    let Some(at) = value.find(':') else {
+        return false
+    }
+    let head = &value[..at]
+    if head.contains('/') || head.contains('\\') {
+        return false
+    }
+    true
+}
+
+/// Why `value` could name a path outside the caller's scope, if it could.
+fn confined_path_problem(value: &str) -> Option<&'static str> {
+    if value.starts_with('/') {
+        return Some("an absolute path")
+    }
+    if value.starts_with('~') {
+        return Some("a home-directory reference")
+    }
+    if is_windows_drive_absolute(value) {
+        return Some("an absolute path")
+    }
+    for component in value.split('/') {
+        if component == ".." {
+            return Some("a path that walks upward with `..`")
+        }
+    }
+    for component in value.split('\\') {
+        if component == ".." {
+            return Some("a path that walks upward with `..`")
+        }
+    }
+    if value.contains(":/") {
+        return Some("a remote absolute path")
+    }
+    if looks_like_remote_spec(value) {
+        return Some("a remote host spec")
+    }
+    None
+}
+
+/// Whether `rule` is an rsync filter rule that reads a file (`merge FILE`,
+/// `dir-merge FILE`, and their `.` / `:` short forms).
+///
+/// A merge file is opened wherever it points, so it is a path however it is
+/// spelled.
+fn is_merge_filter_rule(rule: &str) -> bool {
+    let trimmed = rule.trim_start()
+    if trimmed.starts_with('.') || trimmed.starts_with(':') {
+        return true
+    }
+    if trimmed.starts_with("merge") || trimmed.starts_with("dir-merge") {
+        return true
+    }
+    false
+}
+
+/// Whether `value` is one of `options`.
+fn one_of(options: &[&str], value: &str) -> bool {
+    for &option in options {
+        if option == value {
+            return true
+        }
+    }
+    false
+}
+
+/// Rejects any argument that could name a path outside the caller's scope, for
+/// a caller that has one.
+///
+/// The allowlist and the option filter stop an allowed tool from being talked
+/// into *executing* something; neither looks at where the tool reads and writes.
+/// That was fine while the shell tier was "hardening, not a sandbox" — but a
+/// **scoped** account is a confinement claim, and `rsync /outside/secret
+/// ./stolen` honoured it nowhere: only the working directory was scoped.
+fn check_arguments_confined(parts: &[String]) -> Result<(), String> {
+    let mut previous = String::new()
+    for index in 1..parts.len() {
+        let arg = parts[index].as_str()
+        let after = previous.clone()
+        previous = arg.to_string()
+        // The separate-argument form of a filter rule.
+        if (after == "--filter" || after == "-f") && is_merge_filter_rule(arg) {
+            return Err(refuse_argument(arg, "a filter rule that reads a file"))
+        }
+        if arg.starts_with("--") {
+            let body = &arg[2..]
+            let Some(at) = body.find('=') else {
+                continue
+            }
+            let option = format("--{}", &body[..at])
+            let value = &body[at + 1..]
+            if option == "--filter" {
+                if is_merge_filter_rule(value) {
+                    return Err(refuse_argument(arg, "a filter rule that reads a file"))
+                }
+            } else if one_of(&CONFINED_PATTERN_OPTIONS, &option) {
+                // A pattern, not a path.
+            } else if one_of(&CONFINED_VALUE_OPTIONS, &option) {
+                if let Some(problem) = confined_path_problem(value) {
+                    return Err(refuse_argument(arg, problem))
+                }
+            } else {
+                return Err(refuse_argument(arg, "an option this account may not pass a value to"))
+            }
+            continue
+        }
+        if arg.starts_with('-') {
+            // Any suffix may be an attached value; the shortest one a value
+            // can be is one letter in.
+            let chars: Vec<char> = arg.chars().collect()
+            for at in 2..chars.len() {
+                let mut suffix = String::new()
+                for take in at..chars.len() {
+                    suffix.push(chars[take])
+                }
+                if let Some(problem) = confined_path_problem(&suffix) {
+                    return Err(refuse_argument(arg, problem))
+                }
+            }
+            continue
+        }
+        if let Some(problem) = confined_path_problem(arg) {
+            return Err(refuse_argument(arg, problem))
+        }
+    }
+    Ok(())
+}
+
+/// The refusal a confined argument gets, naming the argument and the rule.
+fn refuse_argument(arg: &str, problem: &str) -> String {
+    format(
+        "Argument '{arg}' is {problem}. This account is confined to a subtree of the server, so shell arguments must be relative paths inside it.",
+    )
+}
+
+/// The policy itself, as a pure function of its inputs.
+///
+/// Kept separate from [`check_command`] so it is testable without reading the
+/// live configuration.
+///
+/// Checks, in order:
+/// 1. `enableshellcommand` is set (the feature is opt-in).
+/// 2. `parts` is non-empty and `parts[0]` is not blank.
+/// 3. `parts[0]` is in `allowed`.
+/// 4. For a vetted program, no argument is a denied option.
+/// 5. No argument contains a shell metacharacter.
+pub fn check_command_against(flag_bits: i64, allowed: &[String], parts: &[String]) -> Result<
+    (),
+    String,
+> {
+    if (flag_bits & flags::ENABLE_SHELL_COMMAND) == 0 {
+        return Err("Running commands is disabled by server configuration.")
+    }
+    if parts.is_empty() {
+        return Err("Missing command")
+    }
+    let program = parts[0].as_str()
+    if program.is_empty() {
+        return Err("Missing command")
+    }
+    let mut permitted = false
+    for entry in allowed {
+        if entry == program {
+            permitted = true
+        }
+    }
+    if !permitted {
+        return Err(format("Command '{program}' is not in the allowed list: {allowed:?}"))
+    }
+    let vetted = has_vetted_profile(program)
+    for index in 1..parts.len() {
+        let arg = parts[index].as_str()
+        if vetted && is_denied_option(arg) {
+            return Err(
+                format(
+                    "Option '{arg}' is refused: it lets '{program}' execute an arbitrary program.",
+                ),
+            )
+        }
+        let chars: Vec<char> = arg.chars().collect()
+        for &ch in &chars {
+            if is_metacharacter(ch) {
+                return Err(format("Argument '{arg}' contains the disallowed character {ch:?}."))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates a fully-split command against the shell policy, reading the live
+/// configuration.
+///
+/// `confined` is true when the caller's served root is not the server's, which
+/// adds the path rules in [`check_arguments_confined`].
+pub fn check_command(config: &StaticConfig, parts: &[String], confined: bool) -> Result<
+    (),
+    String,
+> {
+    check_command_against(config.flags, &config.allowed_commands, parts)?
+    if !confined {
+        return Ok(())
+    }
+    // Fail closed: confinement is meaningless once the tool can exec.
+    if !has_vetted_profile(&parts[0]) {
+        return Err(
+            format(
+                "'{}' has no vetted argument profile, so an account confined to a folder may not run it. Vetted: {}.",
+                parts[0],
+                VETTED_PROGRAMS.join(", "),
+            ),
+        )
+    }
+    check_arguments_confined(parts)
+}
+
+/// Whether `parts[0]` names a program, for the "Missing command" case.
+pub fn has_program(parts: &[String]) -> bool {
+    if parts.is_empty() {
+        return false
+    }
+    !parts[0].is_empty()
+}
+
+#[test]
+fn a_plain_rsync_is_allowed() {
+    let allowed: Vec<String> = vec!["rsync"]
+    let parts: Vec<String> = vec!["rsync", "-a", "src/", "dest/"]
+    assert(
+        check_command_against(flags::ENABLE_SHELL_COMMAND, &allowed, &parts).is_ok(),
+        "an ordinary sync is what the feature is for",
+    )
+}
+
+#[test]
+fn every_remote_shell_override_is_refused() {
+    let allowed: Vec<String> = vec!["rsync", "ssh", "scp"]
+    let lines = [
+        "rsync -e sh a b",
+        "rsync --rsh sh a b",
+        "rsync --rsh=sh a b",
+        "rsync -ae sh a b",
+        "ssh -o ProxyCommand=x host",
+        "ssh -4o ProxyCommand=x host",
+        "ssh -F /tmp/cfg host",
+        "scp -S /tmp/script a b",
+        "ssh --pkcs11 lib.so host",
+        "ssh -D 1080 host",
+        "ssh -L 1:2:3 host",
+    ]
+    for line in lines {
+        let parts: Vec<String> = split_line(line)
+        if let Ok(_) = check_command_against(flags::ENABLE_SHELL_COMMAND, &allowed, &parts) {
+            panic(&format("{line} must be refused"))
+        }
+    }
+}
+
+/// Splits a test line on single spaces.
+fn split_line(line: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    for part in line.split(' ') {
+        out.push(part.to_string())
+    }
+    out
+}
+
+#[test]
+fn a_metacharacter_is_refused_wherever_it_appears() {
+    let allowed: Vec<String> = vec!["rsync"]
+    let parts: Vec<String> = vec!["rsync", "a;b"]
+    let Err(why) = check_command_against(flags::ENABLE_SHELL_COMMAND, &allowed, &parts) else {
+        panic("a semicolon has no business in an argument")
+    }
+    assert(why.contains("disallowed character"), "the reason names it")
+}
+
+#[test]
+fn the_feature_flag_gates_everything() {
+    let allowed: Vec<String> = vec!["rsync"]
+    let parts: Vec<String> = vec!["rsync", "-a"]
+    let Err(why) = check_command_against(0, &allowed, &parts) else {
+        panic("shell commands are opt-in")
+    }
+    assert(
+        why == "Running commands is disabled by server configuration.",
+        "the refusal names the setting",
+    )
+}
+
+#[test]
+fn a_program_outside_the_allowlist_is_refused() {
+    let allowed: Vec<String> = vec!["rsync"]
+    let parts: Vec<String> = vec!["sh", "-c", "id"]
+    let Err(why) = check_command_against(flags::ENABLE_SHELL_COMMAND, &allowed, &parts) else {
+        panic("an allowlist that lets `sh` through is not an allowlist")
+    }
+    assert(why.starts_with("Command 'sh' is not in the allowed list"), "named")
+}
+
+#[test]
+fn a_confined_caller_may_not_run_an_unvetted_tool() {
+    let allowed: Vec<String> = vec!["git"]
+    let parts: Vec<String> = vec!["git", "status"]
+    assert(
+        check_command_against(flags::ENABLE_SHELL_COMMAND, &allowed, &parts).is_ok(),
+        "an unscoped caller may run it",
+    )
+    let config = StaticConfig::bare("/tmp")
+    let mut scoped = config.clone()
+    scoped.flags = flags::ENABLE_SHELL_COMMAND
+    scoped.allowed_commands = allowed
+    let Err(why) = check_command(&scoped, &parts, true) else {
+        panic("a confined caller fails closed on an unvetted tool")
+    }
+    assert(why.contains("no vetted argument profile"), "the reason says why")
+}
+
+#[test]
+fn a_confined_caller_cannot_name_a_path_outside_its_scope() {
+    let allowed: Vec<String> = vec!["rsync"]
+    let mut config = StaticConfig::bare("/tmp")
+    config.flags = flags::ENABLE_SHELL_COMMAND
+    config.allowed_commands = allowed
+    let escapes = [
+        "rsync /etc/passwd ./stolen",
+        "rsync ../../etc/passwd ./stolen",
+        "rsync ~/secret ./stolen",
+        "rsync --log-file=/tmp/outside a b",
+        "rsync --files-from=/any/file .",
+        "rsync host:/etc/passwd ./stolen",
+        "rsync host::module ./stolen",
+        "rsync --filter '. /outside' a b",
+        "rsync --unknown=/outside a b",
+    ]
+    for line in escapes {
+        let parts: Vec<String> = split_line(line)
+        if let Ok(_) = check_command(&config, &parts, true) {
+            panic(&format("{line} must be refused for a confined caller"))
+        }
+    }
+    let inside: Vec<String> = vec!["rsync", "--exclude=/node_modules", "sub/dir/", "./"]
+    assert(
+        check_command(&config, &inside, true).is_ok(),
+        "a relative path and an anchored exclude pattern are what it is for",
+    )
+}

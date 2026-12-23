@@ -1,0 +1,59 @@
+{
+  "fixture": "listing",
+  "steps": [
+    {
+      "method": "POST",
+      "path": "/_fileapi/getfolders",
+      "json": {"dirname": "/"},
+      "ignore": ["/freespace"],
+      "compare": ["status", "headers:Content-Type,Cache-Control", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/getfolders",
+      "json": {"dirname": "/", "includefiles": 1},
+      "ignore": ["/freespace", "/dirinfos/*/modified", "/files/*/modified"],
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/getfolders",
+      "json": {"dirname": "/b", "includefiles": 1},
+      "ignore": ["/freespace", "/dirinfos/*/modified", "/files/*/modified"],
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/getfolders",
+      "json": {"dirname": "/", "includefiles": 1, "offset": 1, "limit": 2},
+      "ignore": ["/freespace", "/dirinfos/*/modified", "/files/*/modified"],
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/getfolders",
+      "json": {"dirname": "/", "includefiles": 1, "offset": -5, "limit": -1},
+      "ignore": ["/freespace", "/dirinfos/*/modified", "/files/*/modified"],
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/getfolders",
+      "json": {"dirname": "/nope"},
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/getfolders",
+      "json": {"dirname": "/", "includefiles": 1},
+      "revalidate": true,
+      "compare": ["status", "headers:Cache-Control"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/getfolders",
+      "json": {"dirname": "/", "nmae": "x"},
+      "expect": {"status": 400, "headers": {"Content-Type": "application/json"}}
+    }
+  ]
+}

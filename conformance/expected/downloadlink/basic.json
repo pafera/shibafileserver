@@ -1,0 +1,9 @@
+[
+  {"json": {"canadmin": false, "canmanage": false, "canread": true, "canshell": false, "canwrite": false}, "status": 200},
+  {"body": "{\"expires\":0,\"path\":\"/a.txt\",\"url\":\"http://127.0.0.1:PORT/a.txt?dl=TOKEN\"}", "status": 200},
+  {"body": "hello\n", "header Content-Disposition": "inline; filename=\"a.txt\"", "status": 200},
+  {"body": "This server requires authentication to read files. Please login first.", "status": 403},
+  {"body": "{\"code\":\"not-found\",\"errors\":[\"/nope.txt not found\"]}", "status": 404},
+  {"body": "{\"code\":\"unspecified\",\"errors\":[\"A download link can only be made for a file.\"]}", "status": 400},
+  {"body": "{\"code\":\"invalid-request\",\"errors\":[\"Invalid request: unknown field `bogus`, expected one of `dirname`, `filename`, `filepath`, `foldername`, `path`\"]}", "status": 400}
+]

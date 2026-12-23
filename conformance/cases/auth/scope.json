@@ -1,0 +1,9 @@
+{
+  "fixture": "basic",
+  "config": {"users": [{"name": "alice", "password": "alicepass", "level": "write", "root": "/b"}]},
+  "steps": [
+    {"login": "alicepass", "compare": ["status", "json"]},
+    {"method": "POST", "path": "/_fileapi/getfolders", "json": {"dirname": "/", "includefiles": 1},
+     "compare": ["status", "json"], "ignore": ["/freespace"]}
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "fixture": "basic",
+  "config": {"writepassword": "w"},
+  "normalize": [["Try again in [0-9]+ seconds", "Try again in N seconds"]],
+  "steps": [
+    {"login": "x1", "compare": ["status"]},
+    {"login": "x2", "compare": ["status"]},
+    {"login": "x3", "compare": ["status"]},
+    {"login": "x4", "compare": ["status"]},
+    {"login": "x5", "compare": ["status"]},
+    {"login": "x6", "compare": ["status", "json"]},
+    {"login": "w", "compare": ["status"]}
+  ]
+}

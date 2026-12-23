@@ -1,0 +1,7 @@
+[
+  {"status": 200},
+  {"json": {"code": "invalid-request", "errors": ["Invalid request: 127.0.0.1 is a loopback address, which this server will not fetch from"]}, "status": 400},
+  {"json": {"code": "invalid-request", "errors": ["Invalid request: ::1 is a loopback (::1) address, which this server will not fetch from"]}, "status": 400},
+  {"json": {"code": "invalid-request", "errors": ["Invalid request: only http and https URLs can be downloaded, not file:"]}, "status": 400},
+  {"status": 400}
+]

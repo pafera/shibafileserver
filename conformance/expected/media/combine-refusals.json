@@ -1,0 +1,8 @@
+[
+  {"status": 200},
+  {"lines": [{"l": "Select at least two files to combine.", "t": "x"}, {"c": -1, "t": "d"}], "status": 200},
+  {"lines": [{"l": "Combine needs files of one kind — all images, all videos, or all PDFs.", "t": "x"}, {"c": -1, "t": "d"}], "status": 200},
+  {"lines": [{"l": "/movie.srt is not an image, a video or a PDF file.", "t": "x"}, {"c": -1, "t": "d"}], "status": 200},
+  {"lines": [{"l": "Select at least two files to combine.", "t": "x"}, {"c": -1, "t": "d"}], "status": 200},
+  {"lines": [{"l": "🖼️ Measuring 2 images…", "t": "i"}, {"n": 0, "p": "/missing.jpg", "t": "f"}, {"k": "not-found", "l": "Not found", "p": "/missing.jpg", "t": "x"}, {"c": -1, "n": 0, "p": "/missing.jpg", "t": "f"}, {"n": 1, "p": "/photo.jpg", "t": "f"}, {"l": "🖼️ /photo.jpg: 320x240 → 320x240", "t": "i"}, {"c": 0, "n": 1, "p": "/photo.jpg", "t": "f"}, {"l": "Not every image could be prepared, so nothing was combined.", "t": "x"}, {"c": -1, "t": "d"}], "status": 200}
+]

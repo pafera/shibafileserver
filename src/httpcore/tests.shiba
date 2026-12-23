@@ -1,0 +1,354 @@
+//! Tests for the parser and the router.
+use std::io
+use std::io::BufReader
+use std::io::{Read, Write}
+use std::net::TcpListener
+use std::net::TcpStream
+use std::sync::Mutex
+
+use pkg::httpcore
+use pkg::httpcore::body::BodyKind
+use pkg::httpcore::headers::Headers
+use pkg::httpcore::request::MAX_HEADERS
+use pkg::httpcore::request::MAX_HEADER_BYTES
+use pkg::httpcore::response::Response
+use pkg::httpcore::router::Router
+
+/// A connected pair of sockets, `(client, accepted)`.
+fn socket_pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap()
+    let address = listener.local_addr().unwrap().to_string()
+    let client = TcpStream::connect(&address).unwrap()
+    let (server, _peer) = listener.accept().unwrap()
+    (client, server)
+}
+
+/// Sends `request` and returns the parsed request, or the failure status.
+///
+/// The two ends are one connection: the client half sends, the server half
+/// parses, which is the only way to exercise the buffered reader's real
+/// behaviour on a partial read.
+fn parse(bytes: &[u8]) -> (Option<u16>, Option<Parsed>) {
+    let (mut client, server) = socket_pair()
+    client.write_all(bytes).unwrap()
+    client.flush().unwrap()
+    let mut conn = httpcore::Conn::plain(server, "127.0.0.1:1")
+    match httpcore::read_request(&mut conn) {
+        Ok(None) => (None, None)
+        Ok(Some(mut request)) => {
+            let parsed = Parsed {
+                method: request.method.clone(),
+                path: request.path.clone(),
+                query: request.query.clone(),
+                minor: request.minor,
+                keep_alive: request.keep_alive,
+                headers: request.headers.entries(),
+                body_kind: match request.body.remaining() {
+                    0 => "empty"
+                    count => format("sized:{count}")
+                },
+                body: match request.body.read_all(1048576) {
+                    Ok(bytes) => bytes
+                    Err(why) => why.message.as_bytes().to_vec()
+                },
+            }
+            (None, Some(parsed))
+        }
+        Err(failure) => (Some(failure.status), None)
+    }
+}
+
+/// What a test needs to see of a parsed request.
+struct Parsed {
+    method: String
+    path: String
+    query: String
+    minor: u8
+    keep_alive: bool
+    headers: Vec<(String, String)>
+    body_kind: String
+    body: Vec<u8>
+}
+
+impl Parsed {
+    fn header(&self, name: &str) -> String {
+        for header in &self.headers {
+            if header.0.to_lowercase() == name.to_lowercase() {
+                return header.1.clone()
+            }
+        }
+        String::new()
+    }
+    fn body_text(&self) -> String {
+        String::from_utf8_lossy(&self.body)
+    }
+}
+
+#[test]
+fn a_request_line_and_headers_parse() {
+    let (failure, parsed) = parse(
+        b"GET /a/b.txt?x=1&y=two HTTP/1.1\r\nHost: example\r\nAccept: */*\r\n\r\n",
+    )
+    assert(failure.is_none(), "no failure")
+    let mut request = parsed.unwrap()
+    assert(request.method == "GET", "the method")
+    assert(request.path == "/a/b.txt", "the path")
+    assert(request.query == "x=1&y=two", "the query")
+    assert(request.minor == 1, "HTTP/1.1")
+    assert(request.keep_alive, "1.1 keeps alive by default")
+    assert(request.header("host") == "example", "the header")
+    assert(request.body_kind == "empty", "no body")
+}
+
+#[test]
+fn two_pipelined_requests_are_read_in_order() {
+    let (mut client, server) = socket_pair()
+    client.write_all(b"GET /first HTTP/1.1\r\n\r\nGET /second HTTP/1.1\r\n\r\n").unwrap()
+    client.flush().unwrap()
+    let mut conn = httpcore::Conn::plain(server, "127.0.0.1:1")
+    let mut seen: Vec<String> = Vec::new()
+    for count in 0..2 {
+        let Ok(Some(request)) = httpcore::read_request(&mut conn) else {
+            panic("a pipelined request did not parse")
+        }
+        seen.push(request.path.clone())
+    }
+    assert(seen.len() == 2, "both requests")
+    assert(seen[0] == "/first", "the first one first")
+    assert(seen[1] == "/second", "the second one second")
+}
+
+#[test]
+fn a_chunked_body_with_extensions_and_trailers_reads() {
+    let (failure, parsed) = parse(
+        b"POST /upload HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5;name=value\r\nhello\r\n6\r\n world\r\n0\r\nX-Checksum: abc\r\n\r\n",
+    )
+    assert(failure.is_none(), "no failure")
+    let request = parsed.unwrap()
+    assert(request.body_text() == "hello world", "the whole body")
+}
+
+#[test]
+fn a_sized_body_reads_exactly_its_length() {
+    let (failure, parsed) = parse(b"POST /x HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello")
+    assert(failure.is_none(), "no failure")
+    let request = parsed.unwrap()
+    assert(request.body_kind == "sized:5", "the announced length")
+    assert(request.body_text() == "hello", "the bytes")
+}
+
+#[test]
+fn an_oversized_header_section_is_431() {
+    let mut bytes: Vec<u8> = Vec::new()
+    bytes.extend_from_slice(b"GET / HTTP/1.1\r\n")
+    // A few fields, each large, totalling past the cap.
+    for index in 0..3 {
+        bytes.extend_from_slice(b"X-Big: ")
+        for filler in 0..32768 {
+            bytes.push(97)
+        }
+        bytes.extend_from_slice(b"\r\n")
+    }
+    bytes.extend_from_slice(b"\r\n")
+    assert(bytes.len() > MAX_HEADER_BYTES, "the fixture is past the cap")
+    let (failure, _parsed) = parse(&bytes)
+    assert(failure == Some(431u16), "431 Request Header Fields Too Large")
+}
+
+#[test]
+fn too_many_headers_is_431() {
+    let mut bytes: Vec<u8> = Vec::new()
+    bytes.extend_from_slice(b"GET / HTTP/1.1\r\n")
+    for index in 0..MAX_HEADERS + 1 {
+        bytes.extend_from_slice(format("X-H{index}: v\r\n").as_bytes())
+    }
+    bytes.extend_from_slice(b"\r\n")
+    let (failure, _parsed) = parse(&bytes)
+    assert(failure == Some(431u16), "one header too many")
+}
+
+#[test]
+fn a_bad_request_line_is_400() {
+    let (failure, _parsed) = parse(b"GARBAGE\r\n\r\n")
+    assert(failure == Some(400u16), "400 Bad Request")
+    let (second, _ignored) = parse(b"GET / HTTP/9.9\r\n\r\n")
+    assert(second == Some(400u16), "an unknown version")
+    let (third, _unused) = parse(b"GET /\r\n\r\n")
+    assert(third == Some(400u16), "a two-word line")
+}
+
+#[test]
+fn both_length_framings_at_once_is_refused() {
+    let (failure, _parsed) = parse(
+        b"POST /x HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nhello",
+    )
+    assert(failure == Some(400u16), "a request-smuggling primitive is refused")
+}
+
+#[test]
+fn http_1_0_closes_unless_it_asks_otherwise() {
+    let (_failure, parsed) = parse(b"GET / HTTP/1.0\r\n\r\n")
+    assert(!parsed.unwrap().keep_alive, "1.0 closes by default")
+    let (_second, asked) = parse(b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+    assert(asked.unwrap().keep_alive, "unless it asks")
+    let (_third, closed) = parse(b"GET / HTTP/1.1\r\nConnection: close\r\n\r\n")
+    assert(!closed.unwrap().keep_alive, "and 1.1 can ask to close")
+}
+
+#[test]
+fn query_parameters_decode() {
+    let query = "a=one%20two&b=x+y&c=%C3%BC&empty"
+    assert(httpcore::request::query_param_of(query, "a").unwrap() == "one two", "percent-decoded")
+    assert(httpcore::request::query_param_of(query, "b").unwrap() == "x y", "plus is a space")
+    assert(httpcore::request::query_param_of(query, "c").unwrap() == "ü", "UTF-8 survives")
+    assert(httpcore::request::query_param_of(query, "empty").unwrap() == "", "a bare name is empty")
+    assert(httpcore::request::query_param_of(query, "absent").is_none(), "an absent name")
+    assert(httpcore::request::query_param_of(query, "A").is_none(), "names are case-sensitive")
+    // An encoded `&` in a value must not invent a parameter.
+    let tricky = "a=x%26b%3Dc"
+    assert(httpcore::request::query_param_of(tricky, "b").is_none(), "a decoded `&` does not split")
+    assert(httpcore::request::query_param_of(tricky, "a").unwrap() == "x&b=c", "the whole value")
+}
+
+#[test]
+fn headers_are_case_insensitive_and_ordered() {
+    let mut headers = Headers::new()
+    headers.add("Set-Cookie", "a=1")
+    headers.add("set-cookie", "b=2")
+    assert(headers.get_all("SET-COOKIE").len() == 2, "both cookies")
+    assert(headers.get("Set-Cookie").unwrap() == "a=1", "the first value")
+    let entries = headers.entries()
+    assert(entries[0].0 == "Set-Cookie", "the first spelling wins")
+    assert(entries[1].0 == "Set-Cookie", "and is reused for the second")
+    headers.set("set-cookie", "c=3")
+    assert(headers.get_all("Set-Cookie").len() == 1, "set replaces every value")
+    assert(headers.get("Set-Cookie").unwrap() == "c=3", "with the new one")
+    assert(headers.remove("Set-Cookie"), "remove reports it was there")
+    assert(!headers.remove("Set-Cookie"), "and that it is gone")
+}
+
+#[test]
+fn a_token_list_is_matched_per_token() {
+    let mut headers = Headers::new()
+    headers.add("Connection", "keep-alive, Upgrade")
+    assert(headers.has_token("connection", "upgrade"), "case-insensitive token")
+    assert(headers.has_token("Connection", "keep-alive"), "the other token")
+    assert(!headers.has_token("Connection", "close"), "not a prefix match")
+}
+
+#[test]
+fn the_error_body_is_the_documented_shape() {
+    let response = Response::error("not-found", "/x not found")
+    assert(response.status == 404, "the status")
+    let mut bytes: Vec<u8> = Vec::new()
+    let httpcore::ResponseBody::Bytes(body) = &response.body else {
+        panic("a buffered error")
+    }
+    bytes.extend_from_slice(body)
+    assert(
+        String::from_utf8_lossy(&bytes) == "{\"code\":\"not-found\",\"errors\":[\"/x not found\"]}",
+        "code then errors",
+    )
+}
+
+#[test]
+fn the_router_captures_a_tail_and_a_param() {
+    let mut router = Router::new()
+    router.add(
+        "GET",
+        "/_fileapi/file{tail:.*}",
+        Box::new(
+            fn(_context: &httpcore::Context, request: &mut httpcore::Request) -> Response {
+                let tail = match request.param("tail") {
+                    Some(tail) => tail.to_string()
+                    None => "<none>"
+                }
+                Response::text(200, &tail)
+            },
+        ),
+    )
+    router.add(
+        "GET",
+        "/s/{token}",
+        Box::new(
+            fn(_context: &httpcore::Context, request: &mut httpcore::Request) -> Response {
+                let token = match request.param("token") {
+                    Some(token) => token.to_string()
+                    None => "<none>"
+                }
+                Response::text(200, &token)
+            },
+        ),
+    )
+    let context = httpcore::Context::bare("", "0", "test", ".")
+    with_request(
+        "/_fileapi/file/a/b.txt",
+        fn(first) {
+            let response = router.dispatch(&context, first)
+            assert(response.status == 200, "the tail route matched")
+        },
+    )
+    with_request(
+        "/s/abc123",
+        fn(second) {
+            let second_response = router.dispatch(&context, second)
+            assert(second_response.status == 200, "the param route matched")
+            assert(second.param("token").unwrap() == "abc123", "the token was captured")
+        },
+    )
+}
+
+#[test]
+fn the_router_answers_404_and_405() {
+    let mut router = Router::new()
+    router.add(
+        "GET",
+        "/only-get",
+        Box::new(
+            fn(_context: &httpcore::Context, _request: &mut httpcore::Request) -> Response {
+                Response::ok_empty()
+            },
+        ),
+    )
+    let context = httpcore::Context::bare("", "0", "test", ".")
+    with_request(
+        "/nowhere",
+        fn(missing) { assert(router.dispatch(&context, missing).status == 404, "an unknown path") },
+    )
+    with_request(
+        "/only-get",
+        fn(wrong) {
+            wrong.method = "POST"
+            let refused = router.dispatch(&context, wrong)
+            assert(refused.status == 405, "a known path, wrong method")
+            assert(refused.headers.get("Allow").unwrap() == "GET", "and it says what is allowed")
+        },
+    )
+}
+
+/// A request with an empty body, for the router tests that never read one.
+///
+/// The sockets are real so `Body` has a reader and a writer to borrow; they
+/// stay in the caller's frame, which outlives the request.
+fn with_request<F>(path: &str, body: F) where F: FnOnce(&mut httpcore::Request) {
+    let (_client, server) = socket_pair()
+    let mut conn = httpcore::Conn::plain(server, "127.0.0.1:1")
+    let mut request = httpcore::Request {
+        method: "GET",
+        target: path.to_string(),
+        path: path.to_string(),
+        query: String::new(),
+        minor: 1,
+        headers: Headers::new(),
+        peer: "127.0.0.1:1",
+        request_id: String::new(),
+        params: std::collections::Map::new(),
+        keep_alive: true,
+        body: httpcore::Body::new(&mut conn, BodyKind::Empty, false),
+        json_body: None,
+        form_body: None,
+        download_root: None,
+        principal: pkg::auth::scope::Principal::anonymous(""),
+    }
+    body(&mut request)
+}

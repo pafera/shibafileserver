@@ -1,0 +1,843 @@
+//! Background jobs: work that outlives the connection that started it.
+//!
+//! A streaming handler's sender is held by the HTTP response, so a browser that
+//! navigates away closes the channel and the work stops — the right answer for
+//! a cancel, and the wrong one for a phone that locked its screen. A job
+//! records the same lines in a registry instead, and the response is one reader
+//! among zero or more.
+//!
+//! What changes for a handler is nothing. The work closures are the same, they
+//! still call `emitter.info(…)` and still ask `is_closed()`. What `is_closed()`
+//! answers for a job-attached emitter is "has this job been cancelled", so the
+//! cancellation check every handler already makes is reused verbatim.
+//!
+//! The history is written to `shibafileserverjobs.cfg`. It records what ran
+//! and how it ended; it does NOT resume anything. Silently re-running a
+//! half-finished operation because the process restarted would be a far worse
+//! failure than reporting it as interrupted.
+use std::collections::VecDeque
+use std::json
+use std::sync::Arc
+use std::sync::Mutex
+use std::sync::atomic::AtomicBool
+use std::sync::broadcast
+
+use pkg::config::paths
+use pkg::config::persist
+use pkg::fsops::resolve
+pub use pkg::jobs::scheduler
+use pkg::sys::rand
+use pkg::sys::time
+use pkg::util::log
+use pkg::util::text_items
+
+/// File holding the job history, in the config directory.
+pub const JOBS_FILE: &str = "shibafileserverjobs.cfg"
+
+/// Lines of output retained per job.
+///
+/// A progress line arrives several times a second, so an unbounded log is a
+/// memory leak with a clock on it. The tail is what a reattaching client wants
+/// anyway — the last thing that happened.
+const JOB_LOG_LIMIT: usize = 500
+
+/// How many finished jobs are kept before the oldest are dropped.
+const FINISHED_JOB_LIMIT: usize = 50
+
+/// Live lines buffered per job; a viewer further behind re-reads the log.
+const LIVE_DEPTH: usize = 256
+
+/// One live line: its absolute index (counting dropped lines) and its text.
+#[derive(Clone)]
+pub struct Line {
+    pub seq: usize
+    pub text: String
+}
+
+/// What phase a job is in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum JobState {
+    /// Still executing.
+    Running
+    /// Finished; `exitcode` says how.
+    Finished
+    /// Cancelled by a caller. Distinct from `Finished` with a nonzero code:
+    /// nothing went wrong, someone changed their mind.
+    Cancelled
+}
+
+impl JobState {
+    /// Wire form.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            JobState::Running => "running"
+            JobState::Finished => "finished"
+            JobState::Cancelled => "cancelled"
+        }
+    }
+}
+
+/// One background job; the history reads it tolerantly.
+#[derive(Serialize, Deserialize)]
+#[json(lenient, view(api(id, kind, title, filepaths, state, exitcode, created, updated, emitted)))]
+pub struct Job {
+    /// Opaque identifier: random rather than sequential, so a job id is not a
+    /// guessable handle to someone else's operation.
+    pub id: String
+    /// Operation family — `delete`, `move`, … Used for display and filtering.
+    pub kind: String
+    /// Human-readable description, e.g. `Deleting 3 items`.
+    pub title: String
+    /// The files a multi-item operation was asked to act on, in order, so a
+    /// client that reattaches can rebuild the checklist it would have shown.
+    #[json(with = "text_items")]
+    pub filepaths: Vec<String>
+    /// Current phase.
+    #[json(with = "job_state", default = "finished")]
+    pub state: JobState
+    /// Exit code once finished; `None` while running.
+    pub exitcode: Option<i64>
+    /// Tail of the NDJSON lines this job emitted, verbatim.
+    ///
+    /// Stored serialized rather than parsed, so replay is a copy rather than a
+    /// re-encode, and a line this module does not understand still survives.
+    #[json(skip)]
+    pub log: VecDeque<String>
+    /// Total lines emitted, including ones dropped from `log`. This is the
+    /// offset a reattaching client resumes from, so it counts what was
+    /// discarded.
+    #[json(with = "wrapping_count")]
+    pub emitted: usize
+    /// Unix timestamp when the job was created.
+    pub created: i64
+    /// Unix timestamp of the last line.
+    pub updated: i64
+    /// Set when a caller asks to stop. The work closure observes this through
+    /// `Emitter::is_closed`.
+    #[json(skip)]
+    pub cancelled: Arc<AtomicBool>
+    /// Canonical served root of the principal that started it; empty means
+    /// global-only.
+    pub scope: String
+    /// Live lines to watchers; taken when the job ends, which closes it.
+    #[json(skip)]
+    pub live: Option<broadcast::Sender<Line>>
+}
+
+fn finished() -> JobState {
+    JobState::Finished
+}
+
+/// `state` as the history wrote it: `running` and `cancelled` read as
+/// `Cancelled` (nothing that was running still is), anything else `Finished`.
+mod job_state {
+    use std::json
+
+    pub fn to_json(value: &pkg::jobs::JobState) -> json::Value {
+        json::Value::text(value.as_str())
+    }
+
+    pub fn from_json(value: &json::Value) -> Result<pkg::jobs::JobState, json::JsonError> {
+        Ok(
+            match value.as_str() {
+                Some("running") => pkg::jobs::JobState::Cancelled
+                Some("cancelled") => pkg::jobs::JobState::Cancelled
+                _ => pkg::jobs::JobState::Finished
+            },
+        )
+    }
+}
+
+/// `emitted` as it was always read: an integer, else 0, cast (a negative wraps).
+mod wrapping_count {
+    use std::json
+
+    pub fn to_json(value: &usize) -> json::Value {
+        value.to_json()
+    }
+
+    pub fn from_json(value: &json::Value) -> Result<usize, json::JsonError> {
+        Ok(value.as_i64().unwrap_or(0) as usize)
+    }
+}
+
+/// The API shape: the `api` view, then the log or an empty one.
+fn job_object(job: &Job, include_log: bool) -> json::Object {
+    let json::Value::Object(mut object) = job.to_json_api() else {
+        return json::Object::new()
+    }
+    let log = if include_log {
+        let mut values: Vec<json::Value> = Vec::new()
+        for line in job.log.iter() {
+            values.push(json::Value::text(line))
+        }
+        json::Value::array(values)
+    } else {
+        json::Value::array(Vec::new())
+    }
+    object.insert("log", log)
+    object
+}
+
+/// Serializes for the API.
+fn job_json(job: &Job, include_log: bool) -> json::Value {
+    json::Value::object(job_object(job, include_log))
+}
+
+/// Serializes for the on-disk history: the API shape without a log, plus `scope`.
+fn history_json(job: &Job) -> json::Value {
+    let mut object = job_object(job, false)
+    object.insert("scope", json::Value::text(&job.scope))
+    json::Value::object(object)
+}
+
+/// What a watcher needs from one job, in one lock.
+pub struct Snapshot {
+    /// Current phase.
+    pub state: JobState
+    /// Exit code once finished.
+    pub exitcode: Option<i64>
+    /// Total lines ever emitted.
+    pub emitted: usize
+    /// Lines no longer retained: `emitted - log.len()`.
+    pub dropped: usize
+    /// The retained tail, oldest first.
+    pub lines: Vec<String>
+    /// From [`subscribe`]: every line after `emitted`, until the job ends.
+    pub live: Option<broadcast::Receiver<Line>>
+}
+
+/// The registry, oldest first.
+static JOBS: Mutex<Vec<Job>> = Mutex::new(Vec::new())
+
+/// The configured served root, for a job that recorded no scope of its own.
+static GLOBAL_ROOT: Mutex<String> = Mutex::new(String::new())
+
+/// Whether `save` may write. A unit table turns it off, so a test cannot
+/// rewrite the operator's job history.
+static PERSIST: AtomicBool = AtomicBool::new(true)
+
+/// Remembers the served root, called once from `main` after the config loads.
+pub fn install(serverroot: &str) {
+    let mut root = GLOBAL_ROOT.lock()
+    *root = serverroot.to_string()
+}
+
+/// Creates a job with no file queue and returns its id.
+pub fn create(kind: &str, title: &str) -> String {
+    create_scoped(kind, title, Vec::new(), "")
+}
+
+/// [`create`] for a job started under `scope`, the starting principal's served
+/// root.
+pub fn create_scoped(kind: &str, title: &str, filepaths: Vec<String>, scope: &str) -> String {
+    let id = new_job_id()
+    let now = time::now_unix()
+    let (live, _) = broadcast::channel::<Line>(LIVE_DEPTH)
+    let job = Job {
+        id: id.clone(),
+        kind: kind.to_string(),
+        title: title.to_string(),
+        filepaths,
+        state: JobState::Running,
+        exitcode: None,
+        log: VecDeque::with_capacity(64),
+        emitted: 0,
+        created: now,
+        updated: now,
+        cancelled: Arc::new(AtomicBool::new(false)),
+        scope: if scope.is_empty() {
+            String::new()
+        } else {
+            resolve::display_root(scope)
+        },
+        live: Some(live),
+    }
+    {
+        let mut jobs = JOBS.lock()
+        let all = &mut *jobs
+        all.push(job)
+        prune(all)
+    }
+    // Persisted at start, so a shutdown mid-job still leaves it in the history
+    // (reloaded as interrupted).
+    save()
+    log::write_line(&format("[jobs] {id} started: {title}"))
+    id
+}
+
+/// 128 bits of OS randomness, hex-encoded.
+fn new_job_id() -> String {
+    rand::hex_text(16)
+}
+
+/// Records one NDJSON line against a job.
+pub fn append(id: &str, line: &str) {
+    let mut jobs = JOBS.lock()
+    let all = &mut *jobs
+    for index in 0..all.len() {
+        if all[index].id == id {
+            all[index].log.push_back(line.to_string())
+            let seq = all[index].emitted
+            all[index].emitted += 1
+            all[index].updated = time::now_unix()
+            while all[index].log.len() > JOB_LOG_LIMIT {
+                let _ = all[index].log.pop_front()
+            }
+            // Under the lock, so `subscribe` splits log and live exactly.
+            if let Some(live) = &all[index].live {
+                let _ = live.send(
+                    Line {
+                        seq,
+                        text: line.to_string(),
+                    },
+                )
+            }
+            break
+        }
+    }
+}
+
+/// Marks a job complete and persists the history.
+pub fn finish(id: &str, exitcode: i64) {
+    {
+        let mut jobs = JOBS.lock()
+        let all = &mut *jobs
+        for index in 0..all.len() {
+            if all[index].id == id {
+                let cancelled = all[index].cancelled.load()
+                all[index].state = if cancelled {
+                    JobState::Cancelled
+                } else {
+                    JobState::Finished
+                }
+                all[index].exitcode = Some(exitcode)
+                all[index].updated = time::now_unix()
+                // Closes the channel after the last line.
+                let _ = all[index].live.take()
+                break
+            }
+        }
+        prune(all)
+    }
+    save()
+}
+
+/// Asks a job to stop. False when no such job is running.
+///
+/// The flag is observed through `Emitter::is_closed`, so a handler needs no
+/// cancellation code beyond the disconnect check it already has.
+pub fn cancel(id: &str) -> bool {
+    let jobs = JOBS.lock()
+    let all = &*jobs
+    for item in all {
+        if item.id == id {
+            if item.state != JobState::Running {
+                return false
+            }
+            item.cancelled.store(true)
+            log::write_line(&format("[jobs] {id} cancellation requested"))
+            return true
+        }
+    }
+    false
+}
+
+/// Whether this job has been asked to stop.
+pub fn is_cancelled(id: &str) -> bool {
+    let jobs = JOBS.lock()
+    let all = &*jobs
+    for item in all {
+        if item.id == id {
+            return item.cancelled.load()
+        }
+    }
+    false
+}
+
+/// Whether a job started under `job_scope` is visible to a caller whose served
+/// root is `caller_root`: the job's scope must lie inside it.
+fn scope_allows(job_scope: &str, caller_root: &str) -> bool {
+    let caller = resolve::display_root(caller_root)
+    if job_scope.is_empty() {
+        let global = {
+            let root = GLOBAL_ROOT.lock()
+            root.clone()
+        }
+        return caller == resolve::display_root(&global)
+    }
+    resolve::under(job_scope, &caller)
+}
+
+/// Whether job `id` exists and a caller at `caller_root` may see it.
+pub fn visible_to(id: &str, caller_root: &str) -> bool {
+    let jobs = JOBS.lock()
+    let all = &*jobs
+    for item in all {
+        if item.id == id {
+            return scope_allows(&item.scope, caller_root)
+        }
+    }
+    false
+}
+
+/// Every job a caller at `caller_root` may see, newest first, without logs.
+pub fn list_visible(caller_root: &str) -> Vec<json::Value> {
+    let jobs = JOBS.lock()
+    let all = &*jobs
+    let mut out: Vec<json::Value> = Vec::new()
+    let mut index = all.len()
+    while index > 0 {
+        index -= 1
+        let job = &all[index]
+        if scope_allows(&job.scope, caller_root) {
+            out.push(job_json(job, false))
+        }
+    }
+    out
+}
+
+/// `(total, running, a finished job exited nonzero)` over every job.
+///
+/// Health reports the first two and degrades on the third: something this
+/// server was asked to do did not complete cleanly is a fact worth interrupting
+/// a watchdog over, and it is the only signal here that survives the process
+/// that produced it.
+pub fn counts() -> (usize, usize, bool) {
+    let jobs = JOBS.lock()
+    let all = &*jobs
+    let mut running = 0
+    let mut failed = false
+    for job in all {
+        if job.state == JobState::Running {
+            running += 1
+        }
+        if job.state == JobState::Finished {
+            if let Some(code) = job.exitcode {
+                if code != 0 {
+                    failed = true
+                }
+            }
+        }
+    }
+    (all.len(), running, failed)
+}
+
+/// One job with its retained log, plus the lines already dropped.
+///
+/// The offset matters: a client reattaching to a job that has been running for
+/// an hour cannot be told it is seeing line 1 when the first 40 000 were
+/// discarded.
+pub fn get(id: &str) -> Option<(json::Value, usize)> {
+    let jobs = JOBS.lock()
+    let all = &*jobs
+    for item in all {
+        if item.id == id {
+            let job = item
+            return Some((job_json(job, true), dropped_of(job)))
+        }
+    }
+    None
+}
+
+/// What a watcher needs, in one lock.
+pub fn snapshot(id: &str) -> Option<Snapshot> {
+    capture(id, false)
+}
+
+/// [`snapshot`] plus a receiver of every later line, in the same lock.
+pub fn subscribe(id: &str) -> Option<Snapshot> {
+    capture(id, true)
+}
+
+fn capture(id: &str, subscribe: bool) -> Option<Snapshot> {
+    let jobs = JOBS.lock()
+    let all = &*jobs
+    for item in all {
+        if item.id == id {
+            let job = item
+            let mut lines: Vec<String> = Vec::new()
+            for line in job.log.iter() {
+                lines.push(line.clone())
+            }
+            return Some(
+                Snapshot {
+                    state: job.state,
+                    exitcode: match job.exitcode {
+                        Some(code) => Some(code)
+                        None => None
+                    },
+                    emitted: job.emitted,
+                    dropped: dropped_of(job),
+                    lines,
+                    live: match (subscribe, &job.live) {
+                        (true, Some(tx)) => Some(tx.subscribe())
+                        _ => None
+                    },
+                },
+            )
+        }
+    }
+    None
+}
+
+/// How many of a job's lines nobody can see any more.
+fn dropped_of(job: &Job) -> usize {
+    job.emitted.saturating_sub(job.log.len())
+}
+
+/// Removes every finished job a caller at `caller_root` may see.
+pub fn clear_finished(caller_root: &str) -> usize {
+    let removed = {
+        let mut jobs = JOBS.lock()
+        let all = &mut *jobs
+        let mut removed = 0
+        let mut index = 0
+        while index < all.len() {
+            let finished = all[index].state != JobState::Running
+            let visible = scope_allows(&all[index].scope, caller_root)
+            if finished && visible {
+                let _ = all.remove(index)
+                removed += 1
+            } else {
+                index += 1
+            }
+        }
+        removed
+    }
+    save()
+    removed
+}
+
+/// Drops finished jobs beyond the retention limit.
+///
+/// Running jobs are never pruned regardless of age — a job still producing
+/// output is not history.
+fn prune(jobs: &mut Vec<Job>) {
+    let mut finished = 0
+    for job in jobs.iter() {
+        if job.state != JobState::Running {
+            finished += 1
+        }
+    }
+    if finished <= FINISHED_JOB_LIMIT {
+        return
+    }
+    let mut excess = finished - FINISHED_JOB_LIMIT
+    let mut index = 0
+    while index < jobs.len() && excess > 0 {
+        if jobs[index].state != JobState::Running {
+            let _ = jobs.remove(index)
+            excess -= 1
+        } else {
+            index += 1
+        }
+    }
+}
+
+/// Writes the job history to disk.
+///
+/// History only. Nothing here resumes work on startup.
+pub fn save() {
+    if !PERSIST.load() {
+        return
+    }
+    let payload = {
+        let jobs = JOBS.lock()
+        let all = &*jobs
+        let mut entries: Vec<json::Value> = Vec::new()
+        for job in all {
+            entries.push(history_json(job))
+        }
+        let document = json!({"jobs": entries})
+        persist::encode(&document, true)
+    }
+    let path = paths::state_path(JOBS_FILE)
+    if let Err(why) = paths::write_atomic(&path, payload.as_bytes()) {
+        log::write_line(&format("[jobs] could not write {path}: {}", why.message()))
+    }
+}
+
+/// Loads the job history, marking anything that was running as interrupted.
+///
+/// A job recorded as `running` in a file the process just opened cannot still
+/// be running — the process that owned it is gone. Leaving it marked `running`
+/// would show a permanent spinner nobody can cancel.
+pub fn load() {
+    let path = paths::state_path(JOBS_FILE)
+    let parsed = persist::load_value("jobs", &path)
+    let Some(entries) = parsed.get("jobs") else {
+        return
+    }
+    let Some(members) = entries.as_array() else {
+        return
+    }
+    let mut jobs = JOBS.lock()
+    let all = &mut *jobs
+    for entry in members {
+        if let Some(job) = job_of(entry) {
+            all.push(job)
+        }
+    }
+    prune(all)
+}
+
+/// One history entry as a job, or `None` when it names none.
+fn job_of(entry: &json::Value) -> Option<Job> {
+    let Ok(mut job) = Job::from_json(entry) else {
+        return None
+    }
+    if job.id.is_empty() {
+        return None
+    }
+    job.cancelled = Arc::new(AtomicBool::new(job.state == JobState::Cancelled))
+    Some(job)
+}
+
+/// Forgets every loaded job and stops writing the history. For a unit table
+/// that must not touch another test's registry or the operator's state file.
+pub fn reset_for_test() {
+    {
+        let mut jobs = JOBS.lock()
+        jobs.clear()
+    }
+    PERSIST.store(false)
+}
+
+#[test]
+fn a_job_id_is_random_and_long() {
+    let a = new_job_id()
+    let b = new_job_id()
+    assert(a != b, "two ids differ")
+    assert(a.len() == 32, "128 bits of hex")
+    for index in 0..a.len() {
+        let byte = a.as_bytes()[index]
+        let digit = byte >= b'0' && byte <= b'9'
+        let lower = byte >= b'a' && byte <= b'f'
+        assert(digit || lower, "hex digits only")
+    }
+}
+
+#[test]
+fn a_created_job_is_running_and_listed() {
+    reset_for_test()
+    let id = create("test", "unit test job")
+    let listed = list_visible("")
+    assert(listed.len() == 1, "one job is listed")
+    let (job, dropped) = get(&id).unwrap()
+    assert(dropped == 0, "nothing has been dropped yet")
+    assert(json::to_string(&job).contains("\"state\":\"running\""), "a new job is running")
+    assert(!is_cancelled(&id), "and not cancelled")
+}
+
+#[test]
+fn dropped_is_zero_when_emitted_is_below_the_log_length() {
+    reset_for_test()
+    let id = create("test", "short count")
+    append(&id, "{\"t\":\"i\",\"l\":\"one\"}")
+    {
+        let mut jobs = JOBS.lock()
+        for item in jobs.iter_mut() {
+            item.emitted = 0
+        }
+    }
+    let (_, dropped) = get(&id).unwrap()
+    assert(dropped == 0, "saturates rather than wrapping")
+}
+
+#[test]
+fn appending_grows_the_log_and_the_offset() {
+    reset_for_test()
+    let id = create("test", "log job")
+    append(&id, "{\"t\":\"i\",\"l\":\"one\"}")
+    append(&id, "{\"t\":\"i\",\"l\":\"two\"}")
+    let (job, dropped) = get(&id).unwrap()
+    assert(dropped == 0, "nothing dropped")
+    let snap = snapshot(&id).unwrap()
+    assert(snap.emitted == 2, "two lines emitted")
+    assert(snap.lines.len() == 2, "and both retained")
+    assert(job.to_string().len() > 0, "the json form exists")
+}
+
+#[test]
+fn the_log_is_a_bounded_tail_but_the_counter_is_not() {
+    reset_for_test()
+    let id = create("test", "chatty job")
+    for index in 0..JOB_LOG_LIMIT + 25 {
+        append(&id, &format("{{\"t\":\"o\",\"l\":\"{index}\"}}"))
+    }
+    let (_, dropped) = get(&id).unwrap()
+    let snap = snapshot(&id).unwrap()
+    assert(snap.lines.len() == JOB_LOG_LIMIT, "the tail is bounded")
+    assert(snap.emitted == JOB_LOG_LIMIT + 25, "the counter is not")
+    assert(dropped == 25, "the client must be told what it missed")
+}
+
+#[test]
+fn cancelling_is_not_failing() {
+    reset_for_test()
+    let id = create("test", "cancel job")
+    assert(cancel(&id), "a running job can be cancelled")
+    assert(is_cancelled(&id), "and says so")
+    finish(&id, -2)
+    let (job, _) = get(&id).unwrap()
+    assert(
+        json::to_string(&job).contains("\"state\":\"cancelled\""),
+        "a cancelled job is not a failed one",
+    )
+    assert(!cancel(&id), "a finished job cannot be cancelled again")
+}
+
+#[test]
+fn finishing_records_the_exit_code() {
+    reset_for_test()
+    let id = create("test", "exit job")
+    finish(&id, 3)
+    let (job, _) = get(&id).unwrap()
+    let text = json::to_string(&job)
+    assert(text.contains("\"state\":\"finished\""), "finished")
+    assert(text.contains("\"exitcode\":3"), "with its code")
+}
+
+#[test]
+fn an_unknown_job_is_not_found() {
+    reset_for_test()
+    assert(get("nope").is_none(), "no such job")
+    assert(!cancel("nope"), "nothing to cancel")
+    assert(!is_cancelled("nope"), "and it is not cancelled either")
+}
+
+#[test]
+fn pruning_never_drops_a_running_job() {
+    reset_for_test()
+    for index in 0..FINISHED_JOB_LIMIT + 10 {
+        let id = create("test", "history")
+        finish(&id, 0)
+    }
+    let live = create("test", "live")
+    let listed = list_visible("")
+    assert(listed.len() == FINISHED_JOB_LIMIT + 1, "the cap plus the live one")
+    assert(visible_to(&live, ""), "the running job survived")
+}
+
+#[test]
+fn clearing_removes_only_finished_jobs() {
+    reset_for_test()
+    let done = create("test", "done")
+    finish(&done, 0)
+    let live = create("test", "live")
+    let removed = clear_finished("")
+    assert(removed == 1, "one finished job went")
+    assert(!visible_to(&done, ""), "the finished one is gone")
+    assert(visible_to(&live, ""), "the running one stayed")
+}
+
+#[test]
+fn a_scoped_job_is_invisible_outside_its_root() {
+    reset_for_test()
+    let id = create_scoped("test", "scoped", Vec::new(), "/tmp")
+    assert(visible_to(&id, "/tmp"), "its own root sees it")
+    assert(!visible_to(&id, "/elsewhere"), "another root does not")
+    let listed = list_visible("/elsewhere")
+    assert(listed.is_empty(), "and it is not listed there")
+}
+
+#[test]
+fn each_history_key_is_read() {
+    let cases: [(&str, &str); 19] = [
+        ("{\"id\":\"a\"}", "a|||0|finished|none|0|0|0|false|"),
+        (
+            "{\"id\":\"a\",\"kind\":\"move\",\"title\":\"t\",\"filepaths\":[\"x\",1,\"y\"],\"state\":\"running\",\"exitcode\":3,\"emitted\":7,\"created\":1,\"updated\":2,\"scope\":\"/s\"}",
+            "a|move|t|2|cancelled|3|7|1|2|true|/s",
+        ),
+        ("{\"id\":\"a\",\"state\":\"cancelled\"}", "a|||0|cancelled|none|0|0|0|true|"),
+        ("{\"id\":\"a\",\"state\":\"finished\"}", "a|||0|finished|none|0|0|0|false|"),
+        ("{\"id\":\"a\",\"state\":\"other\"}", "a|||0|finished|none|0|0|0|false|"),
+        ("{\"id\":\"a\",\"state\":5}", "a|||0|finished|none|0|0|0|false|"),
+        ("{\"id\":\"a\",\"state\":null}", "a|||0|finished|none|0|0|0|false|"),
+        ("{\"id\":\"\"}", "skipped"),
+        ("{\"id\":5}", "skipped"),
+        ("{\"id\":null}", "skipped"),
+        ("{}", "skipped"),
+        (
+            "{\"id\":\"a\",\"kind\":5,\"title\":null,\"scope\":[]}",
+            "a|||0|finished|none|0|0|0|false|",
+        ),
+        ("{\"id\":\"a\",\"filepaths\":\"x\"}", "a|||0|finished|none|0|0|0|false|"),
+        ("{\"id\":\"a\",\"exitcode\":\"1\"}", "a|||0|finished|none|0|0|0|false|"),
+        ("{\"id\":\"a\",\"exitcode\":null}", "a|||0|finished|none|0|0|0|false|"),
+        (
+            "{\"id\":\"a\",\"exitcode\":-2,\"created\":-5,\"updated\":\"x\"}",
+            "a|||0|finished|-2|0|-5|0|false|",
+        ),
+        (
+            "{\"id\":\"a\",\"emitted\":-1,\"created\":18446744073709551615}",
+            "a|||0|finished|none|18446744073709551615|0|0|false|",
+        ),
+        ("{\"id\":\"a\",\"emitted\":2.0,\"updated\":1.5}", "a|||0|finished|none|0|0|0|false|"),
+        ("[1]", "skipped"),
+    ]
+    for case in &cases {
+        let entry = json::from_str::<json::Value>(case.0).unwrap()
+        let got = match job_of(&entry) {
+            Some(job) => {
+                let exit = match job.exitcode {
+                    Some(code) => code.to_string()
+                    None => "none".to_string()
+                }
+                format(
+                    "{}|{}|{}|{}|{}|{exit}|{}|{}|{}|{}|{}",
+                    job.id,
+                    job.kind,
+                    job.title,
+                    job.filepaths.len(),
+                    job.state.as_str(),
+                    job.emitted,
+                    job.created,
+                    job.updated,
+                    job.cancelled.load(),
+                    job.scope,
+                )
+            }
+            None => "skipped".to_string()
+        }
+        assert_eq(got.as_str(), case.1)
+    }
+}
+
+#[test]
+fn a_job_is_written_with_or_without_its_log() {
+    let mut log = VecDeque::new()
+    log.push_back("{\"t\":\"i\"}".to_string())
+    let job = Job {
+        id: "a\"b".to_string(),
+        kind: "move".to_string(),
+        title: "Moving".to_string(),
+        filepaths: vec!["/x".to_string(), "/y".to_string()],
+        state: JobState::Finished,
+        exitcode: Some(0),
+        log,
+        emitted: 9,
+        created: 1,
+        updated: 2,
+        cancelled: Arc::new(AtomicBool::new(false)),
+        scope: "/s".to_string(),
+        live: None,
+    }
+    assert_eq(
+        json::to_string(&job_json(&job, true)).as_str(),
+        "{\"id\":\"a\\\"b\",\"kind\":\"move\",\"title\":\"Moving\",\"filepaths\":[\"/x\",\"/y\"],\"state\":\"finished\",\"exitcode\":0,\"created\":1,\"updated\":2,\"emitted\":9,\"log\":[\"{\\\"t\\\":\\\"i\\\"}\"]}",
+    )
+    assert_eq(
+        json::to_string(&job_json(&job, false)).as_str(),
+        "{\"id\":\"a\\\"b\",\"kind\":\"move\",\"title\":\"Moving\",\"filepaths\":[\"/x\",\"/y\"],\"state\":\"finished\",\"exitcode\":0,\"created\":1,\"updated\":2,\"emitted\":9,\"log\":[]}",
+    )
+    let mut running = job
+    running.state = JobState::Running
+    running.exitcode = None
+    running.filepaths = Vec::new()
+    assert_eq(
+        json::to_string(&history_json(&running)).as_str(),
+        "{\"id\":\"a\\\"b\",\"kind\":\"move\",\"title\":\"Moving\",\"filepaths\":[],\"state\":\"running\",\"exitcode\":null,\"created\":1,\"updated\":2,\"emitted\":9,\"log\":[],\"scope\":\"/s\"}",
+    )
+}

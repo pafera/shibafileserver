@@ -1,0 +1,55 @@
+{
+  "fixture": "listing",
+  "config": {"writepassword": "w"},
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/search",
+      "json": {"foldername": "/", "searchterm": "x", "recent": 1, "filters": {"minsize": 1}},
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/search",
+      "json": {"foldername": "/", "searchterm": "", "filters": {"filetype": "spreadsheet"}},
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/search",
+      "json": {"foldername": "", "searchterm": "x"},
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/search",
+      "json": {"foldername": "/nope", "searchterm": "x"},
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/search",
+      "json": {"foldername": "/a.txt", "searchterm": "x"},
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/search",
+      "json": {"foldername": "/", "searchterm": "x", "semantic": 1},
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/search",
+      "json": {"foldername": "/", "searchterm": "", "filters": {"minsize": 9, "maxsize": 1}},
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/search",
+      "json": {"filepath": "/nope.txt"},
+      "compare": ["status", "json"]
+    }
+  ]
+}

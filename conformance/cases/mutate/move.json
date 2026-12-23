@@ -1,0 +1,41 @@
+{
+  "fixture": "listing",
+  "config": {"writepassword": "w"},
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/move",
+      "json": {"todir": "/b", "files": ["/a.txt"]},
+      "compare": ["status", "body"]
+    },
+    {"fs": "/b/a.txt", "compare": ["exists", "content"]},
+    {"fs": "/a.txt", "compare": ["exists"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/move",
+      "json": {"todir": "/b", "files": ["/b/a.txt"], "copy": 1},
+      "compare": ["status", "body"]
+    },
+    {"fs": "/b/a.txt", "compare": ["exists", "content"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/move",
+      "json": {"todir": "/b", "files": ["/b/c.jpg"]},
+      "compare": ["status", "body"]
+    },
+    {"fs": "/b/c.jpg", "compare": ["exists"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/move",
+      "json": {"todir": "/nope", "files": ["/b/a.txt"]},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/move",
+      "json": {"todir": "/b", "files": []},
+      "compare": ["status", "body"]
+    }
+  ]
+}

@@ -1,0 +1,49 @@
+{
+  "fixture": "basic",
+  "config": {"readpassword": "r"},
+  "normalize": [
+    ["127\\.0\\.0\\.1:[0-9]+", "127.0.0.1:PORT"],
+    ["[0-9a-f]+\\.[0-9a-f]{32}", "TOKEN"],
+    ["\"expires\":[0-9]+", "\"expires\":0"]
+  ],
+  "steps": [
+    {"login": "r", "compare": ["status", "json"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/downloadlink",
+      "json": {"filepath": "/a.txt"},
+      "capture": {"name": "link", "pattern": "\"url\":\"https?://[^/\"]*(/[^\"]*\\?dl=[^\"]+)\""},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "GET",
+      "path": "{{link}}",
+      "anonymous": true,
+      "compare": ["status", "body", "headers:Content-Disposition"]
+    },
+    {
+      "method": "GET",
+      "path": "/a.txt",
+      "anonymous": true,
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/downloadlink",
+      "json": {"filepath": "/nope.txt"},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/downloadlink",
+      "json": {"filepath": "/b"},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/downloadlink",
+      "json": {"filepath": "/a.txt", "bogus": 1},
+      "compare": ["status", "body"]
+    }
+  ]
+}

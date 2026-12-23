@@ -1,0 +1,492 @@
+//! The external generators behind `/_thumbnailer`.
+//!
+//! Every spawn here is bounded three ways, and each bound exists because of a
+//! specific failure:
+//!
+//! * a **deadline**, because a truncated or adversarial media file used to wedge
+//!   a thread for the remaining life of the process;
+//! * **`magick` resource ceilings**, because ImageMagick allocates for the image
+//!   it is TOLD it is decoding, so a 64 000 × 64 000 PNG is a few hundred
+//!   kilobytes on disk and sixteen gigabytes decoded;
+//! * a **restrictive `policy.xml`**, because the forced input decoder can be
+//!   forgotten by a future call site and the library should refuse anyway.
+use std::process::Command
+use std::sync::OnceLock
+use std::time::Duration
+
+use pkg::media::classify
+use pkg::media::office
+use pkg::media::tools
+use pkg::sys::fs
+use pkg::sys::proc
+use pkg::util::log
+
+/// Wall-clock ceiling for a single external thumbnail generator.
+///
+/// 30 s is generous for a 256×256 still.
+pub const GENERATOR_TIMEOUT: Duration = Duration::from_secs(30)
+
+/// How much of a generator's own chatter is kept. It is discarded; the cap
+/// exists so a chatty failure cannot cost memory.
+const GENERATOR_OUTPUT_CAP: usize = 64 * 1024
+
+/// The two suffixes a generated thumbnail can carry. Both are in
+/// [`pkg::media::thumbcache::THUMB_SUFFIXES`], which is what keeps the cleanup
+/// sweep and the byte budget managing them either way.
+pub const WEBP_SUFFIX: &str = ".webp"
+
+pub const JPEG_SUFFIX: &str = ".jpg"
+
+/// Resource ceilings prepended to every `magick` invocation.
+///
+/// `-limit area` is the one that matters: past it ImageMagick pages to disk
+/// instead of allocating. `-limit memory` and `-limit map` bound what it takes
+/// before that, and `-limit time` stops a decode that is merely slow. The values
+/// are deliberately generous — the point is to make the failure "this thumbnail
+/// did not render" rather than "the server was killed by the OOM reaper".
+///
+/// Ceilings must precede the input filename on the command line; ImageMagick
+/// applies options in the order it reads them.
+pub const MAGICK_LIMITS: [&'static str; 12] = [
+    "-limit", "memory", "256MiB", "-limit", "map", "512MiB", "-limit", "area", "128MP", "-limit",
+    "time", "60",
+]
+
+/// A restrictive ImageMagick `policy.xml`, defence in depth behind the forced
+/// input decoder.
+///
+/// The decoder prefix already stops a sniffed coder switch; this refuses the
+/// dangerous coders at the library even if a call site ever forgets the prefix.
+/// `delegate rights=none` cuts off Ghostscript, `dcraw`, the URL/SHOW fetchers
+/// and every other external helper; the coder list names the interpreters and
+/// vector/markup formats that follow references written inside a file; `path @*`
+/// blocks indirect file-of-filenames reads. Raster and raw coders are
+/// deliberately absent from the deny list, so ordinary photos and camera raws
+/// still decode.
+pub const MAGICK_POLICY_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<policymap>\n  <policy domain=\"delegate\" rights=\"none\" pattern=\"*\" />\n  <policy domain=\"coder\" rights=\"none\" pattern=\"{PS,PS2,PS3,EPS,EPS2,EPS3,EPSF,EPSI,EPI,EPT,EPT2,EPT3,PDF,PDFA,EPDF,AI,XPS,PCL,SVG,SVGZ,MSVG,RSVG,MVG,MSL,TEXT,TXT,URL,HTTP,HTTPS,FTP,LABEL,CAPTION,PANGO,SHOW,WIN,X,DOT,GV,EPHEMERAL,INLINE,WMF,WMZ,DJVU,HTML,MPEG,SCREENSHOT,CLIPBOARD}\" />\n  <policy domain=\"path\" rights=\"none\" pattern=\"@*\" />\n</policymap>\n"
+
+/// The private directory holding the generated [`MAGICK_POLICY_XML`], pointed at
+/// by `MAGICK_CONFIGURE_PATH`, or `None` if it could not be created — in which
+/// case the forced decoder and [`MAGICK_LIMITS`] still stand and only this last
+/// layer is absent.
+pub fn magick_configure_path() -> Option<String> {
+    static DIR: OnceLock<Option<String>> = OnceLock::new()
+    let found = DIR.get_or_init(make_magick_dir)
+    match found {
+        Some(value) => Some(value.clone())
+        None => None
+    }
+}
+
+fn make_magick_dir() -> Option<String> {
+    let dir = format(
+        "{}/sfs-magick-{}-{}",
+        fs::temp_dir(),
+        std::process::id(),
+        pkg::sys::time::now_ns(),
+    )
+    if let Err(_) = fs::mkdir(&dir, 0o700) {
+        return None
+    }
+    if let Err(_) = fs::write_file(
+        &format("{dir}/policy.xml"),
+        MAGICK_POLICY_XML.as_bytes(),
+        0o600,
+    ) {
+        return None
+    }
+    Some(dir)
+}
+
+/// Runs one external generator to completion under [`GENERATOR_TIMEOUT`],
+/// killing it if the deadline passes.
+///
+/// Every `magick` spawn gets its ceilings and its private policy here rather than
+/// at each call site, so a new one cannot be added without them.
+pub fn run_generator(program: &str, args: &[&str]) -> Result<(), String> {
+    let mut command = Command::new(program)
+    if program == "magick" {
+        command.args(&MAGICK_LIMITS)
+        if let Some(dir) = magick_configure_path() {
+            let _set = command.env("MAGICK_CONFIGURE_PATH", &dir)
+        }
+    }
+    command.args(args)
+    command.process_group(0)
+    let output = match proc::run_capture(&mut command, GENERATOR_TIMEOUT, GENERATOR_OUTPUT_CAP) {
+        Ok(found) => found
+        Err(why) => {
+            return match why.kind() {
+                // "No such file or directory" for a *thumbnail* reads as a
+                // missing photo, not a missing thumbnailer, which is exactly the
+                // confusion this distinguishes. Recorded as well as reported:
+                // nothing surfaces a thumbnail failure to the user, so the
+                // registry is how the browse page says why the gallery is empty.
+                std::io::ErrorKind::NotFound => {
+                    tools::note_missing(program)
+                    Err(tools::describe_missing(program))
+                }
+                _ => Err(format("could not use {program}: {why}"))
+            }
+        }
+    }
+    if output.timed_out {
+        return Err(
+            format(
+                "{program} exceeded the {}s thumbnail deadline and was killed",
+                GENERATOR_TIMEOUT.as_secs(),
+            ),
+        )
+    }
+    Ok(())
+}
+
+/// Largest intermediate a piped renderer may hand back.
+///
+/// One page at 72 DPI is well under a megabyte; sixteen is room for a
+/// poster-sized page and nowhere near enough to matter.
+pub const MAX_PIPED_OUTPUT_BYTES: usize = 16 * 1024 * 1024
+
+/// How much of a PDF is fed to the renderer.
+///
+/// A thumbnail is the FIRST page, and a first page does not need the other four
+/// hundred. A PDF whose first page happens to live past this point simply gets no
+/// thumbnail, which is the same outcome as not having poppler installed.
+pub const MAX_PDF_PREFIX_BYTES: usize = 24 * 1024 * 1024
+
+/// Runs a generator that reads its input on **stdin** and writes its output on
+/// **stdout**, and puts the result at `outpath`.
+///
+/// This is the "sandboxed renderer" half of PDF thumbnails, and the sandbox is
+/// the argument list rather than a container: a renderer given the bytes on a
+/// pipe has no document path for a relative external-stream reference to resolve
+/// against, no output path to be steered into, and its working directory is
+/// inherited rather than the file's. That leaves an absolute reference, which is
+/// why the renderer matters too: `pdftoppm` is poppler's rasteriser, it does not
+/// execute embedded JavaScript, and it does not fetch remote resources.
+pub fn run_piped_generator(
+    program: &str,
+    args: &[&str],
+    input: Vec<u8>,
+    outpath: &str,
+    maxoutput: usize,
+) -> Result<(), String> {
+    let produced = match proc::run_piped(program, args, input, GENERATOR_TIMEOUT, maxoutput) {
+        Ok(found) => found
+        Err(why) => {
+            return match why.kind() {
+                std::io::ErrorKind::NotFound => {
+                    tools::note_missing(program)
+                    Err(tools::describe_missing(program))
+                }
+                _ => Err(format("could not use {program}: {why}"))
+            }
+        }
+    }
+    let bytes = produced.ok_or_else(
+        fn() {
+            format(
+                "{program} exceeded the {}s thumbnail deadline and was killed",
+                GENERATOR_TIMEOUT.as_secs(),
+            )
+        },
+    )?
+    if bytes.is_empty() {
+        return Err(format("{program} produced no image"))
+    }
+    if bytes.len() > maxoutput {
+        return Err(
+            format(
+                "{program} produced {} bytes, past the {maxoutput}-byte thumbnail ceiling",
+                bytes.len(),
+            ),
+        )
+    }
+    match fs::write_file(outpath, &bytes, 0o600) {
+        Ok(_) => Ok(())
+        Err(why) => Err(format("could not write {outpath}: {why}"))
+    }
+}
+
+/// How much of a file's head is examined to identify its format.
+const SNIFF_BYTES: usize = 512
+
+/// Reads the first [`SNIFF_BYTES`] of a file, for format detection.
+///
+/// A short read is not an error — a file smaller than the window yields whatever
+/// it holds.
+pub fn read_file_head(path: &str) -> Vec<u8> {
+    fs::read_prefix(path, SNIFF_BYTES).unwrap_or_default()
+}
+
+/// Deletes a thumbnail file if it exists but is empty.
+///
+/// Several generators open the output path before they discover the source has no
+/// usable frame, and leave the empty file behind on exit. Caching that empty file
+/// would serve it forever as a broken-image icon.
+pub fn drop_empty_thumb(thumbpath: &str) {
+    let Ok(meta) = fs::stat(thumbpath) else {
+        return
+    }
+    if meta.is_file() && meta.len() == 0 {
+        let _ = fs::unlink(thumbpath)
+    }
+}
+
+/// ImageMagick, for an allowlisted image; answers the path actually produced.
+pub fn image_thumb(
+    fullpath: &str,
+    extension: &str,
+    thumbpath: &str,
+    thumbsuffix: &str,
+) -> Option<String> {
+    // The extension says this is not a format ImageMagick delegates to an
+    // external interpreter — but ImageMagick picks its input coder by sniffing
+    // the CONTENT, so an SVG saved as `holiday.png` would still reach rsvg. The
+    // input coder is chosen from the magic bytes (an allowlist) and forced on the
+    // command line, so a PostScript or SVG body named `holiday.png` neither
+    // passes the allowlist nor reaches its delegate.
+    let head = read_file_head(fullpath)
+    let Some(decoder) = classify::magick_input_decoder(extension, &head) else {
+        log::write_line(
+            &format("[thumbnail] refusing {fullpath}: contents are not an allowlisted image format"),
+        )
+        return None
+    }
+    // The `[0]` suffix selects the first frame, so an animated GIF or a
+    // multi-page TIFF yields one still rather than a numbered sequence.
+    let sourcefile = format("{decoder}:{fullpath}[0]")
+    // `-auto-orient` applies the EXIF orientation tag before anything else:
+    // phone cameras record the orientation as metadata and leave the sensor data
+    // as-is, so without it every portrait photo came out sideways. It must
+    // precede `-thumbnail`, because rotating after the downscale rotates a
+    // 256×256 square. It also clears the tag it consumed, so the browser cannot
+    // apply the rotation a second time.
+    if let Err(why) = run_generator(
+        "magick",
+        &[
+            &sourcefile,
+            "-auto-orient",
+            "-thumbnail",
+            "256x256^",
+            "-gravity",
+            "center",
+            "-extent",
+            "256x256",
+            thumbpath,
+        ],
+    ) {
+        log::write_line(&format("!!! {why}"))
+    }
+    drop_empty_thumb(thumbpath)
+    if fs::exists(thumbpath) {
+        return Some(thumbpath.to_string())
+    }
+    // WebP is a delegate in some ImageMagick builds, and a build without it fails
+    // on the output format rather than on the input — so the tile would silently
+    // never appear on exactly the minimal installs this server targets. One retry
+    // as JPEG turns that into a slightly larger thumbnail instead of a missing
+    // one.
+    if thumbsuffix != WEBP_SUFFIX {
+        return None
+    }
+    let stem = thumbpath.strip_suffix(WEBP_SUFFIX)?
+    let fallback = format("{stem}{JPEG_SUFFIX}")
+    log::write_line(
+        &format(
+            "[thumbnail] WebP output failed for {fullpath}; retrying as JPEG. Set thumbnailformat=jpg to skip this attempt.",
+        ),
+    )
+    if let Err(why) = run_generator(
+        "magick",
+        &[
+            &sourcefile,
+            "-auto-orient",
+            "-thumbnail",
+            "256x256^",
+            "-gravity",
+            "center",
+            "-extent",
+            "256x256",
+            &fallback,
+        ],
+    ) {
+        log::write_line(&format("!!! {why}"))
+    }
+    drop_empty_thumb(&fallback)
+    if fs::exists(&fallback) {
+        return Some(fallback)
+    }
+    None
+}
+
+/// `pdftoppm` over a pipe, for a real PDF.
+pub fn pdf_thumb(fullpath: &str, thumbpath: &str) -> bool {
+    // PDF, deliberately NOT through ImageMagick: `pdf` is in the delegated set
+    // and stays there, because handing a PDF to `magick` reaches Ghostscript.
+    // The magic bytes are checked as well as the extension, and in the opposite
+    // direction from the image branch: there the question is "is this secretly a
+    // delegated format", here it is "is this really a PDF".
+    let head = read_file_head(fullpath)
+    if !starts_with(&head, b"%PDF") {
+        log::write_line(
+            &format("[thumbnail] refusing {fullpath}: named .pdf but does not begin with %PDF"),
+        )
+        return false
+    }
+    let bytes = match fs::read_prefix(fullpath, MAX_PDF_PREFIX_BYTES) {
+        Ok(found) => found
+        Err(why) => {
+            log::write_line(&format("!!! could not read {fullpath}: {why}"))
+            return false
+        }
+    }
+    rasterise_pdf(&bytes, thumbpath)
+}
+
+/// Page one of `bytes` as a JPEG at `thumbpath`, through `pdftoppm`'s pipe.
+pub fn rasterise_pdf(bytes: &[u8], thumbpath: &str) -> bool {
+    let produced = run_piped_generator(
+        "pdftoppm",
+        &[
+            // First page only, as a single image, at a resolution that lands
+            // close to the 256px tile without rendering a poster. `-` for the
+            // input and no output prefix at all: pdftoppm writes to stdout when
+            // neither is given a path, and that is the whole sandbox.
+            "-f",
+            "1",
+            "-l",
+            "1",
+            "-singlefile",
+            "-jpeg",
+            "-r",
+            "40",
+            "-",
+        ],
+        bytes.to_vec(),
+        thumbpath,
+        MAX_PIPED_OUTPUT_BYTES,
+    )
+    if let Err(why) = produced {
+        log::write_line(&format("!!! {why}"))
+    }
+    drop_empty_thumb(thumbpath)
+    fs::exists(thumbpath)
+}
+
+/// `ffmpegthumbnailer`, then `ffmpeg` as a last resort.
+pub fn video_thumb(fullpath: &str, thumbpath: &str) -> bool {
+    // A playlist posing as video would be followed to other files.
+    if classify::is_ffmpeg_script(fullpath) {
+        return false
+    }
+    // ffmpegthumbnailer is preferred: it seeks to a percentage and picks a
+    // representative frame.
+    if let Err(why) = run_generator(
+        "ffmpegthumbnailer",
+        &["-i", fullpath, "-s256", "-t20%", "-o", thumbpath],
+    ) {
+        log::write_line(&format("!!! {why}"))
+    }
+    // ffmpegthumbnailer exits nonzero (and leaves an empty `-o` file) for
+    // audio-only WebM/MP4/MKV, so an empty output is treated like a missing one.
+    drop_empty_thumb(thumbpath)
+    if !fs::exists(thumbpath) {
+        if let Err(why) = run_generator(
+            "ffmpeg",
+            &[
+                "-protocol_whitelist",
+                "file",
+                "-i",
+                fullpath,
+                "-vf",
+                "thumbnail,scale=512:-1",
+                "-frames:v",
+                "1",
+                thumbpath,
+            ],
+        ) {
+            log::write_line(&format("!!! {why}"))
+        }
+        drop_empty_thumb(thumbpath)
+    }
+    fs::exists(thumbpath)
+}
+
+/// An office document: convert to PDF, then rasterise like a PDF.
+pub fn office_thumb(fullpath: &str, extension: &str, pdfpath: &str, thumbpath: &str) -> bool {
+    match office::ensure_office_pdf(fullpath, extension, pdfpath) {
+        Ok(_) => {
+            match fs::read_prefix(pdfpath, MAX_PDF_PREFIX_BYTES) {
+                Ok(bytes) => {
+                    return rasterise_pdf(&bytes, thumbpath)
+                }
+                Err(why) => log::write_line(
+                    &format("!!! could not read converted PDF {pdfpath}: {why}"),
+                )
+            }
+        }
+        Err(why) => log::write_line(&format("!!! [docpreview] {}", why.message))
+    }
+    drop_empty_thumb(thumbpath)
+    false
+}
+
+/// Whether `bytes` starts with `want`.
+fn starts_with(bytes: &[u8], want: &[u8]) -> bool {
+    if bytes.len() < want.len() {
+        return false
+    }
+    for (index, &item) in want.iter().enumerate() {
+        if bytes[index] != item {
+            return false
+        }
+    }
+    true
+}
+
+#[test]
+fn the_policy_denies_delegates_and_dangerous_coders() {
+    assert(
+        MAGICK_POLICY_XML.contains("domain=\"delegate\" rights=\"none\" pattern=\"*\""),
+        "every delegate is cut off",
+    )
+    let denied = ["PS", "EPS", "PDF", "XPS", "SVG", "MVG", "MSL", "TEXT", "URL"]
+    for &item in &denied {
+        assert(MAGICK_POLICY_XML.contains(item), &format("the {item} coder must be denied"))
+    }
+    assert(
+        MAGICK_POLICY_XML.contains("domain=\"path\" rights=\"none\" pattern=\"@*\""),
+        "indirect file-of-filenames reads are blocked",
+    )
+    let kept = ["PNG", "JPEG", "WEBP", "TIFF", "CR2", "DNG", "NEF"]
+    for &item in &kept {
+        assert(
+            !MAGICK_POLICY_XML.contains(format("{item},").as_str()) &&
+                !MAGICK_POLICY_XML.contains(format(",{item}").as_str()),
+            &format("the {item} coder must keep working"),
+        )
+    }
+    match magick_configure_path() {
+        Some(dir) => assert(
+            fs::exists(&format("{dir}/policy.xml")),
+            "the policy directory materialises",
+        )
+        None => assert(false, "the policy directory should be creatable")
+    }
+}
+
+#[test]
+fn the_limits_precede_the_input() {
+    assert(MAGICK_LIMITS[0] == "-limit", "the ceilings come first")
+    assert(MAGICK_LIMITS.len() % 3 == 0, "each limit is a flag, a name and a value")
+}
+
+#[test]
+fn a_generator_that_does_not_exist_is_recorded_as_missing() {
+    let why = match run_generator("sfs-no-such-generator", &["x"]) {
+        Ok(_) => "".to_string()
+        Err(found) => found
+    }
+    assert(why.contains("sfs-no-such-generator"), "the message names the program")
+}

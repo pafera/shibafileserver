@@ -1,0 +1,16 @@
+[
+  {"status": 200},
+  {"status": 200},
+  {"body": "{\"code\":\"not-found\",\"errors\":[\"Not found\"]}", "status": 404},
+  {"status": 200},
+  {"status": 200},
+  {"content": null, "exists": false},
+  {"status": 200},
+  {"listing": ["a.txt", "dir", "pic.png"]},
+  {"content": "hello\n"},
+  {"content": "world\n"},
+  {"content": {"length": 71, "sha256": "4da34e4a384ab6dd083b26ade175684af3dc13966ed0bca9526cf821193e3ba1"}},
+  {"status": 200},
+  {"exists": false},
+  {"exists": false}
+]

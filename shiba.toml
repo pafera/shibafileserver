@@ -1,0 +1,26 @@
+[package]
+name = "shibafileserver"
+version = "0.1.1"
+edition = "2026"
+license = "GPL-3.0-or-later"
+description = "A web file server: browse, search, edit and share a folder from any browser"
+shibac = ">=0.2.2"
+
+[dependencies]
+argon2 = "0.1"
+digest = "0.1"
+exif = "0.1"
+flate = "0.1"
+http = "0.3"
+mime = "0.1"
+natsort = "0.1"
+regex = "0.1"
+tls = "0.1"
+
+[profile.release]
+panic = "abort"
+# LLVM, never a silent Cranelift release: that one is ~25% slower under load.
+backend = "llvm"
+
+[[bin]]
+name = "pfs"

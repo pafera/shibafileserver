@@ -1,0 +1,125 @@
+//! The HTML escaping and entity decoding the page shell and the thumbnail
+//! URL need.
+//!
+//! Decoding covers the five basic named entities and numeric ones, not the
+//! whole HTML5 table.
+/// Escape `text` for an HTML attribute or a text node.
+pub fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len())
+    for character in text.chars() {
+        match character {
+            '&' => {
+                out.push_str("&amp;")
+            }
+            '<' => {
+                out.push_str("&lt;")
+            }
+            '>' => {
+                out.push_str("&gt;")
+            }
+            '"' => {
+                out.push_str("&quot;")
+            }
+            '\'' => {
+                out.push_str("&#x27;")
+            }
+            _ => {
+                out.push(character)
+            }
+        }
+    }
+    out
+}
+
+/// What one entity decodes to and how many bytes of the input it took.
+struct Entity {
+    text: String
+    length: usize
+}
+
+/// Replace the five named entities and `&#NN;`/`&#xNN;` with their characters.
+/// An `&` that starts nothing recognisable stays a `&`.
+pub fn decode_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len())
+    let mut rest = text
+    loop {
+        let Some(at) = rest.find("&") else {
+            out.push_str(rest)
+            return out
+        }
+        out.push_str(rest.slice_range(0, at))
+        let tail = rest.slice_from(at)
+        match entity_at(tail) {
+            Some(found) => {
+                out.push_str(&found.text)
+                rest = tail.slice_from(found.length)
+            }
+            None => {
+                out.push('&')
+                rest = tail.slice_from(1)
+            }
+        }
+    }
+}
+
+/// The entity `tail` starts with, or `None` when it starts with none.
+fn entity_at(tail: &str) -> Option<Entity> {
+    let end = tail.find(";")?
+    if end < 2 || end > 10 {
+        return None
+    }
+    let body = tail.slice_range(1, end)
+    let length = end + 1
+    let named = match body {
+        "amp" => "&"
+        "lt" => "<"
+        "gt" => ">"
+        "quot" => "\""
+        "apos" => "'"
+        _ => ""
+    }
+    if !named.is_empty() {
+        return Some(
+            Entity {
+                text: named.to_string(),
+                length,
+            },
+        )
+    }
+    let digits = body.strip_prefix("#")?
+    let value = match digits.strip_prefix("x") {
+        Some(hex) => parse_number(hex, 16)
+        None => match digits.strip_prefix("X") {
+            Some(hex) => parse_number(hex, 16)
+            None => parse_number(digits, 10)
+        }
+    }
+    let Some(code) = value else {
+        return None
+    }
+    let character = char::from_u32(code)?
+    let mut decoded = String::new()
+    decoded.push(character)
+    Some(
+        Entity {
+            text: decoded,
+            length,
+        },
+    )
+}
+
+/// `text` in base `radix`, or `None` when a character is not a digit of it.
+fn parse_number(text: &str, radix: u32) -> Option<u32> {
+    if text.is_empty() {
+        return None
+    }
+    let mut value: u32 = 0
+    for character in text.chars() {
+        let digit = character.to_digit(radix)?
+        value = value * radix + digit
+        if value > 1114111 {
+            return None
+        }
+    }
+    Some(value)
+}

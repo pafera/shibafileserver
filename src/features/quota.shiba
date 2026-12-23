@@ -1,0 +1,496 @@
+//! The caller's storage quota: `GET /_fileapi/quota`, and the 507 an upload
+//! gets when it would exceed one.
+//!
+//! A quota belongs to a *scoped account's root*, not to the server: an account
+//! whose scope is `/` has no boundary to measure, so a `quotabytes` on it is
+//! ignored (once, with a line in the log) rather than quietly applied to the
+//! whole tree. Several accounts may share one root, and the smallest limit wins
+//! — that is the one any of them would hit first.
+//!
+//! The used count comes from a walk, so it is cached and re-measured at most
+//! once per [`REVERIFY_AFTER`] seconds, or at once after this server changed
+//! the tree ([`note_tree_changed`]). A stale count is a *lower* bound, which
+//! fails in the safe direction: a write may be admitted a little past the limit
+//! rather than refused while there is room.
+use std::json
+use std::sync::Mutex
+use std::sync::atomic::AtomicBool
+use std::sync::atomic::AtomicU64
+
+use pkg::auth::users
+use pkg::features::page
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::fsops::upload
+use pkg::fsops::walk
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::sys::time
+use pkg::util::log
+
+/// How long a measured count is trusted before it is walked again.
+const REVERIFY_AFTER: i64 = 600
+
+/// How many entries one measuring walk may visit.
+const WALK_ENTRIES: usize = 200_000
+
+/// How long one measuring walk may run.
+const WALK_SECONDS: u64 = 10
+
+/// A staging file idle this long stops counting against the quota.
+///
+/// An abandoned transfer otherwise occupies its allowance for as long as the
+/// sweep takes to delete it (a day), and a client that retried would be refused
+/// for space it is no longer using.
+const PART_QUOTA_GRACE: i64 = 3600
+
+/// The code and status a refused write answers with.
+pub const QUOTA_EXCEEDED: &'static str = "quota-exceeded"
+
+const STORAGE_FULL_STATUS: u16 = 507
+
+// ---------------------------------------------------------------------------
+// Which roots are quota'd
+// ---------------------------------------------------------------------------
+/// One quota'd root.
+pub struct QuotaRoot {
+    pub root: String
+    pub limit: u64
+}
+
+/// Every quota'd root in the live config, smallest limit first per root.
+pub fn quota_roots(document: &json::Value, serverroot: &str) -> Vec<QuotaRoot> {
+    let mut roots: Vec<QuotaRoot> = Vec::new()
+    let accounts = users::load(document, serverroot)
+    let globalroot = resolve::display_root(serverroot)
+    for account in &accounts {
+        if account.quotabytes <= 0 {
+            continue
+        }
+        // A quota is a boundary; `/` has none. Applying one here would cap the
+        // whole server under the name of one account.
+        let scope = account.root.trim_matches('/')
+        if scope.is_empty() {
+            warn_unscoped_once(&account.name)
+            continue
+        }
+        let joined = resolve::join(&globalroot, scope)
+        let Some(root) = resolve::canonical_root(&joined) else {
+            continue
+        }
+        let limit = u64::saturating_from(account.quotabytes)
+        let mut placed = false
+        for index in 0..roots.len() {
+            if roots[index].root.as_str() == root.as_str() {
+                if limit < roots[index].limit {
+                    roots[index].limit = limit
+                }
+                placed = true
+                break
+            }
+        }
+        if !placed {
+            roots.push(
+                QuotaRoot {
+                    root,
+                    limit,
+                },
+            )
+        }
+    }
+    roots
+}
+
+static WARNED: AtomicBool = AtomicBool::new(false)
+
+fn warn_unscoped_once(name: &str) {
+    if WARNED.swap(true) {
+        return
+    }
+    log::write_line(
+        &format(
+            "[quota] ignoring quotabytes on unscoped account {name} — a quota applies to a scoped root",
+        ),
+    )
+}
+
+/// The quota'd roots `servedroot` lies under.
+fn roots_containing(document: &json::Value, serverroot: &str, servedroot: &str) -> Vec<QuotaRoot> {
+    let roots = quota_roots(document, serverroot)
+    if roots.is_empty() {
+        return roots
+    }
+    let canonical = resolve::canonical_root(servedroot).unwrap_or_else(
+        fn() { servedroot.to_string() },
+    )
+    let mut inside: Vec<QuotaRoot> = Vec::new()
+    for root in roots {
+        if resolve::under(&canonical, &root.root) {
+            inside.push(root)
+        }
+    }
+    inside
+}
+
+// ---------------------------------------------------------------------------
+// Measuring
+// ---------------------------------------------------------------------------
+/// True when `entry` counts against the quota.
+fn counts_toward_quota(entry: &walk::WalkEntry, now: i64) -> bool {
+    if !entry.is_file {
+        return false
+    }
+    if !entry.name.ends_with(upload::PART_SUFFIX) {
+        return true
+    }
+    let idle = now - entry.modified
+    idle < PART_QUOTA_GRACE
+}
+
+/// Bytes under `root`, and whether the walk finished inside its budget.
+pub fn tree_size(root: &str, now: i64) -> (u64, bool) {
+    let mut options = walk::WalkOptions::new(true, Audience::Served)
+    options.max_seconds = WALK_SECONDS
+    options.max_entries = WALK_ENTRIES
+    let mut walker = walk::Walker::new(root, options)
+    let mut bytes: u64 = 0
+    loop {
+        let Some(entry) = walker.next() else {
+            break
+        }
+        if counts_toward_quota(&entry, now) {
+            bytes = bytes.saturating_add(entry.size)
+        }
+    }
+    (bytes, !walker.truncated())
+}
+
+/// One root's measured count.
+struct Usage {
+    root: String
+    bytes: u64
+    partial: bool
+    measured: i64
+    generation: u64
+}
+
+static CACHE: Mutex<Vec<Usage>> = Mutex::new(Vec::new())
+
+static GENERATION: AtomicU64 = AtomicU64::new(0)
+
+/// Says that this server changed the tree, so no cached count can be trusted.
+///
+/// Called from the upload path after a body is published: a client that uploads
+/// 10 MB and immediately asks how much room is left must not be told the number
+/// from before its own write.
+pub fn note_tree_changed() {
+    let _ = GENERATION.fetch_add(1)
+}
+
+fn generation() -> u64 {
+    GENERATION.load()
+}
+
+/// The cached count for `root`, walking only when it is not fresh.
+fn measured(root: &str, now: i64) -> Usage {
+    let wanted = generation()
+    {
+        let mut cache = CACHE.lock()
+        for index in 0..cache.len() {
+            let entry = &(*cache)[index]
+            if entry.root == root && entry.generation == wanted &&
+                now - entry.measured < REVERIFY_AFTER {
+                return Usage {
+                    root: entry.root.clone(),
+                    bytes: entry.bytes,
+                    partial: entry.partial,
+                    measured: entry.measured,
+                    generation: entry.generation,
+                }
+            }
+        }
+    }
+    // Measured outside the lock: a walk takes seconds, and holding the lock
+    // across it would serialize every quota question on the server.
+    let (bytes, complete) = tree_size(root, now)
+    let fresh = Usage {
+        root: root.to_string(),
+        bytes,
+        partial: !complete,
+        measured: now,
+        generation: wanted,
+    }
+    {
+        let mut cache = CACHE.lock()
+        let mut placed = false
+        for index in 0..cache.len() {
+            if (*cache)[index].root == root {
+                (*cache)[index] = Usage {
+                    root: fresh.root.clone(),
+                    bytes: fresh.bytes,
+                    partial: fresh.partial,
+                    measured: fresh.measured,
+                    generation: fresh.generation,
+                }
+                placed = true
+                break
+            }
+        }
+        if !placed {
+            cache.push(
+                Usage {
+                    root: fresh.root.clone(),
+                    bytes: fresh.bytes,
+                    partial: fresh.partial,
+                    measured: fresh.measured,
+                    generation: fresh.generation,
+                },
+            )
+        }
+    }
+    fresh
+}
+
+/// Forgets every cached count. For a test that must not see another's numbers.
+pub fn reset_for_test() {
+    CACHE.lock().clear()
+    GENERATION.store(0)
+}
+
+// ---------------------------------------------------------------------------
+// Answers
+// ---------------------------------------------------------------------------
+/// `{"used","limit","partial"}` for the tightest quota over `servedroot`, or
+/// `None` when no quota applies.
+pub fn usage_for(
+    document: &json::Value,
+    serverroot: &str,
+    servedroot: &str,
+) -> Option<json::Value> {
+    let roots = roots_containing(document, serverroot, servedroot)
+    if roots.is_empty() {
+        return None
+    }
+    let now = time::now_unix()
+    // The root with the least headroom is the one that decides: a file in two
+    // nested quota'd roots is refused by whichever runs out first.
+    let mut chosen: Option<(QuotaRoot, Usage)> = None
+    for root in roots {
+        let used = measured(&root.root, now)
+        let headroom = root.limit.saturating_sub(used.bytes)
+        let better = match &chosen {
+            Some(current) => {
+                headroom < current.0.limit.saturating_sub(current.1.bytes)
+            }
+            None => true
+        }
+        if better {
+            chosen = Some((root, used))
+        }
+    }
+    match chosen {
+        Some(found) => {
+            let answer = json!({
+                "used": found.1.bytes,
+                "limit": found.0.limit,
+                "partial": found.1.partial,
+            })
+            Some(answer)
+        }
+        None => None
+    }
+}
+
+/// `GET /_fileapi/quota` — the caller's own numbers, for the footer.
+pub fn quota_usage(context: &Context, request: &mut Request) -> Response {
+    if !page::may_read(context, request) {
+        return Response::error("permission-denied", "Please log in first")
+    }
+    let config = context.config()
+    let servedroot = page::served_root(context, request)
+    let mut answer = json::Object::new()
+    match usage_for(&config.document, &config.serverroot, &servedroot) {
+        Some(found) => answer.insert("quota", found)
+        None => answer.insert("quota", json::Value::Null)
+    }
+    Response::json(200, &json::Value::object(answer))
+}
+
+/// Refuses `incoming` more bytes under `dest`, if the quota over `dest` cannot
+/// take them.
+///
+/// `None` means "there is room". Checked before a body is read wherever the
+/// client declared a length, because a 507 after ten gigabytes have been
+/// transferred is a 507 that wasted ten gigabytes.
+pub fn admission(
+    context: &Context,
+    request: &Request,
+    dest: &str,
+    incoming: u64,
+) -> Option<Response> {
+    let config = context.config()
+    let serverroot = config.serverroot.as_str()
+    let servedroot = page::served_root(context, request)
+    let roots = roots_containing(&config.document, serverroot, dest)
+    if roots.is_empty() {
+        return None
+    }
+    let now = time::now_unix()
+    let mut refusal: Option<Response> = None
+    for root in roots {
+        let used = measured(&root.root, now)
+        if used.bytes.saturating_add(incoming) <= root.limit {
+            continue
+        }
+        let free = root.limit.saturating_sub(used.bytes)
+        refusal = Some(
+            Response::error_with_status(
+                STORAGE_FULL_STATUS,
+                QUOTA_EXCEEDED,
+                &format(
+                    "Upload rejected: it needs {incoming} bytes and {free} are free of this account's {} byte quota",
+                    root.limit,
+                ),
+            ),
+        )
+        break
+    }
+    // `servedroot` is read for its own sake only: an unscoped account has no
+    // quota root, and `roots` is empty exactly then.
+    let _ = servedroot
+    refusal
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+fn scratch(tag: &str) -> String {
+    let base = format("{}", std::fs::TempDir::with_prefix(&format("sfs-{tag}-")).unwrap().keep())
+    resolve::display_root(&base)
+}
+
+fn document_with(name: &str, scope: &str, quotabytes: i64) -> json::Value {
+    json!({
+        "users": [
+            {
+                "name": name,
+                // `users::load` skips an account with no secret, so a test document needs
+                // one for the account to exist at all.
+                "password": "secret",
+                "root": scope,
+                "level": "write",
+                "quotabytes": quotabytes,
+            },
+        ],
+    })
+}
+
+#[test]
+fn a_quota_root_is_the_accounts_own_scope() {
+    let root = scratch("quota-roots")
+    let _ = pkg::sys::fs::mkdir_all(&format("{root}/alice"))
+    let document = document_with("alice", "/alice", 1000)
+    let roots = quota_roots(&document, &root)
+    assert(roots.len() == 1, "one quota'd root")
+    assert(roots[0].limit == 1000, "the limit")
+    assert(roots[0].root.ends_with("/alice"), "the scope directory")
+}
+
+#[test]
+fn an_unscoped_account_has_no_quota_root() {
+    let root = scratch("quota-unscoped")
+    let document = document_with("admin", "/", 1000)
+    let roots = quota_roots(&document, &root)
+    assert(roots.is_empty(), "`/` is not a boundary to measure")
+}
+
+#[test]
+fn the_smallest_limit_wins_when_two_accounts_share_a_root() {
+    let root = scratch("quota-shared")
+    let _ = pkg::sys::fs::mkdir_all(&format("{root}/shared"))
+    let mut users_list: Vec<json::Value> = Vec::new()
+    for pair in [("a", 900), ("b", 400)] {
+        let user = json!({
+            "name": pair.0,
+            "password": "secret",
+            "root": "/shared",
+            "level": "write",
+            "quotabytes": pair.1,
+        })
+        users_list.push(user)
+    }
+    let document = json!({"users": users_list})
+    let roots = quota_roots(&document, &root)
+    assert(roots.len() == 1, "one root")
+    assert(roots[0].limit == 400, "the smaller of the two")
+}
+
+#[test]
+fn tree_size_counts_files_and_reports_a_complete_walk() {
+    let root = scratch("quota-size")
+    let _ = pkg::sys::fs::mkdir_all(&format("{root}/sub"))
+    assert(pkg::sys::fs::write_file(&format("{root}/a"), b"12345", 420).is_ok(), "a")
+    assert(pkg::sys::fs::write_file(&format("{root}/sub/b"), b"123", 420).is_ok(), "b")
+    let (bytes, complete) = tree_size(&root, time::now_unix())
+    assert(bytes == 8, "five plus three")
+    assert(complete, "the walk finished")
+}
+
+#[test]
+fn an_idle_staging_file_stops_counting() {
+    let root = scratch("quota-part")
+    let name = format("stale{}", upload::PART_SUFFIX)
+    let path = format("{root}/{name}")
+    assert(pkg::sys::fs::write_file(&path, b"1234", 420).is_ok(), "a part")
+    let now = time::now_unix()
+    // Fresh: it is an upload in progress, and it occupies space.
+    let (bytes, _) = tree_size(&root, now)
+    assert(bytes == 4, "a live staging file counts")
+    // Long abandoned: the space is already gone, and refusing a retry for it
+    // would be refusing for bytes nobody is using.
+    let (idle, _) = tree_size(&root, now + PART_QUOTA_GRACE + 1)
+    assert(idle == 0, "an idle staging file does not")
+}
+
+#[test]
+fn usage_for_names_the_tightest_root_over_the_caller() {
+    reset_for_test()
+    let root = scratch("quota-usage")
+    let _ = pkg::sys::fs::mkdir_all(&format("{root}/alice"))
+    assert(pkg::sys::fs::write_file(&format("{root}/alice/a"), b"123", 420).is_ok(), "a file")
+    let document = document_with("alice", "/alice", 1000)
+    let served = format("{root}/alice")
+    let Some(usage) = usage_for(&document, &root, &served) else {
+        assert(false, "the caller is inside a quota'd root")
+        return
+    }
+    assert(
+        match usage.get("used") {
+            Some(found) => match found.as_i64() {
+                Some(number) => number == 3
+                None => false
+            }
+            None => false
+        },
+        "the three bytes on disk",
+    )
+    assert(
+        match usage.get("limit") {
+            Some(found) => match found.as_i64() {
+                Some(number) => number == 1000
+                None => false
+            }
+            None => false
+        },
+        "the configured limit",
+    )
+}
+
+#[test]
+fn an_unquoted_root_answers_none() {
+    reset_for_test()
+    let root = scratch("quota-none")
+    let document = document_with("admin", "/", 1000)
+    assert(usage_for(&document, &root, &root).is_none(), "no quota")
+}

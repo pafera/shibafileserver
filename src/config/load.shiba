@@ -1,0 +1,989 @@
+//! Configuration: the built-in defaults, `shibafileserver.cfg`, the command
+//! line, the plaintext-credential migration, and the snapshot handlers read.
+//!
+//! The order is defaults, then the file, then argv, then migration. A file that
+//! exists and does not load is a refusal, not a fallback — a server that
+//! silently started with no passwords because one key had the wrong type is the
+//! failure this order exists to prevent.
+use std::env
+use std::fs
+use std::json
+use std::sync::{Arc, RwLock}
+
+use pkg::config::flags
+use pkg::config::keys
+use pkg::config::keys::Kind
+use pkg::config::paths
+use pkg::crypto::argon2
+use pkg::sys::rand
+use pkg::util::log
+
+/// What handlers read. Rebuilt on reload, so it holds no borrowed text.
+#[derive(Clone)]
+pub struct StaticConfig {
+    pub port: u16
+    pub ip: String
+    pub hostname: String
+    pub serverroot: String
+    pub basepath: String
+    pub thumbdir: String
+    pub readpassword: String
+    pub writepassword: String
+    pub adminpassword: String
+    pub shellpassword: String
+    /// The feature bitfield (`config::flags`).
+    pub flags: i64
+    pub passwordepoch: i64
+    pub sessionmaxagehours: i64
+    pub trashretentiondays: i64
+    pub keepversions: i64
+    /// 128 lowercase hex chars, the key every session cookie is signed with.
+    pub sessionkey: String
+    pub logformat: String
+    pub cors_origin: String
+    pub allowed_commands: Vec<String>
+    /// The file's document, for the keys that have no field here.
+    pub document: json::Value
+    /// What the command line said, kept apart from what the file says.
+    pub cli_overlay: json::Value
+    pub cli_flags: i64
+}
+
+impl StaticConfig {
+    /// Whether any credential exists at all: a shared password, a named
+    /// account, or an API token.
+    pub fn is_secured(&self) -> bool {
+        if !self.readpassword.is_empty() || !self.writepassword.is_empty() ||
+            !self.adminpassword.is_empty() ||
+            !self.shellpassword.is_empty() {
+            return true
+        }
+        list_len(&self.document, "users") > 0 || list_len(&self.document, "tokens") > 0
+    }
+    /// Whether a password at any tier is set.
+    pub fn has_password(&self) -> bool {
+        !self.readpassword.is_empty() || !self.writepassword.is_empty() ||
+            !self.adminpassword.is_empty() ||
+            !self.shellpassword.is_empty()
+    }
+    /// Whether a credential that reaches WRITE exists, which is what the page
+    /// offers the upload form and the first-run panel on.
+    ///
+    /// A READ password is deliberately not one: it can list a folder and must
+    /// not be told how to install the server's own tools.
+    pub fn write_credential_exists(&self) -> bool {
+        if !self.writepassword.is_empty() || !self.adminpassword.is_empty() ||
+            !self.shellpassword.is_empty() {
+            return true
+        }
+        self.entry_reaches_write("users") || self.entry_reaches_write("tokens")
+    }
+    /// Whether any entry of `table` names a level at or above WRITE.
+    fn entry_reaches_write(&self, table: &str) -> bool {
+        let Some(value) = self.document.get(table) else {
+            return false
+        }
+        let Some(items) = value.as_array() else {
+            return false
+        }
+        for entry in items {
+            let level = match entry.get("level") {
+                Some(value) => {
+                    value.as_str().unwrap_or("read")
+                }
+                None => "read"
+            }
+            if level == "write" || level == "admin" || level == "shell" {
+                return true
+            }
+        }
+        false
+    }
+    /// A text key from the snapshot's document, or `fallback`.
+    pub fn text(&self, key: &str, fallback: &str) -> String {
+        text_of(&self.document, key, fallback)
+    }
+    /// A numeric key from the snapshot's document, or `fallback`.
+    pub fn number(&self, key: &str, fallback: i64) -> i64 {
+        number_of(&self.document, key, fallback)
+    }
+    /// A snapshot with nothing configured, for a test that only needs a
+    /// context to dispatch a route through.
+    pub fn bare(serverroot: &str) -> StaticConfig {
+        StaticConfig {
+            port: 9999,
+            ip: "127.0.0.1",
+            hostname: "test",
+            serverroot: serverroot.to_string(),
+            basepath: String::new(),
+            thumbdir: String::new(),
+            readpassword: String::new(),
+            writepassword: String::new(),
+            adminpassword: String::new(),
+            shellpassword: String::new(),
+            flags: 0,
+            passwordepoch: 0,
+            sessionmaxagehours: 24,
+            trashretentiondays: 30,
+            keepversions: 10,
+            sessionkey: String::new(),
+            logformat: "text",
+            cors_origin: String::new(),
+            allowed_commands: Vec::new(),
+            document: json!({}),
+            cli_overlay: json!({}),
+            cli_flags: 0,
+        }
+    }
+}
+
+/// The result of a load: the snapshot, and why it could not be used when it
+/// could not.
+pub struct Outcome {
+    pub config: StaticConfig
+    /// Set when the server must refuse to bind: unparsable config, a
+    /// wrong-typed known key, an explicit `ip` that would expose the home
+    /// directory.
+    pub failure: Option<String>
+}
+
+/// `get_config`'s working values: defaults, then the file, then argv.
+struct Draft {
+    document: json::Value
+    port: u16
+    ip: String
+    hostname: String
+    serverroot: String
+    basepath: String
+    thumbdir: String
+    readpassword: String
+    writepassword: String
+    adminpassword: String
+    shellpassword: String
+    flags: i64
+    cli_flags: i64
+    passwordepoch: i64
+    sessionmaxagehours: i64
+    trashretentiondays: i64
+    keepversions: i64
+    logformat: String
+    cors_origin: String
+    allowed_commands: Vec<String>
+    cli_overlay: json::Object
+    extras: json::Object
+    failure: Option<String>
+    root_defaulted: bool
+    ip_explicit: bool
+    file_names_ip: bool
+}
+
+/// `$HOME`, else `$USERPROFILE`, else the working directory.
+pub fn resolve_home_dir() -> String {
+    if let Ok(home) = env::var("HOME") {
+        if !home.is_empty() {
+            return home
+        }
+    }
+    if let Ok(home) = env::var("USERPROFILE") {
+        if !home.is_empty() {
+            return home
+        }
+    }
+    log::write_line(
+        "Neither HOME nor USERPROFILE is set — falling back to the current directory. Pass serverroot=<path> to choose what is served.",
+    )
+    match env::current_dir() {
+        Ok(path) => path.to_string_lossy()
+        Err(_) => "."
+    }
+}
+
+/// `termux`, `osx` or `linux`, guessed from the home path.
+pub fn system_type(home: &str) -> &'static str {
+    if home.contains("termux") {
+        return "termux"
+    }
+    if home.contains("/Users") {
+        return "osx"
+    }
+    "linux"
+}
+
+fn default_hostname() -> String {
+    env::hostname().unwrap_or("shibafileserver")
+}
+
+fn defaults() -> Draft {
+    let thumbdir = paths::join(&paths::config_dir(), "thumbnails")
+    Draft {
+        document: json!({}),
+        port: 9999,
+        ip: "0.0.0.0",
+        hostname: default_hostname(),
+        serverroot: String::new(),
+        basepath: String::new(),
+        thumbdir,
+        readpassword: String::new(),
+        writepassword: String::new(),
+        adminpassword: String::new(),
+        shellpassword: String::new(),
+        flags: 0,
+        cli_flags: 0,
+        passwordepoch: 0,
+        sessionmaxagehours: 24,
+        trashretentiondays: 30,
+        keepversions: 10,
+        logformat: "text",
+        cors_origin: String::new(),
+        allowed_commands: Vec::new(),
+        cli_overlay: json::Object::new(),
+        extras: json::Object::new(),
+        failure: None,
+        root_defaulted: true,
+        ip_explicit: false,
+        file_names_ip: false,
+    }
+}
+
+/// A string key from the document, or `fallback`.
+fn text_of(document: &json::Value, key: &str, fallback: &str) -> String {
+    match document.get(key) {
+        Some(value) => {
+            match value.as_str() {
+                Some(found) => found.to_string()
+                None => fallback.to_string()
+            }
+        }
+        None => fallback.to_string()
+    }
+}
+
+/// A number key from the document, or `fallback`. A numeric string is taken
+/// too.
+fn number_of(document: &json::Value, key: &str, fallback: i64) -> i64 {
+    match document.get(key) {
+        Some(value) => {
+            match value.as_i64() {
+                Some(found) => found
+                None => {
+                    match value.as_str() {
+                        Some(text) => {
+                            text.parse::<i64>().unwrap_or_else(fn(_) { fallback })
+                        }
+                        None => fallback
+                    }
+                }
+            }
+        }
+        None => fallback
+    }
+}
+
+/// A string-array key from the document.
+fn list_of(document: &json::Value, key: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    if let Some(value) = document.get(key) {
+        if let Some(items) = value.as_array() {
+            for item in items {
+                if let Some(text) = item.as_str() {
+                    out.push(text.to_string())
+                }
+            }
+        }
+    }
+    out
+}
+
+fn list_len(document: &json::Value, key: &str) -> usize {
+    match document.get(key) {
+        Some(value) => {
+            match value.as_array() {
+                Some(items) => items.len()
+                None => 0
+            }
+        }
+        None => 0
+    }
+}
+
+/// 1..=65535, else `fallback`.
+fn clamp_port(value: i64, fallback: u16) -> u16 {
+    if value < 1 || value > 65535 {
+        return fallback
+    }
+    value as u16
+}
+
+/// Warns on unknown keys; a wrong-typed known key refuses to bind.
+fn check_config_keys(document: &json::Value, draft: &mut Draft) {
+    if let Some(why) = wrong_typed_keys(document) {
+        draft.failure = Some(why)
+    }
+}
+
+/// The reason a document's known keys have the wrong types, if any.
+///
+/// Split out from the draft so a test can drive the check directly: this is
+/// the rule that refuses to start rather than serving an unconfigured tree.
+pub fn wrong_typed_keys(document: &json::Value) -> Option<String> {
+    let object = document.as_object()?
+    let mut bad: Vec<String> = Vec::new()
+    for (key, value) in object.iter() {
+        let kind = keys::kind_of(key)
+        match kind {
+            None => {
+                if flags::bit_of(key).is_none() {
+                    log::write_line(
+                        &format(
+                            "Unknown key \"{key}\" in the configuration file is ignored — misspelled?",
+                        ),
+                    )
+                }
+            }
+            Some(found) => {
+                if value.is_null() {
+                    continue
+                }
+                let ok = match found {
+                    Kind::Text => value.is_string()
+                    Kind::Number => {
+                        value.is_number() || numeric_text(value)
+                    }
+                    Kind::List => value.is_array()
+                    Kind::FileOnly => true
+                }
+                if !ok {
+                    let want = match found {
+                        Kind::Text => "a string"
+                        Kind::Number => "a number"
+                        _ => "an array"
+                    }
+                    bad.push(format("\"{key}\" must be {want}"))
+                }
+            }
+        }
+    }
+    if bad.is_empty() {
+        return None
+    }
+    bad.sort()
+    let mut joined = String::new()
+    for (index, item) in bad.iter().enumerate() {
+        if index > 0 {
+            joined.push_str("; ")
+        }
+        joined.push_str(item)
+    }
+    Some(format("{} has wrong-typed keys: {joined}", paths::main_config_path()))
+}
+
+fn numeric_text(value: &json::Value) -> bool {
+    match value.as_str() {
+        Some(text) => {
+            match text.parse::<i64>() {
+                Ok(_) => true
+                Err(_) => false
+            }
+        }
+        None => false
+    }
+}
+
+/// Overlays `shibafileserver.cfg`, recording a load failure.
+fn apply_config_file(draft: &mut Draft, configpath: &str) {
+    let text = match fs::read_to_string(configpath) {
+        Ok(found) => found
+        Err(why) => {
+            // No config file is a genuine first run and keeps the defaults.
+            if why.kind() != &std::io::ErrorKind::NotFound {
+                log::write_line(&format("Could not open the configuration file: {}", why.message()))
+            }
+            return
+        }
+    }
+    let parsed = match json::parse(&text) {
+        Ok(found) => found
+        Err(why) => {
+            log::write_line(&format("Could not open the configuration file: {}", why.message()))
+            draft.failure = Some(format("{configpath} is not valid JSON: {}", why.message()))
+            return
+        }
+    }
+    if !parsed.is_object() {
+        let found = match parsed {
+            json::Value::Array(_) => "an array"
+            json::Value::String(_) => "a string"
+            json::Value::Null => "null"
+            _ => "a scalar"
+        }
+        log::write_line(
+            &format(
+                "Ignoring {configpath}: the root of the config must be a JSON object, not {found}",
+            ),
+        )
+        draft.failure = Some(format("the root of {configpath} must be a JSON object, not {found}"))
+        return
+    }
+    check_config_keys(&parsed, draft)
+    draft.document = parsed
+    draft.serverroot = text_of(&draft.document, "serverroot", "")
+    draft.root_defaulted = draft.serverroot.is_empty()
+    // Empty means the default.
+    let thumbdir = text_of(&draft.document, "thumbdir", "")
+    if !thumbdir.is_empty() {
+        draft.thumbdir = thumbdir
+    }
+    draft.hostname = text_of(&draft.document, "hostname", &draft.hostname)
+    // Empty means the default too: `"ip": ""` would otherwise bind ":<port>",
+    // which every platform rejects as an invalid address.
+    let ip = text_of(&draft.document, "ip", "")
+    draft.file_names_ip = !ip.is_empty()
+    if draft.file_names_ip {
+        draft.ip = ip
+    }
+    draft.port = clamp_port(number_of(&draft.document, "port", 9999), 9999)
+    draft.basepath = text_of(&draft.document, "basepath", "")
+    draft.logformat = text_of(&draft.document, "logformat", "text")
+    draft.cors_origin = text_of(&draft.document, "cors_origin", "")
+    draft.allowed_commands = list_of(&draft.document, "allowed_commands")
+    draft.readpassword = text_of(&draft.document, "readpassword", "")
+    draft.writepassword = text_of(&draft.document, "writepassword", "")
+    draft.shellpassword = text_of(&draft.document, "shellpassword", "")
+    draft.adminpassword = text_of(&draft.document, "adminpassword", "")
+    draft.passwordepoch = number_of(&draft.document, "passwordepoch", 0)
+    draft.sessionmaxagehours = number_of(&draft.document, "sessionmaxagehours", 24)
+    draft.trashretentiondays = number_of(&draft.document, "trashretentiondays", 30)
+    draft.keepversions = number_of(&draft.document, "keepversions", 10)
+    draft.flags |= flags::aggregate(&draft.document)
+}
+
+/// Applies one command-line argument: a `key=value` or a bare flag.
+fn apply_cli_arg(draft: &mut Draft, arg: &str) {
+    match arg.find('=') {
+        Some(at) => {
+            // Split on the FIRST '=': the value may legitimately contain one,
+            // and `writepassword=a=b` used to set the password to "a".
+            let key = &arg[..at]
+            let value = &arg[at + 1..]
+            apply_cli_value(draft, key, value)
+        }
+        None => {
+            if let Some(bit) = flags::bit_of(arg) {
+                draft.flags |= bit
+                draft.cli_flags |= bit
+            }
+        }
+    }
+}
+
+/// The explicit `key=value` arms: parse, clamp or read the value.
+fn apply_cli_value(draft: &mut Draft, key: &str, value: &str) {
+    match key {
+        "hostname" => {
+            draft.hostname = value.to_string()
+            record(draft, key, value.to_json())
+        }
+        "serverroot" => {
+            draft.serverroot = value.to_string()
+            draft.root_defaulted = false
+            record(draft, key, value.to_json())
+        }
+        "thumbdir" => {
+            draft.thumbdir = value.to_string()
+            record(draft, key, value.to_json())
+        }
+        "ip" => {
+            draft.ip = value.to_string()
+            draft.ip_explicit = true
+            record(draft, key, value.to_json())
+        }
+        "port" => {
+            match value.parse::<u16>() {
+                Ok(port) => {
+                    if port != 0 {
+                        draft.port = port
+                        record(draft, key, json::Value::int(port as i64))
+                    } else {
+                        reject_port(draft, value)
+                    }
+                }
+                Err(_) => reject_port(draft, value)
+            }
+        }
+        "readpassword" => {
+            draft.readpassword = value.to_string()
+            record(draft, key, value.to_json())
+        }
+        "writepassword" => {
+            draft.writepassword = value.to_string()
+            record(draft, key, value.to_json())
+        }
+        "shellpassword" => {
+            draft.shellpassword = value.to_string()
+            record(draft, key, value.to_json())
+        }
+        "adminpassword" => {
+            draft.adminpassword = value.to_string()
+            record(draft, key, value.to_json())
+        }
+        "readpasswordfile" => {
+            if let Some(found) = read_password_file(value) {
+                draft.readpassword = found.clone()
+                record(draft, "readpassword", json::Value::String(found))
+            }
+        }
+        "writepasswordfile" => {
+            if let Some(found) = read_password_file(value) {
+                draft.writepassword = found.clone()
+                record(draft, "writepassword", json::Value::String(found))
+            }
+        }
+        "shellpasswordfile" => {
+            if let Some(found) = read_password_file(value) {
+                draft.shellpassword = found.clone()
+                record(draft, "shellpassword", json::Value::String(found))
+            }
+        }
+        "adminpasswordfile" => {
+            if let Some(found) = read_password_file(value) {
+                draft.adminpassword = found.clone()
+                record(draft, "adminpassword", json::Value::String(found))
+            }
+        }
+        "trashretentiondays" => {
+            match value.parse::<i64>() {
+                Ok(days) => {
+                    draft.trashretentiondays = days
+                    record(draft, key, days.to_json())
+                }
+                Err(_) => log::write_line(
+                    &format(
+                        "Could not parse trashretentiondays=\"{value}\" — using {} instead",
+                        draft.trashretentiondays,
+                    ),
+                )
+            }
+        }
+        "keepversions" => {
+            match value.parse::<i64>() {
+                Ok(count) => {
+                    draft.keepversions = count
+                    record(draft, key, count.to_json())
+                }
+                Err(_) => log::write_line(
+                    &format(
+                        "Could not parse keepversions=\"{value}\" — using {} instead",
+                        draft.keepversions,
+                    ),
+                )
+            }
+        }
+        _ => apply_cli_other(draft, key, value)
+    }
+}
+
+fn reject_port(draft: &mut Draft, value: &str) {
+    log::write_line(&format("Invalid port=\"{value}\" (need 1..=65535)"))
+    draft.failure = Some(format("invalid port=\"{value}\""))
+}
+
+fn record(draft: &mut Draft, key: &str, value: json::Value) {
+    let _ = draft.cli_overlay.insert(key.to_string(), value)
+}
+
+/// Reads a password from a file, trimming only its line ending: leading and
+/// trailing spaces in a password are significant.
+fn read_password_file(path: &str) -> Option<String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Some(trim_line_endings(&text))
+        Err(why) => {
+            log::write_line(&format("Could not read the password file {path}: {}", why.message()))
+            None
+        }
+    }
+}
+
+fn trim_line_endings(text: &str) -> String {
+    text.trim_end_matches(&['\n', '\r']).to_string()
+}
+
+/// Everything the explicit arms above do not name.
+fn apply_cli_other(draft: &mut Draft, key: &str, value: &str) {
+    match keys::kind_of(key) {
+        Some(Kind::FileOnly) => {
+            log::write_line(
+                &format(
+                    "Ignoring {key}= on the command line: {key} is read from the configuration file only",
+                ),
+            )
+        }
+        Some(kind) => {
+            match keys::parse_cli_value(kind, value) {
+                Some(parsed) => {
+                    draft.extras.insert(key.to_string(), parsed.clone())
+                    record(draft, key, parsed)
+                }
+                None => {
+                    log::write_line(&format("Ignoring {key}=\"{value}\": {key} takes a number"))
+                }
+            }
+        }
+        // Resolved before this loop runs, by `config::paths`.
+        None => {
+            if key == "config" {
+                return
+            }
+            match flags::bit_of(key) {
+                Some(bit) => {
+                    // The flags are presence-only, so `disabledelete=false` was
+                    // neither the flag nor a config key — it did nothing at all.
+                    let truthy = is_truthy_word(value)
+                    if truthy {
+                        log::write_line(
+                            &format(
+                                "{key} is a switch, not a setting — turning it ON. Write it bare, as `{key}`, to say the same thing.",
+                            ),
+                        )
+                        draft.flags |= bit
+                        draft.cli_flags |= bit
+                    } else {
+                        log::write_line(
+                            &format(
+                                "Ignoring {key}={value} — {key} is a switch that is off unless it is named, and it cannot be turned off this way.",
+                            ),
+                        )
+                    }
+                }
+                None => {
+                    log::write_line(
+                        &format(
+                            "Ignoring unrecognized command-line argument {key}={value} — check the spelling against the flag and key tables",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+}
+
+fn is_truthy_word(value: &str) -> bool {
+    let lowered = value.to_lowercase()
+    lowered == "1" || lowered == "true" || lowered == "yes" || lowered == "on"
+}
+
+/// Hashes plaintext credentials at rest.
+///
+/// A password supplied only via CLI/env sits in memory as plaintext for the
+/// life of the process; the on-disk ones are rewritten once, atomically, so a
+/// crash mid-migration cannot leave an empty credential store.
+fn migrate_passwords(draft: &mut Draft, configpath: &str) {
+    // In-memory: a CLI password is never written, but must not sit in memory
+    // as plaintext either.
+    draft.readpassword = hash_if_plaintext(&draft.readpassword)
+    draft.writepassword = hash_if_plaintext(&draft.writepassword)
+    draft.adminpassword = hash_if_plaintext(&draft.adminpassword)
+    draft.shellpassword = hash_if_plaintext(&draft.shellpassword)
+    let Ok(text) = fs::read_to_string(configpath) else {
+        return
+    }
+    let Ok(document) = json::parse(&text) else {
+        return
+    }
+    let json::Value::Object(mut object) = document else {
+        return
+    }
+    let mut changed = false
+    let mut names: Vec<&'static str> = Vec::new()
+    names.push("readpassword")
+    names.push("writepassword")
+    names.push("adminpassword")
+    names.push("shellpassword")
+    for &name in &names {
+        let Some(value) = object.get(name) else {
+            continue
+        }
+        let current = match value.as_str() {
+            Some(found) => found.to_string()
+            None => String::new()
+        }
+        if current.is_empty() || argon2::is_hashed(&current) {
+            continue
+        }
+        match argon2::hash_password(&current) {
+            Some(hashed) => {
+                object.insert(name.to_string(), json::Value::String(hashed))
+                changed = true
+                log::write_line(&format("Migrated the plaintext password for {name}"))
+            }
+            None => log::write_line(&format("Could not hash the plaintext password for {name}"))
+        }
+    }
+    if migrate_entries(&mut object, "users", "password") {
+        changed = true
+    }
+    if migrate_entries(&mut object, "tokens", "token") {
+        changed = true
+    }
+    if !changed {
+        return
+    }
+    let document = json::Value::Object(object)
+    let payload = json::to_string_pretty(&document)
+    if let Err(why) = paths::write_atomic(configpath, payload.as_bytes()) {
+        log::write_line(
+            &format("Could not write migrated passwords to {configpath}: {}", why.message()),
+        )
+    }
+}
+
+/// Hashes the plaintext secret in each entry of `table`, returning whether
+/// anything changed. Both tables are visited on every pass, deliberately: a
+/// short circuit would leave bearer credentials in plaintext on exactly the
+/// installs that use both.
+fn migrate_entries(object: &mut json::Object, table: &str, field: &str) -> bool {
+    let Some(value) = object.get(table) else {
+        return false
+    }
+    let Some(found) = value.as_array() else {
+        return false
+    }
+    let items = found.clone()
+    let mut changed = false
+    let mut rebuilt: Vec<json::Value> = Vec::new()
+    for entry in items {
+        let mut item = entry
+        if let json::Value::Object(entry_object) = &mut item {
+            let current = match entry_object.get(field) {
+                Some(value) => {
+                    match value.as_str() {
+                        Some(found) => found.to_string()
+                        None => String::new()
+                    }
+                }
+                None => String::new()
+            }
+            if !current.is_empty() && !argon2::is_hashed(&current) {
+                if let Some(hashed) = argon2::hash_password(&current) {
+                    entry_object.insert(field.to_string(), json::Value::String(hashed))
+                    changed = true
+                }
+            }
+        }
+        rebuilt.push(item)
+    }
+    object.insert(table.to_string(), json::Value::Array(rebuilt))
+    changed
+}
+
+fn hash_if_plaintext(value: &str) -> String {
+    if value.is_empty() || argon2::is_hashed(value) {
+        return value.to_string()
+    }
+    argon2::hash_password(value).unwrap_or_else(fn() { value.to_string() })
+}
+
+/// Expands a leading `~` and canonicalises what can be canonicalised.
+fn resolve_served_root(root: &str, home: &str) -> String {
+    let mut expanded = root.to_string()
+    if expanded == "~" {
+        expanded = home.to_string()
+    } else if expanded.starts_with("~/") {
+        expanded = paths::join(home, &expanded[2..])
+    }
+    match fs::canonicalize(expanded.as_str()) {
+        Ok(found) => found.to_string_lossy()
+        Err(_) => expanded
+    }
+}
+
+/// `serverroot` was not given, so the home directory is served. Without a
+/// credential on a wildcard bind that is an open `$HOME`: bind loopback
+/// instead, or refuse when `ip` was asked for explicitly.
+fn guard_defaulted_root(draft: &mut Draft) {
+    if !draft.root_defaulted {
+        return
+    }
+    log::write_line(
+        &format(
+            "!!! serverroot is not set: serving {} (the home directory). Set serverroot= to choose what is shared.",
+            draft.serverroot,
+        ),
+    )
+    if draft.is_secured_draft() {
+        return
+    }
+    if draft.ip != "0.0.0.0" && draft.ip != "::" && draft.ip != "[::]" {
+        return
+    }
+    if draft.ip_explicit || draft.file_names_ip {
+        draft.failure = Some(
+            format(
+                "ip={} would expose {} with no password. Set serverroot= or a password, or bind a loopback address",
+                draft.ip,
+                draft.serverroot,
+            ),
+        )
+        return
+    }
+    log::write_line(
+        &format(
+            "!!! No password and no serverroot: binding 127.0.0.1 only, so {} is not exposed to the network. Set serverroot= or a password to listen on {}.",
+            draft.serverroot,
+            draft.ip,
+        ),
+    )
+    draft.ip = "127.0.0.1"
+}
+
+impl Draft {
+    fn is_secured_draft(&self) -> bool {
+        if !self.readpassword.is_empty() || !self.writepassword.is_empty() ||
+            !self.adminpassword.is_empty() ||
+            !self.shellpassword.is_empty() {
+            return true
+        }
+        list_len(&self.document, "users") > 0 || list_len(&self.document, "tokens") > 0
+    }
+}
+
+/// Loads or creates the cookie-signing key. A key shorter than 128 hex
+/// characters is regenerated: it is the one value every session is
+/// authenticated with.
+fn load_or_create_sessionkey(document: json::Value, configpath: &str) -> (String, json::Value) {
+    let existing = match document.get("sessionkey") {
+        Some(value) => {
+            match value.as_str() {
+                Some(found) => found.to_string()
+                None => String::new()
+            }
+        }
+        None => String::new()
+    }
+    if existing.len() >= 128 {
+        return (existing, document)
+    }
+    let fresh = rand::hex_text(64)
+    let mut object = match document {
+        json::Value::Object(found) => found
+        _ => json::Object::new()
+    }
+    object.insert("sessionkey", json::Value::String(fresh.clone()))
+    let document = json::Value::Object(object)
+    let payload = json::to_string_pretty(&document)
+    match paths::write_atomic(configpath, payload.as_bytes()) {
+        Ok(_) => {
+            log::write_line("Generated a new session key (128 hex characters).")
+        }
+        Err(why) => log::write_line(
+            &format("Could not write the session key to {configpath}: {}", why.message()),
+        )
+    }
+    (fresh, document)
+}
+
+/// Builds the snapshot.
+fn finish(draft: Draft, home: &str) -> Outcome {
+    // The key is generated into the file's own document, so a `port=` or a
+    // `noopen` from the command line is never written back: the file records
+    // what the operator put there, not what this run resolved.
+    let configpath = paths::main_config_path()
+    let (sessionkey, _written) = load_or_create_sessionkey(draft.document.clone(), &configpath)
+    let mut object = match draft.document {
+        json::Value::Object(found) => found
+        _ => json::Object::new()
+    }
+    // Keys the command line set that the explicit arms above do not name.
+    // They join the snapshot — a handler reads one document — and stay in
+    // `cli_overlay` too, so a settings save can still tell where a value came
+    // from. Without this, `maxsearchseconds=100` on the command line parsed,
+    // validated and then did nothing at all.
+    for (key, value) in draft.extras.iter() {
+        object.insert(key.clone(), value.clone())
+    }
+    object.insert("serverroot", json::Value::String(draft.serverroot.clone()))
+    object.insert("ip", json::Value::String(draft.ip.clone()))
+    object.insert("port", json::Value::int(draft.port as i64))
+    object.insert("hostname", json::Value::String(draft.hostname.clone()))
+    object.insert("flags", draft.flags.to_json())
+    object.insert("systemtype", system_type(home).to_json())
+    let document = json::Value::Object(object)
+    let cli_overlay = json::Value::Object(draft.cli_overlay)
+    Outcome {
+        config: StaticConfig {
+            port: draft.port,
+            ip: draft.ip,
+            hostname: draft.hostname,
+            serverroot: draft.serverroot,
+            basepath: draft.basepath,
+            thumbdir: draft.thumbdir,
+            readpassword: draft.readpassword,
+            writepassword: draft.writepassword,
+            adminpassword: draft.adminpassword,
+            shellpassword: draft.shellpassword,
+            flags: draft.flags,
+            passwordepoch: draft.passwordepoch,
+            sessionmaxagehours: draft.sessionmaxagehours,
+            trashretentiondays: draft.trashretentiondays,
+            keepversions: draft.keepversions,
+            sessionkey,
+            logformat: draft.logformat,
+            cors_origin: draft.cors_origin,
+            allowed_commands: draft.allowed_commands,
+            document,
+            cli_overlay,
+            cli_flags: draft.cli_flags,
+        },
+        failure: draft.failure,
+    }
+}
+
+/// Loads the configuration: defaults, then the file, then argv, then the
+/// migration.
+pub fn load(args: &[String]) -> Outcome {
+    let home = resolve_home_dir()
+    let configpath = paths::main_config_path()
+    let mut draft = defaults()
+    apply_config_file(&mut draft, &configpath)
+    for arg in args {
+        apply_cli_arg(&mut draft, arg)
+    }
+    migrate_passwords(&mut draft, &configpath)
+    draft.root_defaulted = draft.serverroot.is_empty()
+    if draft.root_defaulted {
+        if home.contains("termux") {
+            draft.serverroot = "/storage/emulated/0"
+        } else {
+            draft.serverroot = home.clone()
+        }
+    }
+    draft.serverroot = resolve_served_root(&draft.serverroot, &home)
+    if draft.failure.is_none() {
+        guard_defaulted_root(&mut draft)
+    }
+    finish(draft, &home)
+}
+
+/// A configuration shared between the connection threads and a reload.
+pub fn shared(config: StaticConfig) -> Arc<RwLock<StaticConfig>> {
+    Arc::new(RwLock::new(config))
+}
+
+/// Rebuilds the snapshot from the file and the same command line.
+///
+/// Every CLI argument is replayed, which is what keeps a value that only ever
+/// existed as an argument (`serverroot=/data`, a password file) from being
+/// dropped by a settings save — and dropping a CLI-only write password would
+/// reopen the whole tree to anonymous callers.
+pub fn reload(shared: &Arc<RwLock<StaticConfig>>, args: &[String]) -> Option<String> {
+    let outcome = load(args)
+    let failure = outcome.failure.clone()
+    let mut guard = shared.write()
+    *guard = outcome.config
+    failure
+}
+
+#[test]
+fn a_password_file_loses_only_its_line_ending() {
+    assert_eq(trim_line_endings("secr\u{e9}t\u{e9}\r\n"), "secr\u{e9}t\u{e9}")
+    assert_eq(trim_line_endings(" spaced \n"), " spaced ")
+}

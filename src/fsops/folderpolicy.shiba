@@ -1,0 +1,557 @@
+//! `.shibapolicy`: a per-directory statement that a subtree is hidden from
+//! listings and resolution, or served read-only.
+//!
+//! Union down the chain, never override: a child may tighten what a parent
+//! closed but never re-open it, or hiding a folder would be undone by any
+//! policy that appeared inside it. The parse fails closed: a policy file that
+//! exists and cannot be understood means hidden AND read-only, because the file
+//! was written on purpose and every way of getting it slightly wrong used to
+//! serve exactly the directory somebody was trying to protect.
+use std::io
+use std::json
+use std::path::Path
+use std::sync::Mutex
+use std::time::{Duration, Instant}
+
+use pkg::fsops::reserved::{Audience}
+use pkg::fsops::{resolve, reserved}
+use pkg::sys::fs
+use pkg::util::error::SfsError
+use pkg::util::log
+
+/// The per-directory policy file.
+pub const POLICY_FILENAME: &str = ".shibapolicy"
+
+/// How many directories' policies are remembered.
+const POLICY_CACHE_LIMIT: usize = 512
+
+/// Entries [`subtree_protection`] visits before giving up.
+const SUBTREE_ENTRY_BUDGET: u64 = 2000000
+
+/// Wall-clock budget for one [`subtree_protection`] walk.
+const SUBTREE_TIME_BUDGET_SECS: u64 = 30
+
+/// What a `.shibapolicy` file can say.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FolderPolicy {
+    /// Omit this subtree from listings and refuse to resolve into it.
+    pub hidden: bool
+    /// Serve this subtree but refuse every mutation inside it.
+    pub readonly: bool
+}
+
+impl FolderPolicy {
+    /// The policy that restricts nothing.
+    pub fn open() -> FolderPolicy {
+        FolderPolicy {
+            hidden: false,
+            readonly: false,
+        }
+    }
+    /// Combines a parent's policy with a child's: union, never override.
+    pub fn merge(&self, child: FolderPolicy) -> FolderPolicy {
+        FolderPolicy {
+            hidden: self.hidden || child.hidden,
+            readonly: self.readonly || child.readonly,
+        }
+    }
+    /// True when this policy restricts nothing.
+    pub fn is_open(&self) -> bool {
+        !self.hidden && !self.readonly
+    }
+}
+
+/// The policy applied to a directory whose `.shibapolicy` cannot be
+/// understood: hidden and read-only.
+const UNREADABLE_POLICY: FolderPolicy = FolderPolicy {
+    hidden: true,
+    readonly: true,
+}
+
+/// One directory's parsed policy, keyed on its file's stamp so an in-place
+/// edit is noticed on the next request.
+struct PolicyEntry {
+    dir: String
+    present: bool
+    mtime: i64
+    len: u64
+    hidden: bool
+    readonly: bool
+}
+
+static CACHE: Mutex<Vec<PolicyEntry>> = Mutex::new(Vec::new())
+
+/// Discards every cached policy. Test hook, and a safety valve.
+pub fn clear_cache() {
+    let mut cache = CACHE.lock()
+    cache.clear()
+}
+
+/// The policy declared directly in `dir`, memoized against the policy file's
+/// own (present, mtime, len).
+pub fn cached_declared_policy(dir: &str) -> FolderPolicy {
+    let stamp = policy_stamp(dir)
+    let hit = cached_policy(dir, stamp.0, stamp.1, stamp.2)
+    if let Some(found) = hit {
+        return found
+    }
+    let (policy, cacheable) = read_declared_policy(dir)
+    if !cacheable {
+        return policy
+    }
+    remember_policy(dir, stamp.0, stamp.1, stamp.2, policy)
+    policy
+}
+
+fn cached_policy(dir: &str, present: bool, mtime: i64, len: u64) -> Option<FolderPolicy> {
+    let cache = CACHE.lock()
+    for entry in &*cache {
+        if entry.dir == dir && entry.present == present && entry.mtime == mtime &&
+            entry.len == len {
+            return Some(
+                FolderPolicy {
+                    hidden: entry.hidden,
+                    readonly: entry.readonly,
+                },
+            )
+        }
+    }
+    None
+}
+
+fn remember_policy(dir: &str, present: bool, mtime: i64, len: u64, policy: FolderPolicy) {
+    let mut cache = CACHE.lock()
+    if cache.len() >= POLICY_CACHE_LIMIT {
+        cache.clear()
+    }
+    cache.push(
+        PolicyEntry {
+            dir: dir.to_string(),
+            present,
+            mtime,
+            len,
+            hidden: policy.hidden,
+            readonly: policy.readonly,
+        },
+    )
+}
+
+/// Whether `dir`'s policy file is there, and if so when it changed.
+fn policy_stamp(dir: &str) -> (bool, i64, u64) {
+    let path = resolve::join(dir, POLICY_FILENAME)
+    match fs::stat(&path) {
+        Ok(meta) => {
+            (
+                true,
+                i64::saturating_from(meta.modified().duration_since_epoch().as_secs()),
+                meta.len(),
+            )
+        }
+        Err(_) => (false, 0, 0)
+    }
+}
+
+/// The policy declared in one directory, and whether the answer may be cached.
+///
+/// An ABSENT file is the permissive default: the ordinary case, and a
+/// statement that no policy was written. A file that exists and cannot be read
+/// or parsed is [`UNREADABLE_POLICY`], and an I/O failure is re-asked next time
+/// rather than remembered as hidden until restart.
+fn read_declared_policy(dir: &str) -> (FolderPolicy, bool) {
+    let path = resolve::join(dir, POLICY_FILENAME)
+    let bytes = match fs::read_file(&path) {
+        Ok(found) => found
+        Err(why) => {
+            if *why.kind() == io::ErrorKind::NotFound {
+                return (FolderPolicy::open(), true)
+            }
+            log::write_line(
+                &format(
+                    "[policy] {path} exists but could not be read ({}) — treating the folder as hidden and read-only",
+                    why.message(),
+                ),
+            )
+            return (UNREADABLE_POLICY, false)
+        }
+    }
+    let Ok(text) = String::from_utf8(bytes) else {
+        log::write_line(
+            &format("[policy] {path} is not UTF-8 — treating the folder as hidden and read-only"),
+        )
+        return (UNREADABLE_POLICY, false)
+    }
+    match parse_policy(&text) {
+        Ok(policy) => (policy, true)
+        Err(problem) => {
+            log::write_line(
+                &format(
+                    "[policy] {path}: {problem} — treating the folder as hidden and read-only. Expected {{\"hidden\": true}} and/or {{\"readonly\": true}}.",
+                ),
+            )
+            (UNREADABLE_POLICY, true)
+        }
+    }
+}
+
+/// Parses one policy document, rejecting anything it does not fully
+/// understand.
+fn parse_policy(text: &str) -> Result<FolderPolicy, String> {
+    let Ok(value) = json::parse(text) else {
+        return Err("not valid JSON")
+    }
+    let Some(object) = value.as_object() else {
+        return Err("the top level is not a JSON object")
+    }
+    // Checked before the fields are read, so the message names the misspelling
+    // rather than reporting a policy that parses with the key dropped.
+    for key in object.keys() {
+        if !known_key(key) {
+            return Err(
+                format(
+                    "unknown key \"{key}\" (expected one of [\"hidden\", \"readonly\", \"note\" ])",
+                ),
+            )
+        }
+    }
+    let hidden = flag_of(object, "hidden")?
+    let readonly = flag_of(object, "readonly")?
+    Ok(
+        FolderPolicy {
+            hidden,
+            readonly,
+        },
+    )
+}
+
+/// The keys a `.shibapolicy` may carry; `note` is accepted and ignored.
+fn known_key(key: &str) -> bool {
+    key == "hidden" || key == "readonly" || key == "note"
+}
+
+/// One flag, which must be a real boolean: `{"hidden": "true"}` is the
+/// natural hand-edit and reading it as absent is the fail-open this module
+/// exists to remove.
+fn flag_of(object: &json::Object, name: &str) -> Result<bool, String> {
+    let Some(value) = object.get(name) else {
+        return Ok(false)
+    }
+    match value.as_bool() {
+        Some(flag) => Ok(flag)
+        None => {
+            Err(
+                format(
+                    "\"{name}\" must be true or false, not {} — a string is not a boolean",
+                    json::to_string(value),
+                ),
+            )
+        }
+    }
+}
+
+/// Whether this directory's OWN `.shibapolicy` declares it hidden, ignoring
+/// anything inherited. Only correct for pruning a top-down walk.
+pub fn declares_hidden(dir: &str, audience: Audience) -> bool {
+    if reserved::is_reserved(dir, audience) {
+        return true
+    }
+    cached_declared_policy(dir).hidden
+}
+
+/// [`declares_hidden`] for a `read_dir` loop, which has no walk entry.
+pub fn excluded(path: &str, is_dir: bool, audience: Audience) -> bool {
+    if is_dir {
+        return declares_hidden(path, audience)
+    }
+    reserved::is_reserved(path, audience)
+}
+
+/// The policy in force at `path`, including everything inherited from its
+/// ancestors up to `serverroot`.
+pub fn effective_policy(serverroot: &str, path: &str, audience: Audience) -> FolderPolicy {
+    if reserved::is_reserved(path, audience) {
+        return UNREADABLE_POLICY
+    }
+    let mut policy = FolderPolicy::open()
+    let chain = policy_chain(serverroot, path)
+    for dir in &chain {
+        policy = policy.merge(cached_declared_policy(dir))
+    }
+    policy
+}
+
+/// The directories whose `.shibapolicy` files govern `path`, outermost first.
+fn policy_chain(serverroot: &str, path: &str) -> Vec<String> {
+    let root = resolve::canonical_root(serverroot).unwrap_or_else(fn() { serverroot.to_string() })
+    let is_directory = match fs::stat(path) {
+        Ok(meta) => meta.is_dir()
+        Err(_) => false
+    }
+    let mut start = path.to_string()
+    if !is_directory {
+        let path_ref = Path::new(path)
+        let Some(found) = path_ref.parent() else {
+            return Vec::new()
+        }
+        start = found.as_str().to_string()
+    }
+    // Canonicalized against the same rule as `root`, or the ancestor walk
+    // terminates immediately wherever the two spellings differ.
+    start = match resolve::realpath_text(&start) {
+        Some(found) => found
+        None => start
+    }
+    let mut chain: Vec<String> = Vec::new()
+    let mut cursor = start
+    loop {
+        chain.push(cursor.clone())
+        if cursor == root {
+            break
+        }
+        let cursor_text = cursor.clone()
+        let cursor_ref = Path::new(&cursor_text)
+        let Some(found) = cursor_ref.parent() else {
+            break
+        }
+        let parent = found.as_str().to_string()
+        if parent == root || resolve::under(&parent, &root) {
+            cursor = parent
+        } else {
+            // Not under the root, which the resolvers should have refused:
+            // stop rather than walk to `/` and read whatever is up there.
+            break
+        }
+    }
+    chain.reverse()
+    chain
+}
+
+/// The outermost directory whose own `.shibapolicy` declares `readonly` for
+/// `path`, or `None` when nothing does.
+pub fn readonly_source(serverroot: &str, path: &str) -> Option<String> {
+    let chain = policy_chain(serverroot, path)
+    for dir in &chain {
+        if cached_declared_policy(dir).readonly {
+            return Some(dir.clone())
+        }
+    }
+    None
+}
+
+/// True when `path` sits inside a hidden subtree.
+pub fn is_hidden(serverroot: &str, path: &str, audience: Audience) -> bool {
+    effective_policy(serverroot, path, audience).hidden
+}
+
+/// The policy of ONE directory listing, computed once for the whole directory.
+///
+/// A `read_dir` loop asks the same question of every child, and the expensive
+/// half of [`is_hidden`] — walking the ancestor chain from the root down to the
+/// listed directory — has the same answer for all of them. This holds that
+/// answer, and falls back to the full walk for any child that is not a plain
+/// child of the listed directory: a symlink can land anywhere, including
+/// inside a hidden subtree.
+pub struct ListingPolicy {
+    serverroot: String
+    /// The listed directory's canonical form, so a child whose canonical
+    /// parent is somewhere else is detected instead of reusing a chain that
+    /// does not apply to it.
+    canonical_parent: Option<String>
+    inherited: FolderPolicy
+    /// Who is listing: the reserved question is asked of the same caller.
+    audience: Audience
+}
+
+impl ListingPolicy {
+    /// The policy for listing `dir`.
+    pub fn for_listed_dir(serverroot: &str, dir: &str, audience: Audience) -> ListingPolicy {
+        ListingPolicy {
+            serverroot: serverroot.to_string(),
+            canonical_parent: resolve::realpath_text(dir),
+            inherited: effective_policy(serverroot, dir, audience),
+            audience,
+        }
+    }
+    /// Whether `child`, a direct entry of the listed directory, is hidden.
+    pub fn hidden(&self, child: &str) -> bool {
+        self.effective(child).hidden
+    }
+    /// The effective policy of `child`, from the cached chain when it applies.
+    fn effective(&self, child: &str) -> FolderPolicy {
+        if let Some(parent) = &self.canonical_parent {
+            if let Some(canonical) = resolve::realpath_text(child) {
+                if reserved::is_reserved(&canonical, self.audience) {
+                    return UNREADABLE_POLICY
+                }
+                let canonical_ref = Path::new(&canonical)
+                if let Some(found) = canonical_ref.parent() {
+                    if found.as_str() == parent {
+                        return self.inherited.merge(cached_declared_policy(&canonical))
+                    }
+                }
+            }
+        }
+        effective_policy(&self.serverroot, child, self.audience)
+    }
+    /// [`Self::hidden`] with the symlink bit the caller already has.
+    ///
+    /// A plain, non-symlink child of an already-canonical parent is canonical
+    /// already, so the realpath cannot change the answer — only a symlink needs
+    /// the slow and definitely-correct walk.
+    pub fn hidden_with(&self, child: &str, is_symlink: bool) -> bool {
+        let Some(parent) = &self.canonical_parent else {
+            return self.hidden(child)
+        }
+        if is_symlink {
+            return self.hidden(child)
+        }
+        let child_ref = Path::new(child)
+        let Some(found) = child_ref.parent() else {
+            return self.hidden(child)
+        }
+        if found.as_str() != parent {
+            return self.hidden(child)
+        }
+        if reserved::is_reserved(child, self.audience) {
+            return true
+        }
+        if self.inherited.hidden {
+            return true
+        }
+        cached_declared_policy(child).hidden
+    }
+}
+
+#[test]
+fn the_listing_policy_agrees_with_the_full_walk() {
+    let root = format("/tmp/sfs-listing-policy-{}", std::process::id())
+    let _cleared = fs::remove_tree(&root)
+    if let Err(why) = fs::mkdir_all(&format("{root}/plain")) {
+        panic(&why.message())
+    }
+    if let Err(why) = fs::mkdir_all(&format("{root}/listed/secret")) {
+        panic(&why.message())
+    }
+    if let Err(why) = fs::write_file(
+        &format("{root}/listed/secret/.shibapolicy"),
+        b"{\"hidden\":true}",
+        420,
+    ) {
+        panic(&why.message())
+    }
+    let listed = format("{root}/listed")
+    let policy = ListingPolicy::for_listed_dir(&root, &listed, Audience::Served)
+    for name in ["secret", "plain"] {
+        let child = format("{listed}/{name}")
+        assert(
+            policy.hidden_with(&child, false) == is_hidden(&root, &child, Audience::Served),
+            "the listing policy must agree with the per-child walk",
+        )
+        assert(
+            policy.hidden(&child) == policy.hidden_with(&child, false),
+            "and its two forms must agree with each other",
+        )
+    }
+    assert(policy.hidden_with(&format("{listed}/secret"), false), "a hidden child is hidden")
+    assert(!policy.hidden_with(&format("{listed}/plain"), false), "an ordinary child is not")
+    let _cleared = fs::remove_tree(&root)
+}
+
+/// Renders a path for a policy message, root-relative.
+fn policy_display(serverroot: &str, path: &str) -> String {
+    let canonical = resolve::display_root(serverroot)
+    if resolve::under(path, &canonical) {
+        return resolve::display_path(&canonical, path)
+    }
+    resolve::display_path(serverroot, path)
+}
+
+/// Refuses a mutation targeting a read-only (or hidden) subtree, naming the
+/// directory that declared it.
+pub fn deny_write(serverroot: &str, path: &str, audience: Audience) -> Option<SfsError> {
+    let policy = effective_policy(serverroot, path, audience)
+    if policy.hidden {
+        // Not-found rather than denied: an error that distinguished "exists
+        // but hidden" from "does not exist" would be an oracle for probing it.
+        return Some(SfsError::not_found())
+    }
+    if !policy.readonly {
+        return None
+    }
+    let target = policy_display(serverroot, path)
+    let detail = match readonly_source(serverroot, path) {
+        Some(found) => {
+            let source = policy_display(serverroot, &found)
+            if source == target {
+                format("{target} is marked read-only by its .shibapolicy file")
+            } else {
+                format("{target} is read-only (.shibapolicy set on {source})")
+            }
+        }
+        None => {
+            format("{target} is marked read-only by a .shibapolicy file")
+        }
+    }
+    Some(SfsError::unsupported(&detail))
+}
+
+/// Refuses removing or relocating `dir` when anything BELOW it is read-only,
+/// hidden or reserved. `deny_write` sees only the target's own chain.
+///
+/// Reads directory entries rather than stat'ing a policy per directory: only a
+/// `.shibapolicy` name is parsed. Symlinks are not followed, and the walk
+/// fails closed past its budget.
+pub fn subtree_protection(serverroot: &str, dir: &str, audience: Audience) -> Option<SfsError> {
+    let started = Instant::now()
+    let mut pending: Vec<String> = Vec::new()
+    pending.push(dir.to_string())
+    let mut seen: u64 = 0
+    while pending.len() > 0 {
+        let current = pending.pop().unwrap()
+        let Ok(entries) = fs::read_dir(&current) else {
+            // An unreadable subdirectory could hold a policy we cannot see.
+            return Some(protected(serverroot, dir))
+        }
+        for entry in &entries {
+            seen += 1
+            if seen > SUBTREE_ENTRY_BUDGET ||
+                started.elapsed() > Duration::from_secs(SUBTREE_TIME_BUDGET_SECS) {
+                return Some(
+                    SfsError::too_large(
+                        &format(
+                            "{} is too large to check for protected folders",
+                            policy_display(serverroot, dir),
+                        ),
+                    ),
+                )
+            }
+            let name = String::from_utf8(entry.name.clone()).unwrap_or_default()
+            if name.is_empty() {
+                continue
+            }
+            if name == POLICY_FILENAME {
+                if !cached_declared_policy(&current).is_open() {
+                    return Some(protected(serverroot, dir))
+                }
+                continue
+            }
+            if entry.kind != 2 {
+                continue
+            }
+            let path = resolve::join(&current, &name)
+            if reserved::is_reserved(&path, audience) {
+                return Some(protected(serverroot, dir))
+            }
+            pending.push(path)
+        }
+    }
+    None
+}
+
+fn protected(serverroot: &str, dir: &str) -> SfsError {
+    SfsError::unsupported(
+        &format(
+            "{} contains a protected folder (.shibapolicy or server data)",
+            policy_display(serverroot, dir),
+        ),
+    )
+}

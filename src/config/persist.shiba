@@ -1,0 +1,228 @@
+//! The versioned envelope every state file but the main config uses, and the
+//! store that writes one on the flush cycle.
+//!
+//! `{"v":1,"data":…}` — a file this build cannot read is moved aside rather
+//! than loaded as empty, because a corrupt file loaded as empty is recoverable
+//! only until the first flush lands on top of it.
+use std::fs
+use std::json
+use std::sync::Mutex
+use std::thread
+use std::time::Duration
+
+use pkg::config::paths
+use pkg::sys::time
+use pkg::util::log
+
+/// The envelope format this build writes and understands.
+pub const STATE_FILE_VERSION: i64 = 1
+
+/// How often the flusher wakes.
+pub const FLUSH_INTERVAL: Duration = Duration::from_secs(5)
+
+/// The stores that want a flush on the cycle, each a named function that locks
+/// its own static and writes it when dirty. The argument is `force`.
+static FLUSHERS: Mutex<Vec<fn(bool)>> = Mutex::new(Vec::new())
+
+/// Moves a state file this build cannot use out of the way, so the next write
+/// cannot destroy it.
+///
+/// Renaming rather than copying: one syscall, it cannot half succeed, and it
+/// leaves the live name absent so the store starts from a clean default rather
+/// than from something it half understood.
+pub fn quarantine(path: &str, label: &str, why: &str) {
+    let stamp = time::now_unix()
+    let name = match fs::metadata(path) {
+        Ok(_) => path
+        Err(_) => path
+    }
+    let aside = format("{name}.{why}-{stamp}")
+    match fs::rename(path, aside.as_str()) {
+        Ok(_) => {
+            log::write_line(
+                &format("[{label}] moved {path} aside as {aside} — it will not be overwritten"),
+            )
+        }
+        Err(why_rename) => {
+            log::write_line(
+                &format(
+                    "[{label}] could not move {path} aside ({}) — leaving it in place",
+                    why_rename.message(),
+                ),
+            )
+        }
+    }
+}
+
+/// Reads one JSON state file, or returns an empty object saying why.
+///
+/// Four outcomes: no file (a first run, silent), a versioned file this build
+/// understands (loaded), an unversioned file (loaded, and the next write stamps
+/// it), and anything else (logged, moved aside, started empty).
+pub fn load_value(label: &str, path: &str) -> json::Value {
+    let raw = match fs::read_to_string(path) {
+        Ok(found) => found
+        // A file that is not there is the ordinary case — a first run, or a
+        // store nothing has written yet — and says nothing.
+        Err(why) => {
+            if why.kind() == &std::io::ErrorKind::NotFound {
+                return json!({})
+            }
+            log::write_line(
+                &format(
+                    "!!! [{label}] could not read {path}: {}. Starting EMPTY, and the next flush will overwrite that file. If its contents matter, stop the server now and copy it aside.",
+                    why.message(),
+                ),
+            )
+            return json!({})
+        }
+    }
+    let parsed = match json::parse(&raw) {
+        Ok(found) => found
+        Err(why) => {
+            log::write_line(
+                &format(
+                    "[{label}] {path} is not readable as JSON ({}) — starting empty",
+                    why.message(),
+                ),
+            )
+            quarantine(path, label, "corrupt")
+            return json!({})
+        }
+    }
+    // The envelope first. A store whose every field is optional would happily
+    // parse `{"v":1,"data":{…}}` as itself, with the real contents discarded.
+    if parsed.is_object() {
+        if parsed.get("v").is_some() && parsed.get("data").is_some() {
+            let version = parsed.get_i64("v").unwrap_or(0)
+            if version > STATE_FILE_VERSION {
+                log::write_line(
+                    &format(
+                        "[{label}] {path} was written by a newer version of this server (format {version} vs {STATE_FILE_VERSION}) — starting empty rather than downgrading it",
+                    ),
+                )
+                quarantine(path, label, "newer")
+                return json!({})
+            }
+            return match parsed.get("data") {
+                Some(found) => found.clone()
+                None => json!({})
+            }
+        }
+    }
+    // A file written before the envelope existed. Loaded as-is; the next flush
+    // writes it back stamped.
+    parsed
+}
+
+/// Serialises a state value into the versioned envelope.
+pub fn encode(value: &json::Value, pretty: bool) -> String {
+    let envelope = json!({"v": STATE_FILE_VERSION, "data": value})
+    let document = envelope
+    if pretty {
+        return json::to_string_pretty(&document)
+    }
+    json::to_string(&document)
+}
+
+/// A JSON store that loads on first use and writes on the flush cycle.
+pub struct Store {
+    /// File name inside the resolved config directory. Never a path — every
+    /// state file goes through `paths::state_path`.
+    pub filename: &'static str
+    /// Short name for log lines, and the registration key.
+    pub label: &'static str
+    pub value: json::Value
+    pub dirty: bool
+    pub loaded: bool
+}
+
+impl Store {
+    /// A store that has not read its file yet.
+    pub const fn new(filename: &'static str, label: &'static str) -> Store {
+        Store {
+            filename,
+            label,
+            value: json::Value::Null,
+            dirty: false,
+            loaded: false,
+        }
+    }
+    /// The stored value, loading the file on first use.
+    pub fn read(&mut self) -> &json::Value {
+        if !self.loaded {
+            let path = paths::state_path(self.filename)
+            self.value = load_value(self.label, &path)
+            self.loaded = true
+        }
+        &self.value
+    }
+    /// Replaces the value and marks the store dirty.
+    pub fn write(&mut self, value: json::Value) {
+        self.read()
+        self.value = value
+        self.dirty = true
+    }
+    /// Writes the value out when it changed. Returns whether anything was
+    /// written.
+    pub fn flush(&mut self) -> bool {
+        if !self.dirty || !self.loaded {
+            return false
+        }
+        let path = paths::state_path(self.filename)
+        let payload = encode(&self.value, true)
+        match paths::write_atomic(&path, payload.as_bytes()) {
+            Ok(_) => {
+                self.dirty = false
+                true
+            }
+            Err(why) => {
+                log::write_line(
+                    &format("[{}] could not write {path}: {}", self.label, why.message()),
+                )
+                false
+            }
+        }
+    }
+}
+
+/// Adds a store's flush function to the cycle.
+pub fn register(flush: fn(bool)) {
+    let mut guard = FLUSHERS.lock()
+    guard.push(flush)
+}
+
+/// Flushes every registered store. `force` also writes stores that are clean,
+/// which shutdown uses so a value changed without the flag cannot be lost.
+///
+/// The flag is PASSED rather than dropped: a store may hold a change that is not
+/// dirty by its own reckoning — the audit's 30 s rewrite throttle is exactly
+/// that case — and a shutdown that ignored it would lose the last write.
+pub fn flush_all(force: bool) {
+    let flushers: Vec<fn(bool)> = {
+        let guard = FLUSHERS.lock()
+        guard.clone()
+    }
+    for flush in flushers {
+        flush(force)
+    }
+}
+
+/// Starts the 5 s flush thread. The first tick is a full interval away, so a
+/// server that is shutting down before then never writes a file nobody read.
+pub fn spawn_flusher() {
+    let _ = thread::spawn(
+        fn() {
+            loop {
+                thread::sleep(FLUSH_INTERVAL)
+                flush_all(false)
+            }
+            return
+        },
+    )
+}
+
+/// The shutdown flush: every store, dirty or not.
+pub fn flush_on_shutdown() {
+    flush_all(true)
+}

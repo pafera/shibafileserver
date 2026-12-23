@@ -1,0 +1,246 @@
+//! The server's log file: append-only, owner-only, rotated at 50 MB, text or
+//! JSON lines.
+//!
+//! The **console** copy stays prose in both modes. A person watching a terminal
+//! is not grepping it, and making them read JSON to see that the server bound a
+//! port is a cost with no matching benefit.
+use std::fs
+use std::fs::{File, OpenOptions, Permissions}
+use std::io
+use std::io::Write
+use std::sync::Mutex
+use std::sync::atomic::AtomicBool
+
+use pkg::config::paths
+use pkg::sys::time
+use pkg::util::log
+use pkg::util::time_fmt
+
+/// The log's file name inside the config directory.
+pub const LOG_FILENAME: &str = "shibafileserver.log"
+
+/// The size a log may reach before it is rotated.
+pub const MAX_LOG_BYTES: u64 = 50 * 1024 * 1024
+
+/// How many rotated copies are kept (`.log.1` … `.log.3`).
+pub const MAX_BACKUPS: u32 = 3
+
+/// The open log, or nothing when it could not be opened.
+pub struct RotatingLog {
+    pub path: String
+    pub file: File
+    /// Rotation threshold. A parameter so a test can use a few bytes instead
+    /// of 50 MB.
+    pub max_bytes: u64
+    pub backups: u32
+}
+
+static LOG: Mutex<Option<RotatingLog>> = Mutex::new(None)
+
+/// Whether the log file is being written as JSON lines.
+static JSON_FORMAT: AtomicBool = AtomicBool::new(false)
+
+/// Whether the log file is being written as JSON lines.
+pub fn json_format() -> bool {
+    JSON_FORMAT.load()
+}
+
+/// Chooses the log-file format. Anything other than `json` (case-insensitively,
+/// trimmed) is the prose format — an unrecognised value must not silently
+/// produce a third shape.
+pub fn set_log_format(format: &str) {
+    let trimmed = format.trim()
+    let on = trimmed.len() == 4 && trimmed.to_lowercase() == "json"
+    JSON_FORMAT.store(on)
+    log::set_json_format(on)
+}
+
+/// The path of backup slot `n`, beside the live log.
+fn backup_path(path: &str, n: u32) -> String {
+    format("{path}.{n}")
+}
+
+/// Opens the log for append, owner-only: it names every file touched and every
+/// client address, and is the file people paste into bug reports.
+fn open_log(path: &str) -> Result<File, io::Error> {
+    let mut options = OpenOptions::new()
+    options.create(true)
+    options.append(true)
+    options.mode(0o600)
+    let file = options.open(path)?
+    // `mode` only applies on creation; tighten a log an older build left 0644.
+    fs::set_permissions(path, Permissions::from_mode(0o600))?
+    Ok(file)
+}
+
+impl RotatingLog {
+    fn rotate(&mut self) {
+        let _ = self.file.flush()
+        // Shift existing backups up by one slot, dropping the oldest.
+        let mut slot = self.backups
+        while slot > 1 {
+            let from = backup_path(&self.path, slot - 1)
+            let to = backup_path(&self.path, slot)
+            if fs::metadata(to.as_str()).is_ok() {
+                let _ = fs::remove_file(to.as_str())
+            }
+            if fs::metadata(from.as_str()).is_ok() {
+                let _ = fs::rename(from.as_str(), to.as_str())
+            }
+            slot -= 1
+        }
+        let first = backup_path(&self.path, 1)
+        if fs::metadata(first.as_str()).is_ok() {
+            let _ = fs::remove_file(first.as_str())
+        }
+        let _ = fs::rename(self.path.as_str(), first.as_str())
+        match open_log(&self.path) {
+            Ok(fresh) => self.file = fresh
+            Err(why) => {
+                eprintln("Could not reopen {} after rotation: {}", self.path, why.message())
+            }
+        }
+    }
+    /// Writes one line, rotating when the log has grown past its limit.
+    fn write_line(&mut self, line: &str) {
+        let size = match self.file.metadata() {
+            Ok(meta) => meta.len()
+            Err(_) => 0
+        }
+        if size > self.max_bytes {
+            self.rotate()
+        }
+        let _ = self.file.write_all(line.as_bytes())
+        let _ = self.file.flush()
+    }
+}
+
+/// Opens the log file in `dir` and points `util::log` at it.
+pub fn init(dir: &str) -> bool {
+    init_with_limit(dir, MAX_LOG_BYTES)
+}
+
+/// `init` with an explicit rotation threshold, for the rotation test.
+pub fn init_with_limit(dir: &str, max_bytes: u64) -> bool {
+    let path = paths::join(dir, LOG_FILENAME)
+    match open_log(&path) {
+        Ok(file) => {
+            let mut guard = LOG.lock()
+            *guard = Some(
+                RotatingLog {
+                    path,
+                    file,
+                    max_bytes,
+                    backups: MAX_BACKUPS,
+                },
+            )
+            log::set_writer(write_raw)
+            true
+        }
+        Err(why) => {
+            eprintln("Could not open the log file {path}: {}", why.message())
+            false
+        }
+    }
+}
+
+/// Writes one operator line to the console and the log file.
+///
+/// A line that is already a complete JSON object (an access record) is spliced
+/// rather than nested: wrapping it as a string would bury `status`, `rid` and
+/// `target` inside an escaped blob no query can reach.
+pub fn write_raw(line: &str) {
+    let escaped = escape_controls_except_newline(line)
+    println("{}", escaped.as_str())
+    if !JSON_FORMAT.load() {
+        let stamp = time_fmt::log_stamp(time::now())
+        append(&format("[{stamp}] {escaped}\n"))
+        return
+    }
+    let stamp = time_fmt::rfc3339(time::now())
+    if escaped.len() > 2 && escaped.starts_with('{') && escaped.ends_with('}') {
+        append(&format("{{\"ts\":\"{stamp}\",\"level\":\"info\",{}\n", &escaped[1..]))
+        return
+    }
+    append(
+        &format(
+            "{{\"ts\":\"{stamp}\",\"level\":\"info\",\"t\":\"server\",\"msg\":\"{}\"}}\n",
+            json_escape(&escaped),
+        ),
+    )
+}
+
+/// Appends a ready-made line to the log file, rotating when needed.
+pub fn append(line: &str) {
+    let mut guard = LOG.lock()
+    if let Some(open) = &mut *guard {
+        open.write_line(line)
+    }
+}
+
+/// Whether the log file is open.
+pub fn is_open() -> bool {
+    let guard = LOG.lock()
+    guard.is_some()
+}
+
+/// The live log's path, for `doctor` and the startup line.
+pub fn log_file_path() -> String {
+    paths::state_path(LOG_FILENAME)
+}
+
+/// Escapes a string for embedding between two `"` in a JSON document.
+///
+/// Hand-rolled because this runs on the access-log path of every request and
+/// the input is nearly always free of anything needing an escape. It handles
+/// the two mandatory escapes, the five short forms, and every remaining C0
+/// control character — the case that matters here, since a `User-Agent` or a
+/// filename is attacker-controlled and a raw newline in it would split one log
+/// record into two.
+pub fn json_escape(value: &str) -> String {
+    let mut out = String::new()
+    let mut chars = value.chars()
+    for ch in chars {
+        match ch {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            '\u{8}' => out.push_str("\\b")
+            '\u{c}' => out.push_str("\\f")
+            _ => {
+                let code = ch as u32
+                if code < 0x20 {
+                    out.push_str(&format("\\u{code:04x}"))
+                } else {
+                    out.push(ch)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Drops `\r` and ANSI escapes from a line, keeping newlines (the config dump
+/// is multi-line).
+pub fn escape_controls_except_newline(line: &str) -> String {
+    let mut out = String::new()
+    let mut chars = line.chars()
+    for ch in chars {
+        let code = ch as u32
+        if ch == '\n' {
+            out.push(ch)
+            continue
+        }
+        if ch == '\r' {
+            continue
+        }
+        if code < 0x20 || code == 0x7f {
+            out.push(' ')
+            continue
+        }
+        out.push(ch)
+    }
+    out
+}

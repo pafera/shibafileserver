@@ -1,0 +1,1709 @@
+//! The WebDAV endpoint under `/dav`.
+//!
+//! A small WebDAV surface so native file managers (Finder, Explorer,
+//! GVfs/Nautilus) can mount the served tree. The feature gate is the opt-in
+//! `enablewebdav` flag: with it off the endpoint is inert and answers `404`,
+//! exactly as if the route did not exist.
+//!
+//! Authentication is HTTP Basic, the only scheme native clients speak. READ
+//! verbs mirror `may_read`; WRITE verbs always require a valid WRITE-tier
+//! password. LOCK/UNLOCK are backed by a real in-memory lock table
+//! (`pkg::webdav::davlocks`) that every mutating verb consults. PROPPATCH is a
+//! deliberate no-op compatibility stub: this server stores no dead properties,
+//! so every property it is asked to set is refused with its own `403` in a
+//! `207`, which is the answer RFC 4918 gives rather than a claimed success.
+use std::time::SystemTime
+
+use pkg::auth::access
+use pkg::auth::scope::{AccessLevel, Principal}
+use pkg::config::flags
+use pkg::features::serve
+use pkg::fsops::folderpolicy
+use pkg::fsops::names
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::fsops::transfer
+use pkg::fsops::upload
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::sys::fs
+use pkg::sys::time
+use pkg::util::error::SfsError
+use pkg::util::percent
+use pkg::util::time_fmt
+use pkg::webdav::davlocks
+
+/// Every WebDAV verb this endpoint recognizes, in the order advertised via the
+/// `Allow` header for both OPTIONS and 405 responses.
+pub const DAV_ALLOW: &str = "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, MKCOL, MOVE, COPY, LOCK, UNLOCK"
+
+/// Default ceiling for a single PUT body when `maxuploadbytes` is unset.
+const DEFAULT_MAX_UPLOAD_BYTES: u64 = 10_737_418_240
+
+/// Bound on a LOCK or PROPFIND body, both a handful of bytes of XML.
+const MAX_XML_BODY: usize = 64 * 1024
+
+// =====================================================================
+/// The `/dav` entry point: feature gate, then dispatch by method.
+pub fn handle(context: &Context, request: &mut Request) -> Response {
+    let config = context.config()
+    if (config.flags & flags::ENABLE_WEBDAV) == 0 {
+        return Response::new(404)
+    }
+    match request.method {
+        "OPTIONS" => options(context, request)
+        "PROPFIND" => propfind(context, request)
+        "GET" => serve_get_or_head(context, request, false)
+        "HEAD" => serve_get_or_head(context, request, true)
+        "PUT" => put(context, request)
+        "MKCOL" => mkcol(context, request)
+        "DELETE" => delete(context, request)
+        "MOVE" => move_or_copy(context, request, true)
+        "COPY" => move_or_copy(context, request, false)
+        "LOCK" => lock(context, request)
+        "UNLOCK" => unlock(context, request)
+        "PROPPATCH" => proppatch(context, request)
+        _ => method_not_allowed()
+    }
+}
+
+fn method_not_allowed() -> Response {
+    let mut response = Response::new(405)
+    response.set_header("Allow", DAV_ALLOW)
+    response
+}
+
+// =====================================================================
+// Auth and identity.
+/// The password from an `Authorization: Basic <base64>` header.
+fn basic_auth_password(request: &Request) -> Option<String> {
+    let header = request.header("Authorization")?
+    let token = match header.strip_prefix("Basic ") {
+        Some(found) => found
+        None => header.strip_prefix("basic ")?
+    }
+    let Ok(decoded) = pkg::util::base64::decode_standard(token.trim()) else {
+        return None
+    }
+    let credentials = String::from_utf8_lossy(&decoded)
+    match credentials.find(':') {
+        Some(at) => Some(String::from(&credentials[at + 1..]))
+        None => None
+    }
+}
+
+/// Enforce the WebDAV auth policy for the requested tier.
+///
+/// READ mirrors `may_read`; every other tier always requires a valid
+/// WRITE-tier Basic password — there is no empty-password grant.
+fn authorize(context: &Context, request: &Request, needed: AccessLevel) -> Option<Response> {
+    let mut want = needed.clone()
+    if needed == AccessLevel::Read {
+        if !context.reads_require_auth() {
+            return None
+        }
+    } else {
+        want = AccessLevel::Write
+    }
+    let Some(password) = basic_auth_password(request) else {
+        return Some(unauthorized())
+    }
+    let now = time::now_unix()
+    match access::verified(context, &request.peer, &password, now, true) {
+        Some(credential) => {
+            if credential.level.allows(&want) {
+                None
+            } else {
+                Some(Response::text(403, "This credential cannot write here."))
+            }
+        }
+        None => Some(unauthorized())
+    }
+}
+
+/// A `401` carrying the challenge so native clients prompt.
+fn unauthorized() -> Response {
+    let mut response = Response::new(401)
+    response.set_header("WWW-Authenticate", "Basic realm=\"ShibaFileServer WebDAV\"")
+    response
+}
+
+/// The principal this request acts as.
+///
+/// A mount has no cookie session, so the scope comes from the account the
+/// presented password identifies. Without this, `/dav` would be the one door
+/// with no lock on it: a scoped account could mount the server and walk
+/// straight out of its subtree.
+fn dav_principal(context: &Context, request: &Request) -> Principal {
+    let Some(password) = basic_auth_password(request) else {
+        return Principal::anonymous(&context.serverroot())
+    }
+    let now = time::now_unix()
+    match access::verified(context, &request.peer, &password, now, true) {
+        Some(credential) => {
+            let named = credential.is_account || credential.is_token
+            let name = if named {
+                credential.name
+            } else {
+                "<shared:dav>"
+            }
+            Principal::scoped(
+                &name,
+                Some(credential.level),
+                &context.serverroot(),
+                &credential.scope,
+            )
+        }
+        None => Principal::anonymous(&context.serverroot())
+    }
+}
+
+/// Records a WebDAV mutation, and with it the "the tree just changed" signals
+/// every HTTP-API mutation gets from `scope::audit`.
+fn dav_audit(principal: &Principal, verb: &str, paths: &[String]) {
+    pkg::auth::scope::audit(principal, &format("webdav {verb}"), paths)
+}
+
+// =====================================================================
+// Paths.
+/// The `/`-prefixed relpath this request names, percent-decoded once.
+fn dav_relpath(request: &Request) -> String {
+    let raw = match request.param("tail") {
+        Some(found) => found.to_string()
+        None => String::new()
+    }
+    let with_slash = if raw.starts_with('/') {
+        raw
+    } else {
+        format("/{raw}")
+    }
+    decode_tail(&with_slash)
+}
+
+/// Decodes every percent triplet except `%2F`, which the router protects
+/// because decoding it would turn one path segment into two.
+fn decode_tail(text: &str) -> String {
+    let bytes = text.as_bytes()
+    let mut out: Vec<u8> = Vec::new()
+    let mut at = 0
+    while at < bytes.len() {
+        if bytes[at] == b'%' && at + 2 < bytes.len() {
+            let high = hex_nibble(bytes[at + 1])
+            let low = hex_nibble(bytes[at + 2])
+            if let (Some(a), Some(b)) = (high, low) {
+                let value = a * 16 + b
+                if value != b'/' {
+                    out.push(value)
+                    at += 3
+                    continue
+                }
+            }
+        }
+        out.push(bytes[at])
+        at += 1
+    }
+    String::from_utf8_lossy(&out)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    if byte >= b'0' && byte <= b'9' {
+        return Some(byte - 48)
+    }
+    if byte >= b'A' && byte <= b'F' {
+        return Some(byte - 65 + 10)
+    }
+    if byte >= b'a' && byte <= b'f' {
+        return Some(byte - 97 + 10)
+    }
+    None
+}
+
+/// Resolve a relpath to an existing path under `root`: the read resolver,
+/// which applies `.shibapolicy` `hidden` and deliberately not `readonly`.
+fn resolve_existing(context: &Context, root: &str, relpath: &str) -> Option<String> {
+    resolve::read_with_flags(root, relpath, context.config().flags, Audience::Served)
+}
+
+/// Resolve an existing path that is about to be changed: the entry itself, so
+/// a symlink is deleted or moved rather than its target.
+fn resolve_existing_for_write(context: &Context, root: &str, relpath: &str) -> Result<
+    String,
+    SfsError,
+> {
+    resolve::entry_for_write(root, relpath, context.config().flags, Audience::Served)
+}
+
+/// Resolve a creation target — PUT of a new file, MKCOL, a MOVE/COPY
+/// destination, a lock-null LOCK — proving both containment and the
+/// `.shibapolicy` write policy.
+fn resolve_new_write(root: &str, relpath: &str) -> Result<String, SfsError> {
+    if let Some(err) = names::reserved_name_error(relpath) {
+        return Err(err)
+    }
+    resolve::new_for_write(root, relpath, Audience::Served)
+}
+
+/// Whether `path` IS the root this request serves.
+fn is_served_root(root: &str, path: &str) -> bool {
+    let shown = resolve::display_root(root)
+    path == shown || path == root
+}
+
+/// A `403` for a `SiteConfig` flag that disables this verb.
+fn feature_disabled(what: &str) -> Response {
+    Response::text(403, &format("{what} is disabled by server configuration"))
+}
+
+/// The WebDAV status for a resolver refusal.
+///
+/// `not-found` covers "does not exist", "escapes the root" and "sits in a
+/// hidden subtree", and they must stay indistinguishable — a 403 for the hidden
+/// case would turn the endpoint into an oracle for probing exactly the folders
+/// `hidden` exists to conceal.
+fn policy_refusal(err: &SfsError) -> Response {
+    match err.code {
+        "not-found" => Response::new(404)
+        _ => Response::text(403, &err.message)
+    }
+}
+
+/// Why a `Destination` header could not be used.
+enum DestinationProblem {
+    /// Absent, unreadable, or not a `/dav` path. `400`.
+    Unusable
+    /// Names a different server. `502`.
+    ForeignHost
+}
+
+/// Parse the `Destination` header (MOVE/COPY) into a `/`-prefixed relpath.
+fn parse_destination(raw: Option<&str>, host: Option<&str>) -> Result<String, DestinationProblem> {
+    let Some(raw) = raw else {
+        return Err(DestinationProblem::Unusable)
+    }
+    let mut path_part = raw
+    if let Some(at) = raw.find("://") {
+        let after_scheme = &raw[at + 3..]
+        let slash = after_scheme.find('/').unwrap_or_else(fn() { after_scheme.len() })
+        let authority = &after_scheme[..slash]
+        path_part = &after_scheme[slash..]
+        if path_part.is_empty() {
+            path_part = "/"
+        }
+        if !destination_host_is_ours(host, authority) {
+            return Err(DestinationProblem::ForeignHost)
+        }
+    }
+    let stripped = strip_dav_prefix(path_part).ok_or(DestinationProblem::Unusable)?
+    let Ok(decoded) = percent::decode(stripped) else {
+        return Err(DestinationProblem::Unusable)
+    }
+    if decoded.is_empty() {
+        return Ok("/")
+    }
+    if decoded.starts_with('/') {
+        return Ok(decoded)
+    }
+    Ok(format("/{decoded}"))
+}
+
+/// Strip the `/dav` mount prefix from a request path, and only when what
+/// follows is empty or begins with `/`.
+fn strip_dav_prefix(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/dav")?
+    if rest.is_empty() || rest.starts_with('/') {
+        return Some(rest)
+    }
+    None
+}
+
+/// Whether a `Destination` URL's authority names this same server.
+fn destination_host_is_ours(host: Option<&str>, authority: &str) -> bool {
+    if authority.is_empty() {
+        return true
+    }
+    let hostport = match authority.rfind('@') {
+        Some(at) => &authority[at + 1..]
+        None => authority
+    }
+    let Some(found) = host else {
+        // No Host header: nothing to disagree with, and the resolver confines
+        // the write regardless of what `Destination` named.
+        return true
+    }
+    let own = found.trim().to_string()
+    hostport.to_lowercase() == own.to_lowercase()
+}
+
+// =====================================================================
+// Read verbs.
+fn options(context: &Context, request: &Request) -> Response {
+    if let Some(refusal) = authorize(context, request, AccessLevel::Read) {
+        return refusal
+    }
+    let mut response = Response::new(200)
+    response.set_header("Allow", DAV_ALLOW)
+    response.set_header("DAV", "1, 2")
+    response.set_header("MS-Author-Via", "DAV")
+    response
+}
+
+fn serve_get_or_head(context: &Context, request: &Request, is_head: bool) -> Response {
+    if let Some(refusal) = authorize(context, request, AccessLevel::Read) {
+        return refusal
+    }
+    let principal = dav_principal(context, request)
+    let relpath = dav_relpath(request)
+    let Some(target) = resolve_existing(context, &principal.root, &relpath) else {
+        return Response::new(404)
+    }
+    let Ok(metadata) = fs::stat(&target) else {
+        return Response::new(404)
+    }
+    if metadata.is_dir() {
+        if is_head {
+            return Response::new(200)
+        }
+        let mut response = Response::text(200, &format("WebDAV collection: {relpath}\n"))
+        response.set_header("Content-Type", "text/plain; charset=utf-8")
+        return response
+    }
+    // `/dav` is on the same origin as the UI, so a `.html` PUT through a mount
+    // is navigable at `/dav/evil.html`. Same hardening as a browse download.
+    serve::serve_file_trusted(context, request, &target, &relpath)
+}
+
+// =====================================================================
+// PROPFIND.
+/// What a `PROPFIND` body asked for.
+enum PropfindWant {
+    /// No body, or `<D:allprop/>`: every property this server knows.
+    All
+    /// `<D:propname/>`: names only, no values.
+    NamesOnly
+    /// `<D:prop>` naming specific properties by local name.
+    Named(Vec<String>)
+}
+
+/// Every property this server can answer, in the order rendered.
+const KNOWN_PROPS: [&'static str; 9] = [
+    "displayname",
+    "resourcetype",
+    "getcontentlength",
+    "getlastmodified",
+    "creationdate",
+    "supportedlock",
+    "lockdiscovery",
+    "getetag",
+    "getcontenttype",
+]
+
+/// One resource described in the multistatus response.
+struct PropEntry {
+    relpath: String
+    name: String
+    is_dir: bool
+    size: u64
+    mtime: i64
+    created: i64
+    locks: Vec<davlocks::DavLock>
+    etag: String
+    content_type: String
+}
+
+fn systemtime_to_unix(value: SystemTime) -> i64 {
+    i64::saturating_from(value.duration_since_epoch().as_secs())
+}
+
+/// The `ETag` a `GET` of this file carries: `"ino:len:secs:nanos"`.
+fn dav_etag(meta: &std::fs::Metadata) -> String {
+    let modified = meta.modified()
+    let taken = modified.duration_since_epoch()
+    format(
+        "\"{:x}:{:x}:{:x}:{:x}\"",
+        fs::ino(meta),
+        meta.len(),
+        taken.as_secs(),
+        taken.subsec_nanos(),
+    )
+}
+
+fn entry_from_path(
+    path: &str,
+    relpath: &str,
+    principal: &str,
+    held: &[String],
+    want: &PropfindWant,
+) -> Option<PropEntry> {
+    let meta = fs::stat(path).ok()?
+    let mtime = fs::mtime_secs(&meta)
+    let created = match meta.created() {
+        Some(found) => systemtime_to_unix(found)
+        None => mtime
+    }
+    let name = match path.rfind('/') {
+        Some(at) => String::from(&path[at + 1..])
+        None => path.to_string()
+    }
+    let is_dir = meta.is_dir()
+    let wants_locks = !is_names_only(want) && wants(want, "lockdiscovery")
+    Some(
+        PropEntry {
+            relpath: relpath.to_string(),
+            name,
+            is_dir,
+            size: meta.len(),
+            mtime,
+            created,
+            locks: if wants_locks {
+                davlocks::locks_visible_to(path, principal, held)
+            } else {
+                Vec::new()
+            },
+            etag: if is_dir || !wants(want, "getetag") {
+                String::new()
+            } else {
+                dav_etag(&meta)
+            },
+            content_type: if is_dir || !wants(want, "getcontenttype") {
+                String::new()
+            } else {
+                mime::first_or_octet_stream(path).to_string()
+            },
+        },
+    )
+}
+
+/// Whether a `PROPFIND` asked for names only (`<D:propname/>`).
+fn is_names_only(want: &PropfindWant) -> bool {
+    match want {
+        PropfindWant::NamesOnly => true
+        _ => false
+    }
+}
+
+/// Where the element name inside an opening tag ends.
+fn tag_end_of_name(tag: &str) -> usize {
+    let bytes = tag.as_bytes()
+    for (at, &byte) in bytes.iter().enumerate() {
+        if byte == b' ' || byte == b'/' || byte == b'\n' || byte == b'\t' || byte == b'\r' {
+            return at
+        }
+    }
+    tag.len()
+}
+
+/// Whether a `PROPFIND` asked for property `name`.
+fn wants(want: &PropfindWant, name: &str) -> bool {
+    match want {
+        PropfindWant::Named(names) => {
+            let mut found = false
+            for candidate in names {
+                if candidate == name {
+                    found = true
+                }
+            }
+            found
+        }
+        _ => true
+    }
+}
+
+/// Join a child name onto a `/`-prefixed base relpath.
+fn join_relpath(base: &str, name: &str) -> String {
+    if base.ends_with('/') {
+        return format("{base}{name}")
+    }
+    format("{base}/{name}")
+}
+
+/// The `/dav` href for a relpath, each segment percent-encoded and collections
+/// carrying a trailing slash.
+fn dav_href(basepath: &str, relpath: &str, is_dir: bool) -> String {
+    let mut href = format("{basepath}/dav")
+    for segment in relpath.split('/') {
+        if segment.is_empty() {
+            continue
+        }
+        href.push('/')
+        href.push_str(&percent::encode_component(segment))
+    }
+    if is_dir && !href.ends_with('/') {
+        href.push('/')
+    }
+    href
+}
+
+/// The `/dav` href for an absolute on-disk path, relative to `root`.
+fn dav_href_for_disk_path(path: &str, root: &str) -> String {
+    let canonical = resolve::display_root(root)
+    let relative = match path.strip_prefix(canonical.as_str()) {
+        Some(found) => resolve::client_path(found)
+        None => "/"
+    }
+    dav_href("", &relative, false)
+}
+
+/// XML-escape user-derived text. `&` first, so the entities it introduces are
+/// not double-escaped.
+fn xml_escape(text: &str) -> String {
+    let mut out = text.replace('&', "&amp;")
+    out = out.replace('<', "&lt;")
+    out = out.replace('>', "&gt;")
+    out = out.replace('"', "&quot;")
+    out = out.replace('\'', "&apos;")
+    out
+}
+
+/// Local (namespace-prefix-stripped) names of every OPENING element tag.
+fn xml_tag_names(xml: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new()
+    let bytes = xml.as_bytes()
+    let mut at = 0
+    while at < bytes.len() {
+        if bytes[at] != b'<' {
+            at += 1
+            continue
+        }
+        let start = at + 1
+        if start < bytes.len() && (bytes[start] == b'/' || bytes[start] == b'?') {
+            at = start
+            continue
+        }
+        let mut end = start
+        while end < bytes.len() {
+            let byte = bytes[end]
+            if byte == b'>' || byte == b' ' || byte == b'/' || byte == b'\n' || byte == b'\t' ||
+                byte == b'\r' {
+                break
+            }
+            end += 1
+        }
+        let name = &xml[start..end]
+        let local = match name.rfind(':') {
+            Some(found) => &name[found + 1..]
+            None => name
+        }
+        if !local.is_empty() {
+            names.push(local.to_string())
+        }
+        at = end
+    }
+    names
+}
+
+/// Parse a `PROPFIND` request body into what it asked for.
+fn parse_propfind_want(body: &str) -> PropfindWant {
+    if body.trim().is_empty() {
+        return PropfindWant::All
+    }
+    let mut names: Vec<String> = Vec::new()
+    let mut saw_propname = false
+    let mut saw_allprop = false
+    let mut saw_prop = false
+    for tag in xml_tag_names(body) {
+        match tag.as_str() {
+            "propfind" => {}
+            "include" => {}
+            "prop" => {
+                saw_prop = true
+            }
+            "propname" => {
+                saw_propname = true
+            }
+            "allprop" => {
+                saw_allprop = true
+            }
+            other => names.push(other.to_string())
+        }
+    }
+    if saw_propname {
+        return PropfindWant::NamesOnly
+    }
+    if saw_allprop || !saw_prop {
+        return PropfindWant::All
+    }
+    PropfindWant::Named(names)
+}
+
+/// A property name safe to interpolate as an XML element name.
+fn safe_prop_element_name(name: &str) -> String {
+    let mut filtered = String::new()
+    for character in name.chars() {
+        let allowed = character.is_ascii_alphanumeric() || character == '-' || character == '_'
+        if allowed {
+            filtered.push(character)
+        }
+    }
+    if filtered.is_empty() {
+        return "unknown-property"
+    }
+    filtered
+}
+
+/// One `<D:activelock>` element, shared by LOCK and PROPFIND.
+fn active_lock_xml(lock: &davlocks::DavLock, root: &str) -> String {
+    let mut xml = "    <D:activelock>\n".to_string()
+    xml.push_str("      <D:locktype><D:write/></D:locktype>\n")
+    xml.push_str("      <D:lockscope><D:exclusive/></D:lockscope>\n")
+    xml.push_str(
+        &format(
+            "      <D:depth>{}</D:depth>\n",
+            if lock.depth_infinity {
+                "infinity"
+            } else {
+                "0"
+            },
+        ),
+    )
+    if !lock.owner.is_empty() {
+        xml.push_str(&format("      <D:owner>{}</D:owner>\n", xml_escape(&lock.owner)))
+    }
+    xml.push_str(&format("      <D:timeout>Second-{}</D:timeout>\n", lock.remaining_seconds()))
+    if !lock.token.is_empty() {
+        xml.push_str(
+            &format(
+                "      <D:locktoken><D:href>{}</D:href></D:locktoken>\n",
+                xml_escape(&lock.token),
+            ),
+        )
+    }
+    xml.push_str(
+        &format(
+            "      <D:lockroot><D:href>{}</D:href></D:lockroot>\n",
+            xml_escape(&dav_href_for_disk_path(&lock.path, root)),
+        ),
+    )
+    xml.push_str("    </D:activelock>\n")
+    xml
+}
+
+/// The `<D:prop>` fragment for one known property of one entry, or `None` when
+/// the name is unrecognized or not applicable to this resource.
+fn known_prop_xml(entry: &PropEntry, name: &str, names_only: bool, root: &str) -> Option<String> {
+    if name == "displayname" {
+        if names_only {
+            return Some("        <D:displayname/>\n")
+        }
+        return Some(format("        <D:displayname>{}</D:displayname>\n", xml_escape(&entry.name)))
+    }
+    if name == "resourcetype" {
+        return Some(
+            if entry.is_dir {
+                "        <D:resourcetype><D:collection/></D:resourcetype>\n"
+            } else {
+                "        <D:resourcetype/>\n"
+            },
+        )
+    }
+    if name == "getcontentlength" {
+        if entry.is_dir {
+            return None
+        }
+        if names_only {
+            return Some("        <D:getcontentlength/>\n")
+        }
+        return Some(format("        <D:getcontentlength>{}</D:getcontentlength>\n", entry.size))
+    }
+    if name == "getlastmodified" {
+        if names_only {
+            return Some("        <D:getlastmodified/>\n")
+        }
+        let stamp = http_stamp(entry.mtime)
+        return Some(format("        <D:getlastmodified>{stamp}</D:getlastmodified>\n"))
+    }
+    if name == "creationdate" {
+        if names_only {
+            return Some("        <D:creationdate/>\n")
+        }
+        let stamp = iso_of(entry.created)
+        return Some(format("        <D:creationdate>{stamp}</D:creationdate>\n"))
+    }
+    if name == "supportedlock" {
+        if names_only {
+            return Some("        <D:supportedlock/>\n")
+        }
+        return Some(
+            "        <D:supportedlock>\n          <D:lockentry><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry>\n        </D:supportedlock>\n",
+        )
+    }
+    if name == "lockdiscovery" {
+        if names_only {
+            return Some("        <D:lockdiscovery/>\n")
+        }
+        if entry.locks.is_empty() {
+            return Some("        <D:lockdiscovery/>\n")
+        }
+        let mut fragment = "        <D:lockdiscovery>\n".to_string()
+        for lock in &entry.locks {
+            fragment.push_str(&active_lock_xml(lock, root))
+        }
+        fragment.push_str("        </D:lockdiscovery>\n")
+        return Some(fragment)
+    }
+    if name == "getetag" {
+        if entry.etag.is_empty() {
+            return None
+        }
+        if names_only {
+            return Some("        <D:getetag/>\n")
+        }
+        return Some(format("        <D:getetag>{}</D:getetag>\n", xml_escape(&entry.etag)))
+    }
+    if name == "getcontenttype" {
+        if entry.content_type.is_empty() {
+            return None
+        }
+        if names_only {
+            return Some("        <D:getcontenttype/>\n")
+        }
+        return Some(
+            format(
+                "        <D:getcontenttype>{}</D:getcontenttype>\n",
+                xml_escape(&entry.content_type),
+            ),
+        )
+    }
+    None
+}
+
+/// An RFC 1123 timestamp, which `getlastmodified` carries.
+fn http_stamp(seconds: i64) -> String {
+    time_fmt::http_date(time::from_unix(seconds))
+}
+
+/// An RFC 3339 timestamp, which `creationdate` carries.
+fn iso_of(seconds: i64) -> String {
+    time_fmt::rfc3339(time::from_unix(seconds))
+}
+
+/// Append one entry's `D:response` to a `D:multistatus` document.
+fn push_response_xml(xml: &mut String, entry: &PropEntry, root: &str, want: &PropfindWant) {
+    let names_only = is_names_only(want)
+    let mut requested: Vec<&str> = Vec::new()
+    match want {
+        PropfindWant::Named(names) => {
+            for name in names {
+                requested.push(name)
+            }
+        }
+        _ => {
+            for name in KNOWN_PROPS {
+                requested.push(name)
+            }
+        }
+    }
+    let href = dav_href("", &entry.relpath, entry.is_dir)
+    let mut found = String::new()
+    let mut missing: Vec<String> = Vec::new()
+    for name in requested {
+        match known_prop_xml(entry, name, names_only, root) {
+            Some(fragment) => found.push_str(&fragment)
+            None => missing.push(name.to_string())
+        }
+    }
+    xml.push_str("  <D:response>\n")
+    xml.push_str(&format("    <D:href>{}</D:href>\n", xml_escape(&href)))
+    if !found.is_empty() {
+        xml.push_str("    <D:propstat>\n      <D:prop>\n")
+        xml.push_str(&found)
+        xml.push_str(
+            "      </D:prop>\n      <D:status>HTTP/1.1 200 OK</D:status>\n    </D:propstat>\n",
+        )
+    }
+    if !missing.is_empty() {
+        xml.push_str("    <D:propstat>\n      <D:prop>\n")
+        for name in &missing {
+            xml.push_str(&format("        <D:{}/>\n", safe_prop_element_name(name)))
+        }
+        xml.push_str(
+            "      </D:prop>\n      <D:status>HTTP/1.1 404 Not Found</D:status>\n    </D:propstat>\n",
+        )
+    }
+    xml.push_str("  </D:response>\n")
+}
+
+fn xml_response(status: u16, xml: String) -> Response {
+    let mut response = Response::text(status, &xml)
+    response.set_header("Content-Type", "application/xml; charset=utf-8")
+    response
+}
+
+fn propfind(context: &Context, request: &mut Request) -> Response {
+    if let Some(refusal) = authorize(context, request, AccessLevel::Read) {
+        return refusal
+    }
+    let body = request.body.read_text(MAX_XML_BODY).unwrap_or_default()
+    let want = parse_propfind_want(&body)
+    let depth = match request.header("Depth") {
+        Some(found) => found.trim().to_lowercase()
+        None => "1"
+    }
+    if depth == "infinity" {
+        return xml_response(
+            403,
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:error xmlns:D=\"DAV:\"><D:propfind-finite-depth/></D:error>\n",
+        )
+    }
+    let include_children = depth != "0"
+    let principal = dav_principal(context, request)
+    let relpath = dav_relpath(request)
+    let Some(target) = resolve_existing(context, &principal.root, &relpath) else {
+        return Response::new(404)
+    }
+    let held = held_tokens(request)
+    let root = principal.root.clone()
+    let mut xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">\n".to_string()
+    let shown = resolve::client_path(&relpath)
+    let self_entry = entry_from_path(&target, &shown, &principal.name, &held, &want)
+    if let Some(found) = &self_entry {
+        push_response_xml(&mut xml, found, &root, &want)
+        if include_children && found.is_dir {
+            let mut children: Vec<String> = Vec::new()
+            if let Ok(listing) = fs::read_dir(&target) {
+                for child in &listing {
+                    let Ok(found_name) = std::str::from_utf8(&child.name) else {
+                        continue
+                    }
+                    let name = found_name.to_string()
+                    if name.ends_with(".deleted") {
+                        continue
+                    }
+                    let child_path = format("{target}/{name}")
+                    let is_dir = child.kind == 2
+                    let hidden = folderpolicy::excluded(&child_path, is_dir, Audience::Served)
+                    if hidden {
+                        continue
+                    }
+                    children.push(name)
+                }
+            }
+            children.sort_by(
+                fn(left, right) {
+                    let left_key = left.to_lowercase()
+                    let right_key = right.to_lowercase()
+                    left_key.cmp(&right_key)
+                },
+            )
+            for name in &children {
+                let child_relpath = join_relpath(&shown, name)
+                if resolve_existing(context, &root, &child_relpath).is_none() {
+                    continue
+                }
+                let child_path = format("{target}/{name}")
+                if let Some(child) = entry_from_path(
+                    &child_path,
+                    &child_relpath,
+                    &principal.name,
+                    &held,
+                    &want,
+                ) {
+                    push_response_xml(&mut xml, &child, &root, &want)
+                }
+            }
+        }
+    }
+    xml.push_str("</D:multistatus>\n")
+    xml_response(207, xml)
+}
+
+// =====================================================================
+// PROPPATCH.
+/// The properties a `PROPPATCH` body names, as `(namespace, local)`.
+fn proppatch_names(xml: &str) -> Vec<(String, String)> {
+    let mut namespaces: Vec<(String, String)> = Vec::new()
+    let mut rest = xml
+    loop {
+        let Some(at) = rest.find("xmlns") else {
+            break
+        }
+        rest = &rest[at + 5..]
+        let prefix = match rest.strip_prefix(':') {
+            Some(after) => {
+                let end = after.find('=').unwrap_or_else(
+                    fn() { after.find(' ').unwrap_or(after.len()) },
+                )
+                String::from(&after[..end])
+            }
+            None => String::new()
+        }
+        let Some(open) = rest.find('"') else {
+            break
+        }
+        let value = &rest[open + 1..]
+        let Some(close) = value.find('"') else {
+            break
+        }
+        namespaces.push((prefix, String::from(&value[..close])))
+        rest = &value[close..]
+    }
+    let mut props: Vec<(String, String)> = Vec::new()
+    let mut stack: Vec<String> = Vec::new()
+    let mut at = 0
+    let bytes = xml.as_bytes()
+    while at < bytes.len() {
+        let Some(found) = xml[at..].find('<') else {
+            break
+        }
+        let start = at + found
+        let Some(found) = xml[start..].find('>') else {
+            break
+        }
+        let end = start + found
+        let tag = &xml[start + 1..end]
+        at = end + 1
+        if tag.starts_with('?') || tag.starts_with('!') {
+            continue
+        }
+        if let Some(closing) = tag.strip_prefix('/') {
+            let local = match closing.trim().rfind(':') {
+                Some(found) => &closing.trim()[found + 1..]
+                None => closing.trim()
+            }
+            let mut index = stack.len()
+            while index > 0 {
+                index -= 1
+                if stack[index] == local {
+                    stack.truncate(index)
+                    break
+                }
+            }
+            continue
+        }
+        let name_end = tag_end_of_name(tag)
+        let name = &tag[..name_end]
+        let (prefix, local) = match name.find(':') {
+            Some(found) => (&name[..found], &name[found + 1..])
+            None => ("", name)
+        }
+        let in_prop = match stack.last() {
+            Some(found) => found == "prop"
+            None => false
+        }
+        if in_prop && !local.is_empty() {
+            let mut namespace = String::new()
+            let mut index = namespaces.len()
+            while index > 0 {
+                index -= 1
+                if namespaces[index].0 == prefix {
+                    namespace = namespaces[index].1.clone()
+                    break
+                }
+            }
+            props.push((namespace, local.to_string()))
+        }
+        if !tag.ends_with('/') {
+            stack.push(local.to_string())
+        }
+    }
+    props
+}
+
+fn proppatch(context: &Context, request: &mut Request) -> Response {
+    if let Some(refusal) = authorize(context, request, AccessLevel::Write) {
+        return refusal
+    }
+    let principal = dav_principal(context, request)
+    let relpath = dav_relpath(request)
+    match resolve_existing_for_write(context, &principal.root, &relpath) {
+        Ok(target) => {
+            if let Some(refusal) = deny_if_locked(request, &target, false, &principal.name) {
+                return refusal
+            }
+        }
+        Err(err) => {
+            return match err.code {
+                "not-found" => Response::new(404)
+                _ => policy_refusal(&err)
+            }
+        }
+    }
+    let body = request.body.read_text(MAX_XML_BODY).unwrap_or_default()
+    let props = proppatch_names(&body)
+    if props.is_empty() {
+        return Response::text(400, "PROPPATCH names no property")
+    }
+    let href = dav_href("", &relpath, false)
+    let mut xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n".to_string()
+    xml.push_str("<D:multistatus xmlns:D=\"DAV:\">\n  <D:response>\n")
+    xml.push_str(&format("    <D:href>{}</D:href>\n", xml_escape(&href)))
+    xml.push_str("    <D:propstat>\n      <D:prop>\n")
+    for (index, prop) in props.iter().enumerate() {
+        let namespace = prop.0.clone()
+        let local = prop.1.clone()
+        let local = safe_prop_element_name(&local)
+        if namespace.is_empty() {
+            xml.push_str(&format("        <{local} xmlns=\"\"/>\n"))
+        } else {
+            xml.push_str(
+                &format(
+                    "        <P{index}:{local} xmlns:P{index}=\"{}\"/>\n",
+                    xml_escape(&namespace),
+                ),
+            )
+        }
+    }
+    xml.push_str("      </D:prop>\n")
+    xml.push_str("      <D:status>HTTP/1.1 403 Forbidden</D:status>\n")
+    xml.push_str("    </D:propstat>\n  </D:response>\n")
+    xml.push_str("</D:multistatus>\n")
+    xml_response(207, xml)
+}
+
+// =====================================================================
+// Locks.
+/// One request header as an owned string, or `None`.
+fn header_value(request: &Request, name: &str) -> Option<String> {
+    match request.header(name) {
+        Some(found) => Some(found.to_string())
+        None => None
+    }
+}
+
+/// Every lock token the caller named in its `If:` header.
+fn held_tokens(request: &Request) -> Vec<String> {
+    match header_value(request, "If") {
+        Some(found) => davlocks::tokens_in_if_header(&found)
+        None => Vec::new()
+    }
+}
+
+/// Refuses a mutating request when a lock stands in its way.
+fn deny_if_locked(
+    request: &Request,
+    path: &str,
+    subtree: bool,
+    principal: &str,
+) -> Option<Response> {
+    let held = held_tokens(request)
+    match davlocks::check(path, &held, subtree, principal) {
+        Some(_) => Some(locked_response())
+        None => None
+    }
+}
+
+fn locked_response() -> Response {
+    xml_response(
+        423,
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:error xmlns:D=\"DAV:\"><D:lock-token-submitted/></D:error>\n",
+    )
+}
+
+/// The `lockdiscovery` document a granted LOCK returns.
+fn lock_response(lock: &davlocks::DavLock, root: &str, created: bool) -> Response {
+    let mut xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n".to_string()
+    xml.push_str("<D:prop xmlns:D=\"DAV:\">\n")
+    xml.push_str("  <D:lockdiscovery>\n")
+    xml.push_str(&active_lock_xml(lock, root))
+    xml.push_str("  </D:lockdiscovery>\n")
+    xml.push_str("</D:prop>\n")
+    let mut response = xml_response(
+        if created {
+            201
+        } else {
+            200
+        },
+        xml,
+    )
+    response.set_header("Lock-Token", &format("<{}>", lock.token))
+    response
+}
+
+/// The `<D:owner>` payload from a LOCK body, or `""`.
+fn owner_from_lock_body(body: &str) -> String {
+    let opens = ["<D:owner>", "<d:owner>", "<owner>"]
+    for open in opens {
+        if let Some(start) = body.find(open) {
+            let after = &body[start + open.len()..]
+            let close = format("</{}", &open[1..])
+            if let Some(end) = after.find(close.as_str()) {
+                let owner = after[..end].trim()
+                let mut length = owner.len().min(512)
+                // The cut must not split a character.
+                while !owner.is_char_boundary(length) {
+                    length -= 1
+                }
+                return String::from(&owner[..length])
+            }
+        }
+    }
+    String::new()
+}
+
+fn lock(context: &Context, request: &mut Request) -> Response {
+    if let Some(refusal) = authorize(context, request, AccessLevel::Write) {
+        return refusal
+    }
+    let principal = dav_principal(context, request)
+    let relpath = dav_relpath(request)
+    // A LOCK may name a resource that does not exist yet — RFC 4918's
+    // lock-null resource, which is how a client reserves a filename before its
+    // first PUT. It still checks `.shibapolicy`.
+    let target = resolve_new_write(&principal.root, &relpath).map_err(
+        fn(err) { policy_refusal(&err) },
+    )?
+    // RFC 4918 7.3: a lock-null LOCK is only valid against an EXISTING parent
+    // collection.
+    let Some(parent) = parent_of(&target) else {
+        return Response::new(409)
+    }
+    if !fs::exists(&parent) {
+        return Response::new(409)
+    }
+    let Ok(meta) = fs::stat(&parent) else {
+        return Response::new(409)
+    }
+    if !meta.is_dir() {
+        return Response::new(409)
+    }
+    let existed = fs::exists(&target)
+    let seconds = match header_value(request, "Timeout") {
+        Some(found) => davlocks::grant_seconds(Some(&found))
+        None => davlocks::grant_seconds(None)
+    }
+    let held = held_tokens(request)
+    let body = request.body.read_text(MAX_XML_BODY).unwrap_or_default()
+    if body.trim().is_empty() && !held.is_empty() {
+        return match davlocks::refresh(&held, &principal.name, seconds) {
+            Ok(found) => lock_response(&found, &principal.root, false)
+            // 412 rather than 423: the request named a precondition — "I hold
+            // this lock" — that is not true.
+            Err(_) => Response::new(412)
+        }
+    }
+    let depth_infinity = match header_value(request, "Depth") {
+        Some(found) => found.trim() != "0"
+        None => true
+    }
+    let owner = owner_from_lock_body(&body)
+    let token = davlocks::mint_token()
+    if token.is_empty() {
+        return Response::text(503, "Could not generate a lock token")
+    }
+    match davlocks::acquire(&target, &owner, &principal.name, depth_infinity, seconds, &token) {
+        Ok(found) => lock_response(&found, &principal.root, !existed)
+        Err(davlocks::LockRefusal::TableFull) => {
+            Response::text(503, "Too many active locks")
+        }
+        Err(_) => locked_response()
+    }
+}
+
+fn unlock(context: &Context, request: &Request) -> Response {
+    if let Some(refusal) = authorize(context, request, AccessLevel::Write) {
+        return refusal
+    }
+    let Some(raw) = header_value(request, "Lock-Token") else {
+        return Response::text(400, "UNLOCK requires a Lock-Token header")
+    }
+    let trimmed = raw.trim()
+    let token = trimmed.trim_start_matches('<').trim_end_matches('>')
+    let principal = dav_principal(context, request)
+    match davlocks::release(token, &principal.name) {
+        davlocks::ReleaseOutcome::Released => Response::new(204)
+        davlocks::ReleaseOutcome::NotOwner => {
+            Response::text(403, "That lock belongs to another user")
+        }
+        // 409 per RFC 4918: the token does not name a lock on this server.
+        davlocks::ReleaseOutcome::NoSuchLock => Response::text(409, "No such lock")
+    }
+}
+
+/// The parent directory of an absolute path, or `None` for the root.
+fn parent_of(path: &str) -> Option<String> {
+    let trimmed = path.trim_end_matches('/')
+    let at = trimmed.rfind('/')?
+    if at == 0 {
+        return Some("/")
+    }
+    Some(String::from(&trimmed[..at]))
+}
+
+// =====================================================================
+// Write verbs.
+fn put(context: &Context, request: &mut Request) -> Response {
+    if let Some(refusal) = authorize(context, request, AccessLevel::Write) {
+        return refusal
+    }
+    let config = context.config()
+    if (config.flags & flags::DISABLE_UPLOAD) != 0 {
+        return feature_disabled("Uploading")
+    }
+    if request.header("Content-Range").is_some() {
+        return Response::text(400, "Content-Range is not supported on PUT; send the whole file")
+    }
+    let principal = dav_principal(context, request)
+    let relpath = dav_relpath(request)
+    if let Some(leaf) = leaf_name(&relpath) {
+        if let Some(err) = names::unsafe_new_name_error(&leaf) {
+            return Response::text(400, &err.message)
+        }
+    }
+    let target = resolve_new_write(&principal.root, &relpath).map_err(
+        fn(err) { policy_refusal(&err) },
+    )?
+    // RFC 4918: PUT to a collection is 405. The served root is always one, and
+    // this is also what stops `PUT /dav/` from soft-deleting the whole tree.
+    if is_served_root(&principal.root, &target) {
+        return Response::new(405)
+    }
+    if let Ok(meta) = fs::stat(&target) {
+        if meta.is_dir() {
+            return Response::new(405)
+        }
+    }
+    let Some(parent) = parent_of(&target) else {
+        return Response::new(409)
+    }
+    let Ok(meta) = fs::stat(&parent) else {
+        return Response::new(409)
+    }
+    if !meta.is_dir() {
+        return Response::new(409)
+    }
+    if let Some(refusal) = put_precondition_failure(request, &target) {
+        return refusal
+    }
+    if let Some(refusal) = deny_if_locked(request, &target, false, &principal.name) {
+        return refusal
+    }
+    let existed = fs::exists(&target)
+    let ceiling = match config.number("maxuploadbytes", DEFAULT_MAX_UPLOAD_BYTES as i64) {
+        found if found > 0 => u64::saturating_from(found)
+        _ => DEFAULT_MAX_UPLOAD_BYTES
+    }
+    if let Some(found) = request.header("Content-Length") {
+        if let Ok(declared) = found.trim().parse::<u64>() {
+            if declared > ceiling {
+                return Response::text(
+                    413,
+                    &format(
+                        "Upload rejected: Content-Length {declared} exceeds limit of {ceiling} bytes",
+                    ),
+                )
+            }
+        }
+    }
+    // Stage the whole body beside the destination, then rename it into place —
+    // never truncate the target up front.
+    let mut writer = upload::WholeWriter::open(&target, &principal.root, ceiling).map_err(
+        fn(err) { policy_refusal(&err) },
+    )?
+    // The body arrives at the client's pace: leave the worker pool.
+    let _ = std::net::detach()
+    let mut buffer: Vec<u8> = Vec::new()
+    for filled in 0..65_536 {
+        buffer.push(0)
+    }
+    loop {
+        let Ok(read) = request.body.read(&mut buffer) else {
+            writer.abort()
+            return Response::text(500, "Upload aborted: the connection failed")
+        }
+        if read == 0 {
+            break
+        }
+        if let Err(err) = writer.write(&buffer[..read]) {
+            writer.abort()
+            return match err.code {
+                "too-large" => Response::text(413, &err.message)
+                _ => Response::text(500, &err.message)
+            }
+        }
+    }
+    if let Err(err) = writer.finish() {
+        return match err.code {
+            "too-large" => Response::text(413, &err.message)
+            _ => Response::text(500, &err.message)
+        }
+    }
+    let mut shown: Vec<String> = Vec::new()
+    shown.push(resolve::display_path(&principal.root, &target))
+    dav_audit(&principal, "PUT", &shown)
+    if existed {
+        Response::new(204)
+    } else {
+        Response::new(201)
+    }
+}
+
+/// The last component of a `/`-prefixed path.
+fn leaf_name(path: &str) -> Option<String> {
+    let trimmed = path.trim_end_matches('/')
+    if trimmed.is_empty() {
+        return None
+    }
+    match trimmed.rfind('/') {
+        Some(at) => Some(String::from(&trimmed[at + 1..]))
+        None => Some(trimmed.to_string())
+    }
+}
+
+/// Whether an `If-Match`/`If-None-Match` list contains `etag`.
+fn etag_list_matches(list: &str, etag: &str) -> bool {
+    for item in list.split(',') {
+        let candidate = item.trim().trim_start_matches("W/")
+        if candidate == etag {
+            return true
+        }
+    }
+    false
+}
+
+/// RFC 7232 preconditions for `PUT`, compared against the destination's
+/// current ETag. This is the lost-update guard.
+fn put_precondition_failure(request: &Request, target: &str) -> Option<Response> {
+    let current = match fs::stat(target) {
+        Ok(meta) => dav_etag(&meta)
+        Err(_) => String::new()
+    }
+    if let Some(found) = header_value(request, "If-Match") {
+        let value = found.trim()
+        let ok = if value == "*" {
+            !current.is_empty()
+        } else {
+            !current.is_empty() && etag_list_matches(value, &current)
+        }
+        if !ok {
+            return Some(Response::new(412))
+        }
+    }
+    if let Some(found) = header_value(request, "If-None-Match") {
+        let value = found.trim()
+        let blocked = if value == "*" {
+            !current.is_empty()
+        } else {
+            !current.is_empty() && etag_list_matches(value, &current)
+        }
+        if blocked {
+            return Some(Response::new(412))
+        }
+    }
+    None
+}
+
+fn mkcol(context: &Context, request: &mut Request) -> Response {
+    if let Some(refusal) = authorize(context, request, AccessLevel::Write) {
+        return refusal
+    }
+    let config = context.config()
+    if (config.flags & flags::DISABLE_NEW_FOLDER) != 0 {
+        return feature_disabled("Creating folders")
+    }
+    let principal = dav_principal(context, request)
+    let relpath = dav_relpath(request)
+    if let Some(leaf) = leaf_name(&relpath) {
+        if let Some(err) = names::unsafe_new_name_error(&leaf) {
+            return Response::text(400, &err.message)
+        }
+    }
+    let target = resolve_new_write(&principal.root, &relpath).map_err(
+        fn(err) { policy_refusal(&err) },
+    )?
+    let body = request.body.read_text(MAX_XML_BODY).unwrap_or_default()
+    if !body.is_empty() {
+        return Response::text(415, "MKCOL takes no request body")
+    }
+    let Some(parent) = parent_of(&target) else {
+        return Response::new(409)
+    }
+    let Ok(meta) = fs::stat(&parent) else {
+        return Response::new(409)
+    }
+    if !meta.is_dir() {
+        return Response::new(409)
+    }
+    if fs::exists(&target) {
+        let mut response = method_not_allowed()
+        response.set_header("Allow", DAV_ALLOW)
+        return response
+    }
+    if let Some(refusal) = deny_if_locked(request, &target, false, &principal.name) {
+        return refusal
+    }
+    match fs::mkdir(&target, 493) {
+        Ok(_) => {
+            let mut shown: Vec<String> = Vec::new()
+            shown.push(resolve::display_path(&principal.root, &target))
+            dav_audit(&principal, "MKCOL", &shown)
+            Response::new(201)
+        }
+        Err(why) => Response::text(500, &why.message())
+    }
+}
+
+fn delete(context: &Context, request: &Request) -> Response {
+    if let Some(refusal) = authorize(context, request, AccessLevel::Write) {
+        return refusal
+    }
+    let config = context.config()
+    if (config.flags & flags::DISABLE_DELETE) != 0 {
+        return feature_disabled("Deleting")
+    }
+    let principal = dav_principal(context, request)
+    let relpath = dav_relpath(request)
+    let resolved = resolve_existing_for_write(context, &principal.root, &relpath)
+    let target = resolved.map_err(fn(err) { policy_refusal(&err) })?
+    if is_served_root(&principal.root, &target) {
+        return Response::text(403, "The served root cannot be deleted")
+    }
+    // `subtree: true` — removing `/a` must be refused while anything under
+    // `/a` is locked.
+    if let Some(refusal) = deny_if_locked(request, &target, true, &principal.name) {
+        return refusal
+    }
+    if names::is_soft_deleted(&target) {
+        if (config.flags & flags::DISABLE_PERMANENT_DELETE) != 0 {
+            return feature_disabled("Permanent deletion")
+        }
+        return Response::text(
+            403,
+            "This entry is already in the trash. WebDAV cannot request a permanent delete; empty the recycle bin from the web UI.",
+        )
+    }
+    let shown = resolve::display_path(&principal.root, &target)
+    match upload::soft_delete_for_overwrite(&target, &principal.root) {
+        Ok(_) => {
+            davlocks::release_covering(&target, true)
+            let mut paths: Vec<String> = Vec::new()
+            paths.push(shown)
+            dav_audit(&principal, "DELETE", &paths)
+            Response::new(204)
+        }
+        Err(why) => io_error_response(&why)
+    }
+}
+
+fn move_or_copy(context: &Context, request: &Request, is_move: bool) -> Response {
+    if let Some(refusal) = authorize(context, request, AccessLevel::Write) {
+        return refusal
+    }
+    // A copy may be large: leave the worker pool.
+    let _ = std::net::detach()
+    let config = context.config()
+    let principal = dav_principal(context, request)
+    let root = principal.root.clone()
+    let relpath = dav_relpath(request)
+    // A MOVE removes its source, so the source is a write; a COPY only reads
+    // it — the one documented exception.
+    let source = if is_move {
+        resolve_existing_for_write(context, &root, &relpath).map_err(
+            fn(err) { policy_refusal(&err) },
+        )?
+    } else {
+        let Some(found) = resolve_existing(context, &root, &relpath) else {
+            return Response::new(404)
+        }
+        found
+    }
+    let destrel = match parse_destination(request.header("Destination"), request.header("Host")) {
+        Ok(found) => found
+        Err(DestinationProblem::Unusable) => return Response::new(400)
+        // RFC 4918's status for a Destination this server cannot act on.
+        Err(DestinationProblem::ForeignHost) => {
+            return Response::text(
+                502,
+                "Destination names a different server; this server cannot move onto it",
+            )
+        }
+    }
+    if let Some(leaf) = leaf_name(&destrel) {
+        if let Some(err) = names::unsafe_new_name_error(&leaf) {
+            return Response::text(400, &err.message)
+        }
+    }
+    let dest = resolve_new_write(&root, &destrel).map_err(fn(err) { policy_refusal(&err) })?
+    if is_move && is_served_root(&root, &source) {
+        return Response::text(403, "The served root cannot be moved")
+    }
+    if is_served_root(&root, &dest) {
+        return Response::text(403, "The served root cannot be a MOVE/COPY destination")
+    }
+    let source_is_dir = match fs::lstat(&source) {
+        Ok(meta) => meta.is_dir()
+        Err(_) => false
+    }
+    // A destination inside the source has no cycle detection in either verb's
+    // implementation.
+    if source_is_dir && resolve::under(&dest, &source) && dest != source {
+        return Response::text(403, "A folder cannot be moved or copied into itself")
+    }
+    // RFC 4918 3.8.5: source and destination identical is 403, compared as the
+    // decoded request paths.
+    if trim_slash(&relpath) == trim_slash(&destrel) {
+        return Response::text(403, "Source and destination are the same resource")
+    }
+    let dest_existed = fs::exists(&dest)
+    if dest_existed && !overwrite_allowed(request) {
+        return Response::new(412)
+    }
+    if is_move {
+        let renaming = parent_of(&source) == parent_of(&dest)
+        if renaming && (config.flags & flags::DISABLE_RENAME) != 0 {
+            return feature_disabled("Renaming")
+        }
+        if !renaming && (config.flags & flags::DISABLE_MOVE) != 0 {
+            return feature_disabled("Moving")
+        }
+    } else {
+        if (config.flags & flags::DISABLE_COPY) != 0 {
+            return feature_disabled("Copying")
+        }
+    }
+    let Some(parent) = parent_of(&dest) else {
+        return Response::new(409)
+    }
+    let Ok(meta) = fs::stat(&parent) else {
+        return Response::new(409)
+    }
+    if !meta.is_dir() {
+        return Response::new(409)
+    }
+    if dest_existed {
+        if let Err(err) = resolve::authorize_mutation(&root, &dest, Audience::Served) {
+            return policy_refusal(&err)
+        }
+    }
+    if is_move {
+        if let Some(refusal) = deny_if_locked(request, &source, true, &principal.name) {
+            return refusal
+        }
+    }
+    if let Some(refusal) = deny_if_locked(request, &dest, true, &principal.name) {
+        return refusal
+    }
+    let shallow_copy = !is_move && source_is_dir &&
+        match header_value(request, "Depth") {
+            Some(found) => found.trim() == "0"
+            None => false
+        }
+    if dest_existed {
+        if let Err(why) = upload::soft_delete_for_overwrite(&dest, &root) {
+            if *why.kind() != std::io::ErrorKind::NotFound {
+                return io_error_response(&why)
+            }
+        }
+    }
+    let outcome = if is_move {
+        transfer::move_entry(&source, &dest)
+    } else {
+        if shallow_copy {
+            fs::mkdir(&dest, 493)
+        } else {
+            transfer::copy_entry(&source, &dest)
+        }
+    }
+    if let Err(why) = outcome {
+        return io_error_response(&why)
+    }
+    // Locks follow the resource, not the path.
+    if dest_existed {
+        davlocks::release_covering(&dest, true)
+    }
+    if is_move {
+        davlocks::rename_covering(&source, &dest, true)
+    }
+    let mut audited: Vec<String> = Vec::new()
+    audited.push(resolve::display_path(&root, &source))
+    audited.push(resolve::display_path(&root, &dest))
+    dav_audit(
+        &principal,
+        if is_move {
+            "MOVE"
+        } else {
+            "COPY"
+        },
+        &audited,
+    )
+    if dest_existed {
+        Response::new(204)
+    } else {
+        Response::new(201)
+    }
+}
+
+fn trim_slash(path: &str) -> &str {
+    path.strip_suffix('/').unwrap_or(path)
+}
+
+/// Whether an `Overwrite` header permits clobbering an existing destination.
+/// Absent means `T`.
+fn overwrite_allowed(request: &Request) -> bool {
+    match request.header("Overwrite") {
+        Some(found) => found.trim().to_lowercase() != "f"
+        None => true
+    }
+}
+
+/// A failed DAV write's status: a destination taken by a concurrent request is
+/// `412`, a source that vanished is `404`, the rest `500`.
+fn io_error_response(err: &std::io::Error) -> Response {
+    match err.kind() {
+        std::io::ErrorKind::AlreadyExists => Response::new(412)
+        std::io::ErrorKind::NotFound => Response::new(404)
+        _ => Response::text(500, &err.message())
+    }
+}
+
+#[test]
+fn a_percent_triplet_decodes_but_a_slash_does_not() {
+    assert(decode_tail("/a%2Bb.txt") == "/a+b.txt", "a plus is decoded")
+    assert(decode_tail("/a%25b") == "/a%b", "a percent is decoded")
+    assert(decode_tail("/a%2Fb") == "/a%2Fb", "a slash stays encoded")
+    assert(decode_tail("/plain") == "/plain", "nothing to decode")
+}
+
+#[test]
+fn a_propfind_body_says_what_it_wants() {
+    match parse_propfind_want("") {
+        PropfindWant::All => {}
+        _ => panic("an empty body means allprop")
+    }
+    match parse_propfind_want("<D:propfind><D:allprop/></D:propfind>") {
+        PropfindWant::All => {}
+        _ => panic("allprop")
+    }
+    match parse_propfind_want("<D:propfind><D:propname/></D:propfind>") {
+        PropfindWant::NamesOnly => {}
+        _ => panic("propname")
+    }
+    let PropfindWant::Named(names) = parse_propfind_want(
+        "<D:propfind><D:prop><D:getetag/></D:prop></D:propfind>",
+    ) else {
+        panic("a named prop list")
+    }
+    assert(names.len() == 1, "one name")
+    assert(names[0] == "getetag", "the name")
+}
+
+#[test]
+fn a_destination_header_strips_the_mount_and_the_host() {
+    let Ok(found) = parse_destination(
+        Some("http://127.0.0.1:9/dav/a%20b.txt"),
+        Some("127.0.0.1:9"),
+    ) else {
+        panic("a same-host destination parses")
+    }
+    assert(found == "/a b.txt", "the decoded relpath")
+    match parse_destination(Some("http://other.example/dav/x"), Some("127.0.0.1:9")) {
+        Err(DestinationProblem::ForeignHost) => {}
+        _ => panic("another host is refused")
+    }
+    let Ok(found) = parse_destination(Some("/dav/x"), None) else {
+        panic("an absolute path parses")
+    }
+    assert(found == "/x", "an absolute path needs no host")
+    match parse_destination(Some("/notdav/x"), None) {
+        Err(DestinationProblem::Unusable) => {}
+        _ => panic("a path outside /dav is unusable")
+    }
+}
+
+#[test]
+fn a_long_lock_owner_is_cut_between_characters() {
+    let long = format("a{}", "\u{e9}".repeat(400))
+    let owner = owner_from_lock_body(&format("<D:owner>{long}</D:owner>"))
+    assert_eq(owner.len(), 511)
+    assert(long.starts_with(owner.as_str()), "a prefix")
+    assert_eq(owner_from_lock_body("<owner> me </owner>"), "me")
+}

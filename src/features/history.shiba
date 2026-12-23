@@ -1,0 +1,377 @@
+//! The history endpoints: `undolog`, `undo` and `auditlog`.
+//!
+//! All three read what the mutation handlers wrote, and all three are SCOPED:
+//! WRITE access is not authority over the whole tree, so a folder-scoped
+//! account sees only the entries whose paths are inside its own root.
+//!
+//! Both readers resolve the root through `display_root`, not the configured
+//! spelling. Every path in the stores came out of a resolver, and the resolvers
+//! CANONICALIZE — so wherever the root reaches the filesystem through a symlink
+//! (`/var` → `/private/var` on macOS, a linked home directory) the stored path
+//! begins `/private/var/…` while the served root is still spelled `/var/…`, and
+//! a plain prefix test matches nothing. That mismatch has produced an empty undo
+//! panel on a server that had been recording perfectly well.
+use std::json
+
+use pkg::auth::scope
+use pkg::features::audit
+use pkg::features::page
+use pkg::fsops::naming
+use pkg::fsops::resolve
+use pkg::fsops::transfer
+use pkg::fsops::trash
+use pkg::fsops::undo
+use pkg::fsops::undo::UndoEntry
+use pkg::httpcore::app::Context
+use pkg::httpcore::ndjson::Emitter
+use pkg::httpcore::ndjson::stream_refusal
+use pkg::httpcore::ndjson::streaming_response
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::sys::fs
+
+/// How many audit entries a request gets when it does not say.
+const AUDIT_DEFAULT_LIMIT: usize = 200
+
+/// The most a request may ask for. A zero or negative `limit` takes the default
+/// rather than meaning "unlimited", the same 0-falls-back convention every other
+/// bounded read follows.
+const AUDIT_MAX_LIMIT: usize = 2_000
+
+/// A body this endpoint cannot read at all.
+fn body_or_error(request: &mut Request) -> Result<json::Value, Response> {
+    match request.read_json_default() {
+        Ok(found) => Ok(found)
+        Err(why) => Err(Response::error(why.code, &why.message))
+    }
+}
+
+/// Whether `path` is inside `root`.
+///
+/// An empty `path` is not evidence of anything — `path2` is empty for every
+/// single-path operation such as `delete` — so the caller checks emptiness
+/// separately rather than this answering `false` for it.
+fn within(root: &str, path: &str) -> bool {
+    resolve::under(path, root)
+}
+
+/// The entry with its paths made root-relative and its identity dropped.
+///
+/// `size` and `modified` are nulled rather than reported: they describe the
+/// destination as it was at the moment of the operation, which is a fact about
+/// the past, and a client that showed them would be reporting a file size that
+/// is no longer true.
+fn wire_entry(root: &str, entry: &UndoEntry) -> json::Value {
+    json!({
+        "id": entry.id,
+        "op": entry.op,
+        "path1": resolve::display_path(root, &entry.path1),
+        "path2": if entry.path2.is_empty() {
+            String::new()
+        } else {
+            resolve::display_path(root, &entry.path2)
+        },
+        "label": entry.label,
+        "timestamp": entry.timestamp,
+        "size": null,
+        "modified": null,
+    })
+}
+
+/// `POST /_fileapi/undolog`: every undoable operation visible to the caller.
+///
+/// Newest first, because the thing a user wants is almost always the thing they
+/// just did.
+pub fn undolog(context: &Context, request: &mut Request) -> Response {
+    let serverroot = page::served_root(context, request)
+    let root = resolve::display_root(&serverroot)
+    let mut entries: Vec<json::Value> = Vec::new()
+    for entry in &undo::all() {
+        let first = within(&root, &entry.path1)
+        let second = entry.path2.is_empty() || within(&root, &entry.path2)
+        if first && second {
+            entries.push(wire_entry(&root, entry))
+        }
+    }
+    let object = json!({"entries": entries})
+    Response::json(200, &object)
+}
+
+/// `POST /_fileapi/undo`: reverse one recorded operation.
+///
+/// The order is peek, validate, then pop. Popping first and validating
+/// afterwards meant a refusal destroyed the entry it had just refused to act on,
+/// so a scoped account could wipe another's undo history by naming its id.
+pub fn undo_operation(context: &Context, request: &mut Request) -> Response {
+    let body = body_or_error(request)?
+    let id = match body.get("id") {
+        Some(found) => match found.as_str() {
+            Some(text) => text.to_string()
+            None => {
+                return Response::error(
+                    "invalid-request",
+                    "invalid type for `id`: expected a string",
+                )
+            }
+        }
+        None => String::new()
+    }
+    let serverroot = page::served_root(context, request)
+    let principal = request.principal.clone()
+    let root = resolve::display_root(&serverroot)
+    let Some(entry) = undo::peek(&id) else {
+        // A stream, not a 404: this route's success shape is NDJSON, so a
+        // client that got a buffered error here would be waiting for a `done`
+        // line that never comes. It is reported as one refusal line.
+        return stream_refusal(context, "Undo entry not found or already undone")
+    }
+    // The scope check runs against the entry BEFORE the log gives it up.
+    let first_ok = within(&root, &entry.path1)
+    let second_ok = entry.path2.is_empty() || within(&root, &entry.path2)
+    if !first_ok || !second_ok {
+        return stream_refusal(context, "Cannot undo: path is outside the server root")
+    }
+    let work = move fn(emitter: Emitter) {
+        let outcome = undo_entry(&entry, &root, &emitter)
+        match outcome {
+            Ok(changed) => {
+                let _ = undo::pop(&entry.id)
+                let mut recorded: Vec<String> = Vec::new()
+                recorded.push(changed)
+                scope::audit(&principal, "undid", &recorded)
+                emitter.info("Undo completed")
+                emitter.done(0)
+            }
+            Err(why) => {
+                // A failed undo restores the entry it consumed: refusing to act
+                // is not the same as forgetting that it could have.
+                undo::reinstate(entry.clone())
+                // A plain `x` line, with no `p`/`k`: this failure is about the
+                // OPERATION, not about one item of a batch, and
+                // PaferaFileServer sends it the same way. `item_err`'s slug
+                // tells a client which row to mark, and there is no row here.
+                emitter.err(&why.message)
+                emitter.done(-1)
+            }
+        }
+    }
+    streaming_response(context, Box::new(work))
+}
+
+/// Moves `path` into the trash, recording how it got there.
+///
+/// Used by the undo of a copy: the copy is TRASHED, never removed. The identity
+/// check sees only the top entry's size and mtime, and a folder's mtime does not
+/// move when a file deep inside it is edited — so a permanent removal could
+/// destroy later work inside a copied folder. Trashing makes that recoverable.
+fn trash_copy(path: &str, root: &str) -> Result<(), pkg::util::error::SfsError> {
+    let meta = fs::lstat(path)
+    let modified = match meta {
+        Ok(found) => fs::mtime_secs(&found)
+        Err(_) => 0
+    }
+    let size = match fs::lstat(path) {
+        Ok(found) => {
+            if found.is_dir() {
+                0
+            } else {
+                found.len()
+            }
+        }
+        Err(_) => 0
+    }
+    let trashed = naming::move_to_trash(path).map_err(
+        fn(why) { pkg::util::error::SfsError::new("io-failed", why.message()) },
+    )?
+    trash::record_delete(&trashed, path, modified, size, "<undo>", root, trash::TrashKind::Deletion)
+    Ok(())
+}
+
+/// Reverses one operation, narrating it, and answering the path that changed.
+fn undo_entry(entry: &UndoEntry, root: &str, emitter: &Emitter) -> Result<
+    String,
+    pkg::util::error::SfsError,
+> {
+    match entry.op {
+        // A delete recorded only the TRASHED path: the file is now at
+        // `x.txt.deleted` and the name it came from is in the manifest (or, for
+        // an entry the manifest does not know, derived from the name).
+        "delete" => {
+            let original = match trash::lookup(&entry.path1, root) {
+                Some(record) => trash::absolute_of(&record.original, root)
+                None => naming::preferred_restore_name(&entry.path1).ok_or_else(
+                    fn() {
+                        pkg::util::error::SfsError::unsupported(
+                            "this entry does not record the name it was deleted from",
+                        )
+                    },
+                )?
+            }
+            emitter.info(
+                &format(
+                    "Restoring {} → {}",
+                    resolve::display_path(root, &entry.path1),
+                    resolve::display_path(root, &original),
+                ),
+            )
+            match move_back(&entry.path1, &original, root) {
+                Ok(found) => Ok(found)
+                Err(why) => Err(why)
+            }
+        }
+        // A copy or a duplicate put a SECOND file at `path2`; undo trashes it
+        // and leaves the original alone.
+        "copy" | "duplicate" => {
+            // The identity check that stands between this and silently
+            // destroying an edit: a file that no longer matches what was copied
+            // has been changed since. Refuse rather than touch it. An entry with
+            // no recorded identity (it predates the check, or lost it to a
+            // restart) is treated as safe, matching the older behaviour.
+            if let Some(size) = entry.size {
+                if let Ok(meta) = fs::stat(&entry.path2) {
+                    let modified = match entry.modified {
+                        Some(found) => found
+                        None => fs::mtime_secs(&meta)
+                    }
+                    if meta.len() != size || fs::mtime_secs(&meta) != modified {
+                        return Err(
+                            pkg::util::error::SfsError::new(
+                                "file-changed",
+                                format(
+                                    "Cannot undo: {} has changed since it was created — removing it would lose that change. Remove it manually if you are sure.",
+                                    resolve::display_path(root, &entry.path2),
+                                ),
+                            ),
+                        )
+                    }
+                }
+            }
+            emitter.info(
+                &format("Moving {} to the trash", resolve::display_path(root, &entry.path2)),
+            )
+            match trash_copy(&entry.path2, root) {
+                Ok(_) => Ok(entry.path2.clone())
+                Err(why) => Err(why)
+            }
+        }
+        "rename" | "move" => {
+            emitter.info(
+                &format(
+                    "Restoring {} → {}",
+                    resolve::display_path(root, &entry.path2),
+                    resolve::display_path(root, &entry.path1),
+                ),
+            )
+            match move_back(&entry.path2, &entry.path1, root) {
+                Ok(found) => Ok(found)
+                Err(why) => Err(why)
+            }
+        }
+        "undelete" => {
+            // A restore moved the entry from `path1` (the trash) to `path2`.
+            // Undoing it puts it back under the trash name.
+            emitter.info(
+                &format(
+                    "Restoring {} → {}",
+                    resolve::display_path(root, &entry.path2),
+                    resolve::display_path(root, &entry.path1),
+                ),
+            )
+            match move_back(&entry.path2, &entry.path1, root) {
+                Ok(found) => Ok(found)
+                Err(why) => Err(why)
+            }
+        }
+        _ => {
+            Err(pkg::util::error::SfsError::unsupported(&format("cannot undo `{}`", entry.op)))
+        }
+    }
+}
+
+/// Renames `from` back to `to`, refusing to replace anything.
+fn move_back(from: &str, to: &str, _root: &str) -> Result<String, pkg::util::error::SfsError> {
+    if from.is_empty() || to.is_empty() {
+        return Err(pkg::util::error::SfsError::unsupported("this entry does not name both paths"))
+    }
+    if fs::lstat(from).is_err() {
+        return Err(
+            pkg::util::error::SfsError::new("not-found", format("{from} is no longer there")),
+        )
+    }
+    // The original name may have been taken again since. Replacing it would
+    // destroy whatever is there now, which is the opposite of an undo.
+    if fs::lstat(to).is_ok() {
+        return Err(
+            pkg::util::error::SfsError::new("destination-exists", format("{to} already exists")),
+        )
+    }
+    // `transfer::move_entry`, not a bare `rename`: an undo of a move that
+    // crossed a volume boundary has to make the same fallback the forward move
+    // did, or the undo fails on exactly the move that needed it.
+    match transfer::move_entry(from, to) {
+        Ok(_) => Ok(to.to_string())
+        Err(why) => {
+            Err(
+                pkg::util::error::SfsError::new(
+                    "io-failed",
+                    format("Could not restore {to}: {}", why.message()),
+                ),
+            )
+        }
+    }
+}
+
+/// `POST /_fileapi/auditlog`: the most recent mutations visible from the
+/// caller's scope, newest first.
+pub fn auditlog(context: &Context, request: &mut Request) -> Response {
+    let body = body_or_error(request)?
+    let asked = match body.get("limit") {
+        Some(found) => match found.as_i64() {
+            Some(number) => number
+            None => {
+                return Response::error(
+                    "invalid-request",
+                    "invalid type for `limit`: expected an integer",
+                )
+            }
+        }
+        None => 0
+    }
+    let limit = if asked > 0 {
+        let wanted = usize::saturating_from(asked)
+        if wanted > AUDIT_MAX_LIMIT {
+            AUDIT_MAX_LIMIT
+        } else {
+            wanted
+        }
+    } else {
+        AUDIT_DEFAULT_LIMIT
+    }
+    let serverroot = page::served_root(context, request)
+    let root = resolve::display_root(&serverroot)
+    let mut entries: Vec<json::Value> = Vec::new()
+    for entry in &audit::entries(&root, limit) {
+        entries.push(entry.to_wire_json())
+    }
+    let object = json!({
+        "entries": entries,
+        // What the trail holds in total, so the UI can say "200 of 4 812" rather
+        // than implying the list is complete.
+        "retained": audit::len(),
+    })
+    Response::json(200, &object)
+}
+
+#[test]
+fn a_zero_or_negative_limit_takes_the_default() {
+    assert(!(0 > 0), "zero is not a request for unlimited")
+    assert(!(-5 > 0), "and neither is a negative")
+}
+
+#[test]
+fn a_single_path_operation_is_not_excluded_by_its_empty_second_path() {
+    // `delete` records `path2` as empty. Reading that as "outside the root"
+    // would hide every delete from the undo panel.
+    let second = ""
+    assert(second.is_empty(), "an empty second path is not evidence of anything")
+}

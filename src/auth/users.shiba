@@ -1,0 +1,124 @@
+//! The named accounts a `users` array describes.
+//!
+//! An entry that cannot be a credential is dropped rather than refused — no
+//! name, no password, a level that is not one of the four, or a name an earlier
+//! entry already took — because one typo in one account must not take the whole
+//! server down.
+use std::json
+
+use pkg::auth::scope::AccessLevel
+use pkg::auth::scope::resolve_configured_root
+use pkg::crypto
+use pkg::crypto::argon2
+
+/// One configured account.
+#[derive(Clone, Deserialize)]
+#[json(lenient)]
+pub struct Account {
+    pub name: String
+    /// The stored secret: a PHC string, or plaintext not yet migrated.
+    pub password: String
+    /// The scope under the served root; `/` is the whole root.
+    pub root: String
+    /// One of the four, else the entry is dropped.
+    #[json(error = "level")]
+    pub level: AccessLevel
+    pub quotabytes: i64
+}
+
+/// The accounts `document` names, in file order.
+pub fn load(document: &json::Value, serverroot: &str) -> Vec<Account> {
+    let mut out: Vec<Account> = Vec::new()
+    let Some(value) = document.get("users") else {
+        return out
+    }
+    let Some(items) = value.as_array() else {
+        return out
+    }
+    for entry in items {
+        // A non-object entry or a level not one of the four fails the read.
+        let Ok(mut found) = json::from_value::<Account>(entry) else {
+            continue
+        }
+        if found.name.is_empty() || found.password.is_empty() || truthy(entry.get("disabled")) {
+            continue
+        }
+        let mut duplicate = false
+        for known in &out {
+            if known.name == found.name {
+                duplicate = true
+            }
+        }
+        if duplicate {
+            continue
+        }
+        found.root = resolve_configured_root(serverroot, &found.root)
+        out.push(found)
+    }
+    out
+}
+
+/// The index of the account whose password is `candidate`.
+///
+/// Every account is compared even after one matches, so the time taken does
+/// not say which entry of the file the password belongs to.
+pub fn identify(accounts: &[Account], candidate: &str) -> Option<usize> {
+    let mut found: Option<usize> = None
+    for (index, account) in accounts.iter().enumerate() {
+        if argon2::password_matches(&account.password, candidate) {
+            found = Some(index)
+        }
+    }
+    found
+}
+
+/// The stamp a session records for `account`: 32 hex characters over its
+/// name, level, root and stored secret.
+///
+/// A session carries it so that a password change, a level change, a root
+/// change, a disable or a delete invalidates the cookie that was minted from
+/// the old value — without storing anything per session on the server.
+pub fn stamp(account: &Account) -> String {
+    let mut data: Vec<u8> = Vec::new()
+    data.extend_from_slice(b"shibafileserver-account-stamp\0")
+    let fields: [&str; 4] = [
+        &account.name,
+        account.level.as_str(),
+        &account.root,
+        &account.password,
+    ]
+    for field in fields {
+        data.extend_from_slice(field.as_bytes())
+        data.push(0)
+    }
+    let digest = crypto::sha256(&data[..])
+    crypto::to_hex(&digest[..16])
+}
+
+/// The index of the account named `name`, if the config still has one.
+pub fn find(accounts: &[Account], name: &str) -> Option<usize> {
+    for (index, account) in accounts.iter().enumerate() {
+        if account.name == name {
+            return Some(index)
+        }
+    }
+    None
+}
+
+/// The spellings `disabled` accepts.
+fn truthy(value: Option<&json::Value>) -> bool {
+    let Some(found) = value else {
+        return false
+    }
+    if found.is_bool() {
+        return found.as_bool().unwrap_or(false)
+    }
+    if found.is_number() {
+        return found.as_i64().unwrap_or(0) != 0
+    }
+    let Some(text) = found.as_str() else {
+        return false
+    }
+    let lowered = text.to_lowercase()
+    lowered == "1" || lowered == "true" || lowered == "yes" || lowered == "on"
+}

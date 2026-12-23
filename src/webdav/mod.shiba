@@ -1,0 +1,3 @@
+//! The WebDAV endpoint under `/dav`: the lock table and the verbs.
+pub use pkg::webdav::davlocks
+pub use pkg::webdav::handler

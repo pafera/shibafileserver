@@ -1,0 +1,11 @@
+[
+  {"status": 200},
+  {"json": {"sha256": "1d054714357ce5ee01723ed91fcaa69206e221faaf9c1fad64f73be2e5d051da", "size": 12}, "status": 200},
+  {"content": "replacement\n"},
+  {"listing": [".hidden", "a.txt", "a.txt.deleted", "b", "doc.pdf", "page.html", "secret", "trash.txt.deleted", "upload.shiba-part", "z10.txt", "z9.txt", "Ünïcode name.txt"]},
+  {"json": {"sha256": "60c8361e4cd63e23721b4aaf83fce3a2b17150e640c5da465ffc3b5fef8c59aa", "size": 19}, "status": 200},
+  {"content": "second replacement\n"},
+  {"listing": [".hidden", "a (2).txt.deleted", "a.txt", "a.txt.deleted", "b", "doc.pdf", "page.html", "secret", "trash.txt.deleted", "upload.shiba-part", "z10.txt", "z9.txt", "Ünïcode name.txt"]},
+  {"json": {"sha256": "04fdb629e33753045990184110d60911d4df650f4633f48f72740266e0830da6", "size": 22}, "status": 200},
+  {"content": "a new file in a folder", "exists": true}
+]

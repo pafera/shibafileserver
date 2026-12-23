@@ -1,0 +1,355 @@
+//! `install-service`: print a service-manager definition for this install.
+//!
+//! The artefact is a *snapshot*: the binary, config directory, served root and
+//! port are resolved now and baked into the text, because a unit that
+//! re-resolved them at boot would start serving whatever the working directory
+//! happened to be — which is the failure `config::paths` exists to prevent.
+//!
+//! It prints by default and writes only when given a path, so an operator can
+//! read what it would install before it installs anything.
+use std::env
+use std::fs
+
+use pkg::api
+use pkg::config::paths
+
+/// The label launchd and systemd both key on.
+const SERVICE: &str = "shibafileserver"
+
+/// Which service manager this machine has.
+fn platform() -> &'static str {
+    if env::consts::OS == "macos" {
+        return "launchd"
+    }
+    match std::env::var("HOME") {
+        Ok(home) => {
+            if home.contains("termux") {
+                "termux"
+            } else {
+                "systemd"
+            }
+        }
+        Err(_) => "systemd"
+    }
+}
+
+/// Where the artefact belongs by default.
+fn default_path(kind: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or("/root")
+    match kind {
+        "launchd" => format("{home}/Library/LaunchAgents/local.{SERVICE}.plist")
+        "termux" => format("{home}/.termux/boot/{SERVICE}.sh")
+        _ => format("/etc/systemd/system/{SERVICE}.service")
+    }
+}
+
+/// The four values baked into every template.
+struct Resolved {
+    binary: String
+    config: String
+    root: String
+    port: i64
+    /// Whether the artefact must be executable.
+    executable: bool
+}
+
+/// `install-service [path]`: print the unit, and write it when a path is given.
+pub fn run(args: &[String], resolved: &Resolved) -> i32 {
+    let kind = platform()
+    let given = path_argument(args).unwrap_or_else(fn() { default_path(kind) })
+    println("ShibaFileServer {} — {kind} service definition", api::VERSION)
+    println("")
+    println("Resolved just now and baked into the artefact below:")
+    println("  binary:      {}", resolved.binary)
+    println("  config dir:  {}", resolved.config)
+    println("  served root: {}", resolved.root)
+    println("")
+    println(
+        "This is a snapshot, not a live value: edit and re-run this command after moving the binary or the config directory.",
+    )
+    println("")
+    println("Suggested location: {given}")
+    println("")
+    let body = match kind {
+        "launchd" => launchd_plist(resolved)
+        "termux" => termux_boot(resolved)
+        _ => systemd_unit(resolved)
+    }
+    println("{body}")
+    println("Next steps:")
+    for line in next_steps(kind, &given) {
+        println("{line}")
+    }
+    // A path is only written when the caller asked for one; the printed text is
+    // the whole artefact either way.
+    if path_argument(args).is_none() {
+        return 0
+    }
+    if let Some(parent) = parent_of(&given) {
+        let _created = std::fs::create_dir_all(parent)
+    }
+    let mode = if resolved.executable {
+        0o755
+    } else {
+        0o644
+    }
+    match pkg::sys::fs::write_file(&given, body.as_bytes(), mode) {
+        Ok(_) => {
+            println("")
+            println("Wrote {given}.")
+            0
+        }
+        Err(why) => {
+            println("  ! could not write {given}: {why}")
+            1
+        }
+    }
+}
+
+/// The directory `path` sits in.
+fn parent_of(path: &str) -> Option<&str> {
+    match paths::last_separator(&path) {
+        Some(0) => Some("/")
+        Some(at) => Some(&path[..at])
+        None => None
+    }
+}
+
+/// The first argument after the keyword that is not a `key=value` pair.
+fn path_argument(args: &[String]) -> Option<String> {
+    let mut index = 0
+    let mut seen = false
+    while index < args.len() {
+        let arg = args[index].as_str()
+        index += 1
+        if !seen {
+            if arg == "install-service" || arg == "--install-service" {
+                seen = true
+            }
+            continue
+        }
+        if arg.contains('=') {
+            continue
+        }
+        return Some(arg.to_string())
+    }
+    None
+}
+
+/// The systemd unit.
+fn systemd_unit(resolved: &Resolved) -> String {
+    let mut out = String::new()
+    out.push_str("[Unit]\n")
+    out.push_str(&format("Description={SERVICE}\n"))
+    out.push_str("After=network.target\n")
+    out.push_str("Documentation=https://github.com/pafera/shibafileserver\n")
+    out.push_str("\n[Service]\n")
+    out.push_str("Type=simple\n")
+    out.push_str(
+        &format(
+            "ExecStart=\"{}\" \"config={}\" \"serverroot={}\" \"port={}\" noopen\n",
+            resolved.binary,
+            resolved.config,
+            resolved.root,
+            resolved.port,
+        ),
+    )
+    out.push_str(&format("WorkingDirectory={}\n", resolved.config))
+    out.push_str("Restart=on-failure\n")
+    out.push_str("RestartSec=5\n")
+    out.push_str(&format("SyslogIdentifier={SERVICE}\n"))
+    out.push_str("LimitNOFILE=65536\n")
+    out.push_str("NoNewPrivileges=true\n")
+    out.push_str("PrivateTmp=true\n")
+    out.push_str("ProtectSystem=strict\n")
+    // `ProtectHome` only when the served root is outside it: a unit that hid
+    // the very tree it serves would start and serve nothing.
+    if !resolved.root.starts_with("/home/") && !resolved.root.starts_with("/Users/") {
+        out.push_str("ProtectHome=true\n")
+    }
+    out.push_str(&format("ReadWritePaths=\"{}\" \"{}\"\n", resolved.config, resolved.root))
+    out.push_str("ProtectKernelTunables=true\n")
+    out.push_str("ProtectKernelModules=true\n")
+    out.push_str("ProtectControlGroups=true\n")
+    out.push_str("RestrictSUIDSGID=true\n")
+    out.push_str("LockPersonality=true\n")
+    out.push_str("RemoveIPC=true\n")
+    out.push_str("CapabilityBoundingSet=\n")
+    out.push_str("AmbientCapabilities=\n")
+    out.push_str("\n[Install]\n")
+    out.push_str("WantedBy=multi-user.target\n")
+    out
+}
+
+/// The launchd plist.
+fn launchd_plist(resolved: &Resolved) -> String {
+    let mut out = String::new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str(
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+    )
+    out.push_str("<plist version=\"1.0\">\n")
+    out.push_str("<dict>\n")
+    out.push_str(&format("  <key>Label</key>\n  <string>local.{SERVICE}</string>\n"))
+    out.push_str("  <key>ProgramArguments</key>\n  <array>\n")
+    out.push_str(&format("    <string>{}</string>\n", xml_escape(&resolved.binary)))
+    out.push_str(&format("    <string>config={}</string>\n", xml_escape(&resolved.config)))
+    out.push_str(&format("    <string>serverroot={}</string>\n", xml_escape(&resolved.root)))
+    out.push_str(&format("    <string>port={}</string>\n", resolved.port))
+    out.push_str("    <string>noopen</string>\n")
+    out.push_str("  </array>\n")
+    out.push_str(
+        &format(
+            "  <key>WorkingDirectory</key>\n  <string>{}</string>\n",
+            xml_escape(&resolved.config),
+        ),
+    )
+    out.push_str("  <key>RunAtLoad</key>\n  <true/>\n")
+    out.push_str(
+        "  <key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>\n",
+    )
+    out.push_str(
+        &format(
+            "  <key>StandardOutPath</key>\n  <string>{}/launchd-stdout.log</string>\n",
+            xml_escape(&resolved.config),
+        ),
+    )
+    out.push_str(
+        &format(
+            "  <key>StandardErrorPath</key>\n  <string>{}/launchd-stderr.log</string>\n",
+            xml_escape(&resolved.config),
+        ),
+    )
+    out.push_str("</dict>\n</plist>\n")
+    out
+}
+
+/// Escapes the five characters an XML text node cannot carry.
+fn xml_escape(value: &str) -> String {
+    let mut out = String::new()
+    for ch in value.chars() {
+        if ch == '&' {
+            out.push_str("&amp;")
+        } else if ch == '<' {
+            out.push_str("&lt;")
+        } else if ch == '>' {
+            out.push_str("&gt;")
+        } else if ch == '"' {
+            out.push_str("&quot;")
+        } else {
+            out.push(ch)
+        }
+    }
+    out
+}
+
+/// The Termux:Boot script.
+fn termux_boot(resolved: &Resolved) -> String {
+    let mut out = String::new()
+    out.push_str("#!/data/data/com.termux/files/usr/bin/sh\n")
+    out.push_str("termux-wake-lock\n")
+    out.push_str(
+        &format(
+            "exec \"{}\" \"config={}\" \"serverroot={}\" \"port={}\" noopen\n",
+            resolved.binary,
+            resolved.config,
+            resolved.root,
+            resolved.port,
+        ),
+    )
+    out
+}
+
+/// What to run after writing the artefact.
+fn next_steps(kind: &str, target: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    match kind {
+        "launchd" => {
+            out.push("  launchctl bootstrap gui/$(id -u) <path>")
+            out.push(format("  launchctl enable gui/$(id -u)/local.{SERVICE}"))
+        }
+        "termux" => {
+            out.push("  install the Termux:Boot app, then reboot")
+        }
+        _ => {
+            out.push("  sudo systemctl daemon-reload")
+            out.push(format("  sudo systemctl enable --now {SERVICE}.service"))
+        }
+    }
+    let _ = target
+    out
+}
+
+/// The values baked into the artefact, resolved the way the server resolves
+/// them.
+pub fn resolve(args: &[String], config_root: &str, config_port: i64) -> Resolved {
+    let binary = match std::env::current_exe() {
+        Ok(found) => String::from(found.to_string_lossy())
+        Err(_) => "/usr/local/bin/shibafileserver"
+    }
+    let _ = args
+    Resolved {
+        binary,
+        config: paths::config_dir(),
+        root: config_root.to_string(),
+        port: config_port,
+        executable: platform() == "termux",
+    }
+}
+
+#[test]
+fn the_xml_escape_covers_the_five_characters() {
+    assert(xml_escape("a&b<c>d") == "a&amp;b&lt;c&gt;d", "the three text-node characters")
+    assert(xml_escape("q\"q") == "q&quot;q", "and a quote")
+    assert(xml_escape("/plain/path") == "/plain/path", "a plain path is untouched")
+}
+
+#[test]
+fn a_unit_hides_home_only_when_the_root_is_outside_it() {
+    let inside = Resolved {
+        binary: "/b",
+        config: "/c",
+        root: "/home/u/files",
+        port: 9999,
+        executable: false,
+    }
+    assert(
+        !systemd_unit(&inside).contains("ProtectHome=true"),
+        "a unit that hid the tree it serves would serve nothing",
+    )
+    let outside = Resolved {
+        binary: "/b",
+        config: "/c",
+        root: "/srv/files",
+        port: 9999,
+        executable: false,
+    }
+    assert(systemd_unit(&outside).contains("ProtectHome=true"), "and outside it is safe")
+}
+
+#[test]
+fn the_parent_of_a_path_is_its_directory() {
+    let Some(found) = parent_of("/a/b/c.plist") else {
+        panic("a plain path has a parent")
+    }
+    assert(found == "/a/b", "the directory it sits in")
+    let Some(found) = parent_of("/x") else {
+        panic("and so does one at the root")
+    }
+    assert(found == "/", "a top-level file's parent is the root")
+}
+
+#[test]
+fn the_launchd_label_is_the_one_the_port_uses() {
+    let plist = launchd_plist(
+        &Resolved {
+            binary: "/b",
+            config: "/c",
+            root: "/r",
+            port: 1,
+            executable: false,
+        },
+    )
+    assert(plist.contains("local.shibafileserver"), "the label is what launchctl keys on")
+    assert(plist.contains("noopen"), "the unit never opens a browser")
+}

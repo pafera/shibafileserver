@@ -1,0 +1,7 @@
+[
+  {"status": 200},
+  {"lines": [{"n": 0, "p": "/photo.jpg", "t": "f"}, {"l": "🖼️ Converting /photo.jpg → jpg 800", "t": "i"}, {"l": "✅ Wrote /photo - 800 q85.jpg", "t": "i"}, {"c": 0, "n": 0, "p": "/photo.jpg", "t": "f"}, {"c": 0, "t": "d"}], "status": 200},
+  {"exists": true},
+  {"lines": [{"n": 0, "p": "/logo.svg", "t": "f"}, {"k": "unsupported", "l": "Unsupported: /logo.svg is a format ImageMagick renders through an external delegate and cannot be converted.", "p": "/logo.svg", "t": "x"}, {"c": -1, "n": 0, "p": "/logo.svg", "t": "f"}, {"c": -1, "t": "d"}], "status": 200},
+  {"lines": [{"n": 0, "p": "/photo.jpg", "t": "f"}, {"l": "Unsupported format tiff", "t": "x"}, {"c": -1, "n": 0, "p": "/photo.jpg", "t": "f"}, {"c": -1, "t": "d"}], "status": 200}
+]

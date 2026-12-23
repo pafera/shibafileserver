@@ -1,0 +1,3 @@
+//! The module list for `pkg::shell`.
+pub use pkg::shell::policy
+pub use pkg::shell::words

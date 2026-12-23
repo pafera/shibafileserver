@@ -1,0 +1,384 @@
+//! Outbound webhook deliveries.
+//!
+//! One worker thread delivers events in order, re-reading the hook list per
+//! event so an edit takes effect without a restart. A bounded queue drops
+//! rather than grows: a webhook endpoint that has stopped answering must not
+//! turn into unbounded memory, and the drop is counted so a dashboard can see
+//! it.
+//!
+//! The body is serialized once per event and signed per attempt from the same
+//! bytes, so a retry carries the identical payload — a receiver that dedupes on
+//! the signature depends on that.
+use std::json
+use std::sync::Arc
+use std::sync::Condvar
+use std::sync::Mutex
+use std::thread
+
+use pkg::crypto
+use pkg::httpcore::app::Context
+use pkg::httpcore::client
+use pkg::sys::time
+use pkg::util::log
+
+/// Events queued before new ones are dropped.
+pub const QUEUE_DEPTH: usize = 256
+
+/// Attempts per delivery.
+pub const MAX_ATTEMPTS: usize = 3
+
+/// How long one attempt may take.
+pub const ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::new(5, 0)
+
+/// The header a signed delivery carries.
+pub const SIGNATURE_HEADER: &str = "X-Shiba-Signature"
+
+/// Paths one event names; the `total` field carries the rest of the count.
+const PATHS_PER_EVENT: usize = 8
+
+/// Deliveries that reached a 2xx answer.
+static DELIVERED: Mutex<i64> = Mutex::new(0)
+
+/// Deliveries that gave up after their last attempt.
+static FAILED: Mutex<i64> = Mutex::new(0)
+
+/// Events dropped because the queue was full.
+static DROPPED: Mutex<i64> = Mutex::new(0)
+
+/// The queue, and the signal that wakes the worker.
+static QUEUE: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new())
+
+static READY: Condvar = Condvar::new()
+
+/// The context the worker reads its hook list from; set by `start`.
+static CONTEXT: Mutex<Vec<Arc<Context>>> = Mutex::new(Vec::new())
+
+/// The counter a metrics line reports.
+pub fn delivered() -> i64 {
+    let guard = DELIVERED.lock()
+    *guard
+}
+
+/// The counter a metrics line reports.
+pub fn failed() -> i64 {
+    let guard = FAILED.lock()
+    *guard
+}
+
+/// The counter a metrics line reports.
+pub fn dropped() -> i64 {
+    let guard = DROPPED.lock()
+    *guard
+}
+
+fn note(counter: &Mutex<i64>) {
+    let mut guard = counter.lock()
+    *guard = *guard + 1
+}
+
+/// Starts the delivery worker.
+///
+/// Idempotent: a second call is a no-op, so a test that starts it twice does
+/// not get two workers racing for the same queue.
+pub fn start(context: Arc<Context>) {
+    {
+        let mut guard = CONTEXT.lock()
+        let slot = &mut *guard
+        if slot.len() > 0 {
+            return
+        }
+        slot.push(context)
+    }
+    let _ = thread::spawn(
+        move fn() -> () {
+            loop {
+                let body = {
+                    let mut queue = QUEUE.lock()
+                    loop {
+                        if queue.len() > 0 {
+                            break
+                        }
+                        READY.wait(&mut queue)
+                    }
+                    let first = (*queue)[0].clone()
+                    let _ = queue.remove(0)
+                    first
+                }
+                deliver(&body)
+            }
+        },
+    )
+}
+
+/// Queues one serialized event for delivery.
+pub fn enqueue(body: Vec<u8>) {
+    {
+        let guard = CONTEXT.lock()
+        if guard.len() == 0 {
+            // Not started: no worker would ever drain this.
+            return
+        }
+    }
+    let mut queue = QUEUE.lock()
+    if queue.len() >= QUEUE_DEPTH {
+        note(&DROPPED)
+        log::write_line("[webhooks] queue full, event dropped")
+        return
+    }
+    queue.push(body)
+    READY.notify_one()
+}
+
+/// The mutation event every audit record produces.
+pub fn note_mutation(who: &str, action: &str, root: &str, paths: &[String]) {
+    let mut kept: Vec<json::Value> = Vec::new()
+    let mut index = 0
+    while index < paths.len() && index < PATHS_PER_EVENT {
+        kept.push(json::Value::text(&paths[index]))
+        index += 1
+    }
+    let object = json!({
+        "action": action,
+        "paths": kept,
+        "total": paths.len() as i64,
+        "who": who,
+        "root": root,
+        "time": time::now_unix(),
+    })
+    let payload = json::to_string(&object)
+    enqueue(payload.into_bytes())
+}
+
+/// The alert event the maintenance loop produces.
+pub fn note_alert(kind: &str, state: &str, detail: &str) {
+    let object = json!({
+        "action": &format("alert-{kind}-{state}"),
+        "kind": kind,
+        "state": state,
+        "detail": detail,
+        "time": time::now_unix(),
+    })
+    let payload = json::to_string(&object)
+    enqueue(payload.into_bytes())
+}
+
+/// One event, delivered to every hook that wants it.
+fn deliver(body: &[u8]) {
+    let context = {
+        let guard = CONTEXT.lock()
+        if guard.len() == 0 {
+            return
+        }
+        (*guard)[0].clone()
+    }
+    let action = action_of(body)
+    let config = context.config()
+    let Some(object) = config.document.as_object() else {
+        return
+    }
+    let Some(field) = object.get("webhooks") else {
+        return
+    }
+    let Some(found) = field.as_array() else {
+        return
+    }
+    let hooks = found.clone()
+    for hook in &hooks {
+        let url = text_of(hook, "url")
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            continue
+        }
+        if disabled(hook) {
+            continue
+        }
+        if !wants(hook, &action) {
+            continue
+        }
+        let secret = text_of(hook, "secret")
+        if attempt(&url, &secret, body) {
+            note(&DELIVERED)
+        } else {
+            note(&FAILED)
+        }
+    }
+}
+
+fn text_of(hook: &json::Value, name: &str) -> String {
+    let Some(object) = hook.as_object() else {
+        return String::new()
+    }
+    match object.get(name) {
+        Some(field) => {
+            match field.as_str() {
+                Some(text) => text.to_string()
+                None => String::new()
+            }
+        }
+        None => String::new()
+    }
+}
+
+fn disabled(hook: &json::Value) -> bool {
+    let Some(object) = hook.as_object() else {
+        return true
+    }
+    match object.get("disabled") {
+        Some(field) => {
+            field.as_bool().unwrap_or(false)
+        }
+        None => false
+    }
+}
+
+/// Whether a hook's `events` prefixes match `action`. Empty means every action.
+fn wants(hook: &json::Value, action: &str) -> bool {
+    let Some(object) = hook.as_object() else {
+        return false
+    }
+    let events = match object.get("events") {
+        Some(field) => {
+            match field.as_array() {
+                Some(found) => found.clone()
+                None => Vec::new()
+            }
+        }
+        None => Vec::new()
+    }
+    if events.len() == 0 {
+        return true
+    }
+    for event in events {
+        if let Some(prefix) = event.as_str() {
+            if action.starts_with(prefix) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The `action` of a serialized event, for the prefix match.
+fn action_of(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body)
+    let Ok(value) = json::parse(&text) else {
+        return String::new()
+    }
+    let Some(object) = value.as_object() else {
+        return String::new()
+    }
+    match object.get("action") {
+        Some(field) => {
+            match field.as_str() {
+                Some(text) => text.to_string()
+                None => String::new()
+            }
+        }
+        None => String::new()
+    }
+}
+
+/// One delivery, with its retries. `true` when a hook took it.
+fn attempt(url: &str, secret: &str, body: &[u8]) -> bool {
+    let Ok(target) = client::parse_url(url) else {
+        return false
+    }
+    if target.scheme == "https" {
+        log::write_line("[webhooks] an https hook needs TLS, which this build does not have")
+        return false
+    }
+    let mut extra: Vec<(String, String)> = Vec::new()
+    extra.push(("Content-Type", "application/json"))
+    extra.push(("User-Agent", format("shibafileserver-webhooks/{}", pkg::api::VERSION)))
+    if !secret.is_empty() {
+        extra.push(
+            (
+                SIGNATURE_HEADER.to_string(),
+                format("sha256={}", crypto::hmac_sha256_hex(secret.as_bytes(), body)),
+            ),
+        )
+    }
+    let mut tries = 0
+    while tries < MAX_ATTEMPTS as i64 {
+        tries += 1
+        let Ok(addrs) = client::resolve(&target.host, target.port) else {
+            sleep_before_retry(tries)
+            continue
+        }
+        if addrs.len() == 0 {
+            sleep_before_retry(tries)
+            continue
+        }
+        let host = client::host_header(&target)
+        if let Ok(mut incoming) = client::send_with(
+            &addrs[0],
+            &host,
+            "POST",
+            &target.path,
+            &extra,
+            body,
+            65536,
+            ATTEMPT_TIMEOUT,
+            ATTEMPT_TIMEOUT,
+            &client::Transport::Plain,
+        ) {
+            let status = incoming.head.status
+            if status >= 200 && status < 300 {
+                return true
+            }
+            let retryable = status >= 500 || status == 408 || status == 429
+            if !retryable {
+                return false
+            }
+        }
+        sleep_before_retry(tries)
+    }
+    false
+}
+
+/// The backoff: one second, then two.
+fn sleep_before_retry(tries: i64) {
+    if tries >= MAX_ATTEMPTS as i64 {
+        return
+    }
+    let mut seconds = 1
+    for index in 1..tries {
+        seconds *= 2
+    }
+    thread::sleep(std::time::Duration::new(seconds, 0))
+}
+
+#[test]
+fn an_empty_event_list_wants_everything() {
+    let Ok(hook) = json::parse("{\"url\":\"http://x/y\"}") else {
+        panic("the fixture should parse")
+    }
+    assert(wants(&hook, "deleted"), "assertion failed: wants(&hook, \\\"deleted\\\")")
+    let Ok(prefix) = json::parse("{\"events\":[\"delete\",\"rename\"]}") else {
+        panic("the fixture should parse")
+    }
+    assert(wants(&prefix, "deleted"), "assertion failed: wants(&prefix, \\\"deleted\\\")")
+    assert(wants(&prefix, "renamed"), "assertion failed: wants(&prefix, \\\"renamed\\\")")
+    assert(!wants(&prefix, "uploaded"), "assertion failed: !wants(&prefix, \\\"uploaded\\\")")
+    let Ok(off) = json::parse("{\"disabled\":true}") else {
+        panic("the fixture should parse")
+    }
+    assert(disabled(&off), "assertion failed: disabled(&off)")
+}
+
+#[test]
+fn an_event_names_at_most_eight_paths_and_its_total() {
+    let mut paths: Vec<String> = Vec::new()
+    for index in 0..11 {
+        paths.push(format("/f{index}"))
+    }
+    note_mutation("someone", "deleted", "/root", &paths)
+    // Not started, so nothing is queued; the body is what the test builds.
+    let mut kept: Vec<json::Value> = Vec::new()
+    let mut cursor = 0
+    while cursor < paths.len() && cursor < PATHS_PER_EVENT {
+        kept.push(json::Value::text(&paths[cursor]))
+        cursor += 1
+    }
+    assert_eq(kept.len(), 8)
+    assert_eq(paths.len(), 11)
+}

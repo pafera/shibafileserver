@@ -1,0 +1,19 @@
+{
+  "fixture": "basic",
+  "config": {"writepassword": "w", "enableurldownload": 1},
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {"method": "POST", "path": "/_fileapi/urldownload",
+     "json": {"url": "http://127.0.0.1:9/x", "folder": "/"},
+     "compare": ["status", "json"]},
+    {"method": "POST", "path": "/_fileapi/urldownload",
+     "json": {"url": "http://[::1]:9/x", "folder": "/"},
+     "compare": ["status", "json"]},
+    {"method": "POST", "path": "/_fileapi/urldownload",
+     "json": {"url": "file:///etc/passwd", "folder": "/"},
+     "compare": ["status", "json"]},
+    {"method": "POST", "path": "/_fileapi/urldownload",
+     "json": {"url": "http://u:p@10.0.0.2/x", "folder": "/"},
+     "compare": ["status"]}
+  ]
+}

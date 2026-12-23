@@ -1,0 +1,9 @@
+[
+  {"status": 401},
+  {"status": 401},
+  {"status": 401},
+  {"status": 401},
+  {"status": 429},
+  {"json": {"code": "rate-limited", "errors": ["Too many login attempts. Try again in N seconds."]}, "status": 429},
+  {"status": 429}
+]

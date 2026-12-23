@@ -1,0 +1,30 @@
+{
+  "fixture": "listing",
+  "config": {"writepassword": "w"},
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/upload/a.txt/%2F",
+      "body": "replacement\n",
+      "compare": ["status", "json"]
+    },
+    {"fs": "/a.txt", "compare": ["content"]},
+    {"fs": "/", "compare": ["listing"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/upload/a.txt/%2F",
+      "body": "second replacement\n",
+      "compare": ["status", "json"]
+    },
+    {"fs": "/a.txt", "compare": ["content"]},
+    {"fs": "/", "compare": ["listing"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/upload/a.txt/b",
+      "body": "a new file in a folder",
+      "compare": ["status", "json"]
+    },
+    {"fs": "/b/a.txt", "compare": ["exists", "content"]}
+  ]
+}

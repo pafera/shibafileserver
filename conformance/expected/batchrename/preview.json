@@ -1,0 +1,17 @@
+[
+  {"status": 200},
+  {"lines": [{"e": [{"from": "a.txt", "problem": "", "to": "a-01.txt"}, {"from": "b.txt", "problem": "", "to": "b-02.txt"}, {"from": "c.txt", "problem": "", "to": "c-03.txt"}], "t": "r"}, {"t": "s", "v": {"planned": 3, "preview": true, "problems": 0}}, {"c": 0, "t": "d"}], "status": 200},
+  {"lines": [{"e": [{"from": "a.txt", "problem": "", "to": "a.txt"}, {"from": "b.txt", "problem": "", "to": "b.txt"}, {"from": "c.txt", "problem": "", "to": "c.txt"}], "t": "r"}, {"t": "s", "v": {"planned": 0, "preview": true, "problems": 0}}, {"c": 0, "t": "d"}], "status": 200},
+  {"lines": [{"e": [{"from": "a.txt", "problem": "", "to": "a.txt"}, {"from": "b.txt", "problem": "", "to": "b.txt"}], "t": "r"}, {"t": "s", "v": {"planned": 0, "preview": true, "problems": 0}}, {"c": 0, "t": "d"}], "status": 200},
+  {"lines": [{"e": [{"from": "a.txt", "problem": "", "to": "5.txt"}, {"from": "b.txt", "problem": "", "to": "6.txt"}, {"from": "c.txt", "problem": "", "to": "7.txt"}], "t": "r"}, {"t": "s", "v": {"planned": 3, "preview": true, "problems": 0}}, {"c": 0, "t": "d"}], "status": 200},
+  {"lines": [{"e": [{"from": "a.txt", "problem": "two selected files would get this same name", "to": "same.txt"}, {"from": "b.txt", "problem": "two selected files would get this same name", "to": "same.txt"}], "t": "r"}, {"t": "s", "v": {"planned": 0, "preview": true, "problems": 2}}, {"c": 0, "t": "d"}], "status": 200},
+  {"lines": [{"e": [{"from": "a.txt", "problem": "a file with this name is already here", "to": "b.txt"}], "t": "r"}, {"t": "s", "v": {"planned": 0, "preview": true, "problems": 1}}, {"c": 0, "t": "d"}], "status": 200},
+  {"lines": [{"e": [{"from": "a.txt", "problem": "the name would be left with only its extension, making it a hidden file", "to": ".txt"}], "t": "r"}, {"t": "s", "v": {"planned": 0, "preview": true, "problems": 1}}, {"c": 0, "t": "d"}], "status": 200},
+  {"lines": [{"e": [{"from": "a.txt", "problem": "this file is listed more than once", "to": "z.txt"}, {"from": "a.txt", "problem": "this file is listed more than once", "to": "z.txt"}], "t": "r"}, {"t": "s", "v": {"planned": 0, "preview": true, "problems": 2}}, {"c": 0, "t": "d"}], "status": 200},
+  {"lines": [{"e": [{"from": "a.txt", "problem": "", "to": "a.a"}, {"from": "b.txt", "problem": "", "to": "b.b"}], "t": "r"}, {"t": "s", "v": {"planned": 2, "preview": true, "problems": 0}}, {"c": 0, "t": "d"}], "status": 200},
+  {"status": 200},
+  {"listing": ["a-05.txt", "b-06.txt", "c-07.txt"]},
+  {"content": "alpha\n"},
+  {"content": "bravo\n"},
+  {"content": "charlie\n"}
+]

@@ -1,0 +1,11 @@
+[
+  {"status": 200},
+  {"json": {}, "status": 200},
+  {"exists": true},
+  {"json": {}, "status": 200},
+  {"content": "", "exists": true},
+  {"json": {"code": "destination-exists", "errors": ["/created/note.txt already exists"]}, "status": 409},
+  {"content": ""},
+  {"json": {"code": "not-found", "errors": ["Parent directory does not exist for /missing/note.txt"]}, "status": 404},
+  {"json": {"code": "unspecified", "errors": ["Invalid folder name"]}, "status": 400}
+]

@@ -1,0 +1,646 @@
+//! Thumbnail lifecycle: the cache's names, its orphan sweep and its byte
+//! budget.
+//!
+//! Two different reclaimers, because the cache has two ways to grow:
+//!
+//! * an **orphan sweep**, which removes a cached thumbnail once its source file
+//!   is gone. It runs when a user opens a directory, so it is lazy and
+//!   non-recursive — the cache is reclaimed where the user is looking, not in
+//!   one I/O burst at startup;
+//! * a **byte budget**, which evicts oldest-first. The orphan sweep leaves the
+//!   cache unbounded for the case that actually matters: a large library whose
+//!   files all still exist.
+//!
+//! Both are best-effort: every error is logged, none is propagated, because a
+//! cache that cannot clean itself is a cost, not a failure of the request that
+//! noticed.
+use std::io
+use std::sync::Mutex
+use std::sync::atomic::AtomicBool
+
+use pkg::config::paths
+use pkg::fsops::resolve
+use pkg::sys::fs
+use pkg::sys::time
+use pkg::util::log
+
+/// Default ceiling on the thumbnail cache, in bytes (1 GiB).
+///
+/// At 256×256 a thumbnail is a few kilobytes, so this is on the order of a
+/// hundred thousand cached entries — generous for a browsing cache while still
+/// bounded. Overridden by the `maxthumbnailbytes` config key; `0` disables the
+/// budget entirely.
+pub const DEFAULT_MAX_THUMBNAIL_BYTES: u64 = 1_073_741_824
+
+/// Fraction of the budget a prune pass trims down to.
+///
+/// Pruning to exactly the ceiling means the very next thumbnail puts the cache
+/// back over it, so every subsequent tick walks the whole cache to evict one
+/// file. Undershooting leaves headroom for many more generations before the next
+/// walk is needed.
+const PRUNE_TARGET_RATIO: f64 = 0.9
+
+/// Every suffix a cached thumbnail may carry.
+///
+/// `.jpg`/`.webp` is what makes changing the thumbnail format a non-event: a
+/// cache written by a build that produced `.jpg` is still recognised — and
+/// therefore still cleaned up and still counted against the byte budget — by one
+/// that produces `.webp`. A single-suffix rule would have quietly orphaned every
+/// thumbnail on disk at the moment the setting changed.
+///
+/// `.pdf` is the office-document conversion cache: a document is converted once
+/// to `<name><ext>.pdf` by LibreOffice headless, and the PDF thumbnail path
+/// renders the tile from that. It is a different SHAPE of cached artefact but
+/// lives keyed exactly like the others, so it rides the same orphan sweep and the
+/// same byte-budget eviction rather than needing a second copy of both.
+pub const THUMB_SUFFIXES: [&'static str; 3] = [".jpg", ".webp", ".pdf"]
+
+/// The source filename a cached thumbnail belongs to, or `None` when the name is
+/// not one of ours.
+///
+/// Thumbnails are the source filename with a suffix appended (`cat.png` →
+/// `cat.png.webp`), so stripping the suffix is how the cleanup finds the file a
+/// thumbnail is for.
+pub fn thumbnail_source_name(name: &str) -> Option<&str> {
+    for &thumb_suffix in &THUMB_SUFFIXES {
+        if let Some(found) = name.strip_suffix(thumb_suffix) {
+            return Some(found)
+        }
+    }
+    None
+}
+
+/// True when this filename is a cached thumbnail.
+pub fn is_thumbnail_name(name: &str) -> bool {
+    thumbnail_source_name(name).is_some()
+}
+
+// =====================================================================
+// The dirty flag the scheduler's prune pass is gated on.
+/// Process-global "thumbnail cache grew" flag, gating the prune walk.
+///
+/// A full walk of the cache every 60 s thrashes the page cache on a server whose
+/// gallery nobody has opened. It starts `true` so the first tick still sizes up a
+/// cache left over from before startup, and is re-armed whenever a new thumbnail
+/// is written.
+static THUMBNAILS_DIRTY: AtomicBool = AtomicBool::new(true)
+
+/// Marks the thumbnail cache as grown, so the next scheduler tick re-checks it
+/// against the byte budget.
+pub fn mark_dirty() {
+    THUMBNAILS_DIRTY.store(true)
+}
+
+/// Consumes the dirty flag, returning whether a prune pass should run.
+///
+/// Swaps to `false` BEFORE the caller walks, so a thumbnail written during the
+/// walk re-arms the flag and is accounted for on the next tick rather than being
+/// missed.
+pub fn take_dirty() -> bool {
+    THUMBNAILS_DIRTY.swap(false)
+}
+
+// =====================================================================
+// The per-directory sweep suppression.
+/// How long a directory's orphan sweep is suppressed after one runs.
+///
+/// The sweep itself is cheap and almost always finds nothing, but it is
+/// dispatched from `getfolders` — the hottest path in the application — so a user
+/// flipping back and forth between two folders, or a dual-pane view refreshing
+/// both sides after every mutation, paid a `read_dir` of the thumbnail cache plus
+/// one `exists()` per cached entry each time, for no result.
+const SWEEP_SUPPRESSION_SECS: i64 = 60
+
+/// Ceiling on the suppression map. Generous for real browsing; when it is
+/// reached, expired entries are dropped and — if that frees nothing — the map is
+/// cleared outright, which costs one redundant sweep per directory rather than
+/// unbounded memory keyed on a client-supplied path.
+const MAX_SWEPT_DIRS: usize = 512
+
+/// Directories swept recently, and when (unix seconds).
+static SWEEPS: Mutex<Vec<(String, i64)>> = Mutex::new(Vec::new())
+
+/// Records a sweep of `reldir` and reports whether it should run.
+///
+/// Returns `false` when the same directory was swept inside
+/// [`SWEEP_SUPPRESSION_SECS`]. Claim-then-run: the timestamp is written *before*
+/// the caller sweeps, so a burst of concurrent `getfolders` calls for one
+/// directory dispatches one sweep, not one each.
+pub fn should_sweep_thumbnails(reldir: &str) -> bool {
+    let now = time::now_unix()
+    let mut map = SWEEPS.lock()
+    claim_sweep(&mut *map, reldir, now)
+}
+
+/// The decision itself, over a caller-supplied map and clock.
+///
+/// Split out so it can be tested deterministically — including the expiry, which
+/// a test cannot reach through the process-global map without waiting a minute,
+/// and the bound, which a test exercising it through the global map would impose
+/// on every *other* test sharing it.
+fn claim_sweep(map: &mut Vec<(String, i64)>, reldir: &str, now: i64) -> bool {
+    let mut index = 0
+    while index < map.len() {
+        if map[index].0 == reldir {
+            if now - map[index].1 < SWEEP_SUPPRESSION_SECS {
+                return false
+            }
+            let _dropped = map.remove(index)
+            index = map.len()
+        } else {
+            index += 1
+        }
+    }
+    if map.len() >= MAX_SWEPT_DIRS {
+        let mut kept: Vec<(String, i64)> = Vec::new()
+        for entry in map.iter() {
+            if now - entry.1 < SWEEP_SUPPRESSION_SECS {
+                kept.push((entry.0.clone(), entry.1))
+            }
+        }
+        *map = kept
+        // Every entry is still live, so eviction by age freed nothing. Dropping
+        // the lot costs one redundant sweep per directory the next time each is
+        // opened, which is the cheap side of this trade.
+        if map.len() >= MAX_SWEPT_DIRS {
+            map.clear()
+        }
+    }
+    map.push((reldir.to_string(), now))
+    true
+}
+
+// =====================================================================
+/// The thumbnail cache key for a resolved source: its path relative to the
+/// canonical GLOBAL root, `/`-separated, or `None` when it is not under that root
+/// or carries anything but normal components.
+///
+/// Also what the listing's cleanup sweep strips a listed directory to, so the
+/// sweep looks where this writes.
+pub fn cache_relpath(global_root: &str, resolved: &str) -> Option<String> {
+    let root = resolve::canonical_root(global_root).unwrap_or_else(fn() { global_root.to_string() })
+    // Windows paths come back from the resolver with `\` separators; elsewhere a
+    // `\` is an ordinary name character and must be left alone.
+    let base = paths::slashed(&root)
+    let target = paths::slashed(resolved)
+    let mut rel = String::new()
+    if target == base {
+        return Some(rel)
+    }
+    let prefix = if base.ends_with('/') {
+        base.clone()
+    } else {
+        format("{base}/")
+    }
+    let Some(found) = target.strip_prefix(prefix.as_str()) else {
+        return None
+    }
+    rel = found.to_string()
+    let mut parts: Vec<String> = Vec::new()
+    for part in rel.split('/') {
+        if part.is_empty() {
+            continue
+        }
+        if part == "." || part == ".." {
+            return None
+        }
+        parts.push(part.to_string())
+    }
+    Some(parts.join("/"))
+}
+
+/// Removes the cached thumbnails of `source` (absolute, canonical), in every
+/// suffix.
+///
+/// Called for a changed file: a replacement carrying an older mtime than its tile
+/// would otherwise keep being served.
+pub fn invalidate_source(global_root: &str, thumbdir: &str, source: &str) {
+    if thumbdir.is_empty() {
+        return
+    }
+    let Some(rel) = cache_relpath(global_root, source) else {
+        return
+    }
+    if rel.is_empty() {
+        return
+    }
+    for &thumb_suffix in &THUMB_SUFFIXES {
+        let _ = fs::unlink(&format("{thumbdir}/{rel}{thumb_suffix}"))
+    }
+}
+
+// =====================================================================
+/// Cleans thumbnails for a single directory that the user just opened.
+///
+/// `serverroot` is the root of the served filesystem as displayed, `thumbdir`
+/// the absolute thumbnail cache root (which mirrors it), and `reldir` the
+/// slash-prefixed path of the directory the user opened, as the browser sent it.
+///
+/// Lists `<thumbdir>/<reldir>` non-recursively; a file carrying one of
+/// [`THUMB_SUFFIXES`] is removed when its source under `<serverroot>/<reldir>` is
+/// gone, and a subdirectory is removed whole when the corresponding source folder
+/// no longer exists. Surviving subdirectories are left untouched — they will be
+/// cleaned when the user navigates into them.
+pub fn clean_thumbnails_for_dir(serverroot: &str, thumbdir: &str, reldir: &str) {
+    let trimmed = reldir.trim_start_matches('/')
+    // Defensive: a malicious `..` segment in `reldir` must not let us escape
+    // `thumbdir`. The browser never sends one through `getfolders`.
+    if has_traversal(trimmed) {
+        log::write_line(&format("!!! Refusing thumbnail cleanup with unsafe reldir: {reldir}"))
+        return
+    }
+    let thumb_subdir = if trimmed.is_empty() {
+        thumbdir.to_string()
+    } else {
+        format("{thumbdir}/{trimmed}")
+    }
+    let entries = match fs::read_dir(&thumb_subdir) {
+        Ok(found) => found
+        Err(why) => {
+            match why.kind() {
+                io::ErrorKind::NotFound => {}
+                _ => log::write_line(
+                    &format("!!! Could not read thumbnail dir {thumb_subdir}: {why}"),
+                )
+            }
+            return
+        }
+    }
+    let source_dir = if trimmed.is_empty() {
+        serverroot.to_string()
+    } else {
+        format("{serverroot}/{trimmed}")
+    }
+    for entry in &entries {
+        let Ok(name) = String::from_utf8(entry.name.clone()) else {
+            continue
+        }
+        let thumb_path = format("{thumb_subdir}/{name}")
+        if entry.kind == 1 {
+            // Thumbnails carry one of the suffixes appended to the original
+            // filename (`cat.png.webp`). Anything else is not ours to manage.
+            let Some(source_name) = thumbnail_source_name(&name) else {
+                continue
+            }
+            let source_path = format("{source_dir}/{source_name}")
+            if !fs::exists(&source_path) {
+                log::write_line(&format(">>> Removing deleted file's thumbnail\t{thumb_path}"))
+                if let Err(why) = fs::unlink(&thumb_path) {
+                    log::write_line(
+                        &format("!!! Failed to remove old thumbnail\t{thumb_path}: {why}"),
+                    )
+                }
+            }
+        } else if entry.kind == 2 {
+            let source_path = format("{source_dir}/{name}")
+            if !is_dir(&source_path) {
+                log::write_line(&format(">>> Removing deleted folder\t{thumb_path}"))
+                if let Err(why) = fs::remove_tree(&thumb_path) {
+                    log::write_line(
+                        &format("!!! Failed to remove deleted folder\t{thumb_path}: {why}"),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Whether `path` is a directory.
+fn is_dir(path: &str) -> bool {
+    match fs::stat(path) {
+        Ok(found) => found.is_dir()
+        Err(_) => false
+    }
+}
+
+/// True when `text` carries a `..` segment.
+fn has_traversal(text: &str) -> bool {
+    // As the OS splits it: on Windows `..\..\x` is a traversal too.
+    for part in paths::segments(text) {
+        if part == ".." {
+            return true
+        }
+    }
+    false
+}
+
+// =====================================================================
+/// Summary of a single [`prune_thumbnail_cache`] pass.
+pub struct ThumbnailPruneStats {
+    /// Number of cached thumbnails removed.
+    pub removed: usize
+    /// Total bytes reclaimed.
+    pub reclaimed: u64
+}
+
+/// Enforces a byte budget on the thumbnail cache, evicting the
+/// least-recently-modified thumbnails until the total fits.
+///
+/// Eviction order is oldest-mtime-first, which approximates least-recently-used:
+/// a thumbnail's mtime is its generation time, and a thumbnail that goes stale
+/// relative to its source is regenerated (and so re-stamped) by the handler.
+///
+/// `maxbytes == 0` disables the budget. Only files carrying one of
+/// [`THUMB_SUFFIXES`] are counted or removed — the same suffix rule
+/// [`clean_thumbnails_for_dir`] uses, so nothing that is not ours is ever
+/// touched.
+pub fn prune_thumbnail_cache(thumbdir: &str, maxbytes: u64) -> ThumbnailPruneStats {
+    let mut stats = ThumbnailPruneStats {
+        removed: 0,
+        reclaimed: 0,
+    }
+    if maxbytes == 0 || !is_dir(thumbdir) {
+        return stats
+    }
+    let mut cached: Vec<(i64, u64, String)> = Vec::new()
+    collect_thumbs(thumbdir, &mut cached)
+    let mut total: u64 = 0
+    for entry in &cached {
+        total += entry.1
+    }
+    if total <= maxbytes {
+        return stats
+    }
+    let target = (maxbytes as f64 * PRUNE_TARGET_RATIO) as u64
+    cached.sort_by_key(mtime_key)
+    for entry in &cached {
+        if total <= target {
+            break
+        }
+        match fs::unlink(&entry.2) {
+            Ok(_) => {
+                total -= entry.1
+                stats.removed += 1
+                stats.reclaimed += entry.1
+            }
+            Err(why) => log::write_line(
+                &format("!!! Could not evict cached thumbnail {}: {why}", entry.2),
+            )
+        }
+    }
+    stats
+}
+
+fn mtime_key(entry: &(i64, u64, String)) -> i64 {
+    entry.0
+}
+
+/// Collects `(mtime, size, path)` for every cached thumbnail under `dir`,
+/// without following symbolic links.
+fn collect_thumbs(dir: &str, out: &mut Vec<(i64, u64, String)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return
+    }
+    for entry in &entries {
+        let Ok(name) = String::from_utf8(entry.name.clone()) else {
+            continue
+        }
+        let path = format("{dir}/{name}")
+        if entry.kind == 2 {
+            collect_thumbs(&path, out)
+            continue
+        }
+        if entry.kind != 1 || !is_thumbnail_name(&name) {
+            continue
+        }
+        let Ok(meta) = fs::lstat(&path) else {
+            continue
+        }
+        // An unreadable mtime sorts as oldest, so a thumbnail we cannot date is
+        // evicted first. That errs toward reclaiming space, which is the safe
+        // direction here: the worst case is one regeneration.
+        out.push((fs::mtime_secs(&meta), meta.len(), path))
+    }
+}
+
+// =====================================================================
+#[test]
+fn a_thumbnail_name_strips_any_suffix() {
+    match thumbnail_source_name("cat.png.webp") {
+        Some(found) => assert(found == "cat.png", "the webp suffix is stripped")
+        None => assert(false, "a webp thumbnail is recognised")
+    }
+    match thumbnail_source_name("report.pdf.pdf") {
+        Some(found) => assert(found == "report.pdf", "so is the office conversion cache")
+        None => assert(false, "a pdf conversion is recognised")
+    }
+    assert(is_thumbnail_name("a.jpg"), "a jpg thumbnail is one")
+    assert(!is_thumbnail_name("notes.txt"), "a stray file is not")
+    assert(!is_thumbnail_name("cat.png"), "the source itself is not")
+}
+
+#[test]
+fn a_directory_is_swept_once_per_window() {
+    let mut map: Vec<(String, i64)> = Vec::new()
+    let start = 1000
+    assert(claim_sweep(&mut map, "/photos", start), "the first listing sweeps")
+    assert(!claim_sweep(&mut map, "/photos", start), "flipping straight back does not")
+    assert(claim_sweep(&mut map, "/videos", start), "suppression is per directory")
+    assert(
+        claim_sweep(&mut map, "/photos", start + SWEEP_SUPPRESSION_SECS),
+        "once the window has passed the sweep runs again",
+    )
+}
+
+#[test]
+fn the_suppression_map_stays_bounded() {
+    let mut map: Vec<(String, i64)> = Vec::new()
+    let start = 1000
+    for index in 0..MAX_SWEPT_DIRS * 3 {
+        let _ = claim_sweep(&mut map, &format("/dir/{index}"), start)
+    }
+    assert(map.len() <= MAX_SWEPT_DIRS, "the suppression map grew past its ceiling")
+}
+
+#[test]
+fn stale_entries_are_evicted_by_age_first() {
+    let mut map: Vec<(String, i64)> = Vec::new()
+    let start = 1000
+    for index in 0..MAX_SWEPT_DIRS {
+        let _ = claim_sweep(&mut map, &format("/old/{index}"), start)
+    }
+    let later = start + SWEEP_SUPPRESSION_SECS + 1
+    assert(claim_sweep(&mut map, "/fresh", later), "a fresh claim is taken")
+    assert(map.len() == 1, "every prior entry had aged out, so only the new claim is left")
+}
+
+/// A scratch directory under the system temp dir, named so two runs cannot
+/// collide.
+fn scratch(tag: &str) -> String {
+    let base = format(
+        "{}",
+        std::fs::TempDir::with_prefix(&format("sfs-thumb-{tag}-")).unwrap().keep(),
+    )
+    base
+}
+
+fn touch(path: &str) {
+    let _ = std::fs::write(path, b"x")
+}
+
+/// `count` filler bytes, so a size is a number rather than a repeat expression.
+fn filled(count: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new()
+    while out.len() < count {
+        out.push(120)
+    }
+    out
+}
+
+#[test]
+fn removes_thumbnail_when_source_file_missing() {
+    let serverroot = scratch("root")
+    let thumbdir = scratch("cache")
+    let _a = std::fs::create_dir_all(format("{serverroot}/photos").as_str())
+    let _b = std::fs::create_dir_all(format("{thumbdir}/photos").as_str())
+    let live_source = format("{serverroot}/photos/keep.png")
+    let live_thumb = format("{thumbdir}/photos/keep.png.jpg")
+    touch(&live_source)
+    touch(&live_thumb)
+    let orphan_thumb = format("{thumbdir}/photos/gone.png.jpg")
+    touch(&orphan_thumb)
+    clean_thumbnails_for_dir(&serverroot, &thumbdir, "/photos")
+    assert(fs::exists(&live_thumb), "a thumbnail with a live source stays")
+    assert(!fs::exists(&orphan_thumb), "an orphan thumbnail is removed")
+    let _ = std::fs::remove_dir_all(serverroot.as_str())
+    let _ = std::fs::remove_dir_all(thumbdir.as_str())
+}
+
+#[test]
+fn removes_orphaned_subdirectory_recursively() {
+    let serverroot = scratch("root2")
+    let thumbdir = scratch("cache2")
+    let _a = std::fs::create_dir_all(format("{serverroot}/photos").as_str())
+    let orphan_dir = format("{thumbdir}/photos/deleted_sub")
+    let _b = std::fs::create_dir_all(orphan_dir.as_str())
+    touch(&format("{orphan_dir}/a.jpg"))
+    let kept_source = format("{serverroot}/photos/keep_sub")
+    let kept_thumb = format("{thumbdir}/photos/keep_sub")
+    let _c = std::fs::create_dir_all(kept_source.as_str())
+    let _d = std::fs::create_dir_all(kept_thumb.as_str())
+    let nested = format("{kept_thumb}/untouched.jpg")
+    touch(&nested)
+    clean_thumbnails_for_dir(&serverroot, &thumbdir, "/photos")
+    assert(!fs::exists(&orphan_dir), "an orphan subdir is removed")
+    assert(fs::exists(&nested), "a surviving subdir is left alone")
+    let _ = std::fs::remove_dir_all(serverroot.as_str())
+    let _ = std::fs::remove_dir_all(thumbdir.as_str())
+}
+
+#[test]
+fn a_missing_cache_subdir_is_a_silent_noop() {
+    let serverroot = scratch("root3")
+    let thumbdir = scratch("cache3")
+    let _a = std::fs::create_dir_all(format("{serverroot}/never_cached").as_str())
+    clean_thumbnails_for_dir(&serverroot, &thumbdir, "/never_cached")
+    let _ = std::fs::remove_dir_all(serverroot.as_str())
+    let _ = std::fs::remove_dir_all(thumbdir.as_str())
+}
+
+#[test]
+fn a_parent_escape_in_reldir_is_refused() {
+    let serverroot = scratch("root4")
+    let thumbdir = scratch("cache4")
+    let outside = format("{thumbdir}/../dont_touch.jpg")
+    touch(&outside)
+    clean_thumbnails_for_dir(&serverroot, &thumbdir, "/../dont_touch.jpg")
+    assert(fs::exists(&outside), "the cleanup must not escape thumbdir")
+    let _ = std::fs::remove_file(outside.as_str())
+    let _ = std::fs::remove_dir_all(serverroot.as_str())
+    let _ = std::fs::remove_dir_all(thumbdir.as_str())
+}
+
+#[test]
+fn non_thumbnail_files_are_left_alone() {
+    let serverroot = scratch("root5")
+    let thumbdir = scratch("cache5")
+    let _a = std::fs::create_dir_all(format("{serverroot}/photos").as_str())
+    let _b = std::fs::create_dir_all(format("{thumbdir}/photos").as_str())
+    let stray = format("{thumbdir}/photos/README.txt")
+    touch(&stray)
+    clean_thumbnails_for_dir(&serverroot, &thumbdir, "/photos")
+    assert(fs::exists(&stray), "a non-thumbnail is not managed")
+    let _ = std::fs::remove_dir_all(serverroot.as_str())
+    let _ = std::fs::remove_dir_all(thumbdir.as_str())
+}
+
+#[test]
+fn the_cache_key_is_global_and_contained() {
+    let root = scratch("key")
+    let canonical = match resolve::canonical_root(&root) {
+        Some(found) => found
+        None => root.clone()
+    }
+    match cache_relpath(&root, &format("{canonical}/alice/x.png")) {
+        Some(found) => assert(found == "alice/x.png", "the key is relative to the root")
+        None => assert(false, "a path under the root has a key")
+    }
+    assert(cache_relpath(&root, "/elsewhere/x.png").is_none(), "a path outside the root has none")
+    assert(cache_relpath(&root, &format("{canonical}/../x.png")).is_none(), "a traversal has none")
+    let _ = std::fs::remove_dir_all(root.as_str())
+}
+
+#[test]
+fn prune_is_a_noop_under_budget() {
+    let thumbdir = scratch("prune1")
+    let keep = format("{thumbdir}/a.png.jpg")
+    touch(&keep)
+    let stats = prune_thumbnail_cache(&thumbdir, 10_000)
+    assert(stats.removed == 0, "nothing is evicted under budget")
+    assert(fs::exists(&keep), "and the file stays")
+    let _ = std::fs::remove_dir_all(thumbdir.as_str())
+}
+
+#[test]
+fn prune_budget_of_zero_disables_eviction() {
+    let thumbdir = scratch("prune2")
+    let keep = format("{thumbdir}/a.png.jpg")
+    let _ = std::fs::write(keep.as_str(), filled(5000))
+    let stats = prune_thumbnail_cache(&thumbdir, 0)
+    assert(stats.removed == 0, "a zero budget opts out entirely")
+    assert(fs::exists(&keep), "and touches nothing")
+    let _ = std::fs::remove_dir_all(thumbdir.as_str())
+}
+
+#[test]
+fn prune_evicts_oldest_first_and_spares_other_files() {
+    let thumbdir = scratch("prune3")
+    let _a = std::fs::create_dir_all(format("{thumbdir}/photos").as_str())
+    let oldest = format("{thumbdir}/photos/oldest.png.jpg")
+    let older = format("{thumbdir}/photos/older.png.jpg")
+    let newer = format("{thumbdir}/photos/newer.png.jpg")
+    let newest = format("{thumbdir}/photos/newest.png.jpg")
+    let stray = format("{thumbdir}/photos/notes.txt")
+    let _ = std::fs::write(oldest.as_str(), filled(100))
+    let _ = std::fs::write(older.as_str(), filled(100))
+    let _ = std::fs::write(newer.as_str(), filled(100))
+    let _ = std::fs::write(newest.as_str(), filled(100))
+    let _ = std::fs::write(stray.as_str(), filled(500))
+    let now = time::now_unix()
+    let _ = fs::set_mtime(&oldest, time::from_unix(now - 4000))
+    let _ = fs::set_mtime(&older, time::from_unix(now - 3000))
+    let _ = fs::set_mtime(&newer, time::from_unix(now - 2000))
+    let _ = fs::set_mtime(&newest, time::from_unix(now - 1000))
+    let stats = prune_thumbnail_cache(&thumbdir, 250)
+    assert(stats.removed == 2, "the two oldest go")
+    assert(!fs::exists(&oldest), "the oldest first")
+    assert(!fs::exists(&older), "then the next")
+    assert(fs::exists(&newer), "a newer one survives")
+    assert(fs::exists(&newest), "the newest survives")
+    assert(fs::exists(&stray), "a file that is not ours is never evicted")
+    let _ = std::fs::remove_dir_all(thumbdir.as_str())
+}
+
+#[test]
+fn a_backslashed_windows_path_has_a_cache_relpath() {
+    if std::env::consts::OS != "windows" {
+        return
+    }
+    let root = r"C:\Windows"
+    let got = cache_relpath(root, r"C:\Windows\System32\notepad.exe")
+    assert(
+        got == Some(String::from("System32/notepad.exe")),
+        "a path under the root is relative to it",
+    )
+    assert(cache_relpath(root, r"C:\Other\a.jpg").is_none(), "a path outside the root has none")
+}

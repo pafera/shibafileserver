@@ -1,0 +1,12 @@
+[
+  {"status": 200},
+  {"lines": [{"l": "[1/1] Moving /a.txt…", "t": "i"}, {"l": "✅ Moved 1 file(s)", "t": "i"}, {"c": 0, "t": "d"}], "status": 200},
+  {"content": "hello\n", "exists": true},
+  {"exists": false},
+  {"lines": [{"l": "[1/1] Copying /b/a.txt…", "t": "i"}, {"l": "[1/1] Skipping /b/a.txt: destination exists", "t": "i"}, {"c": [{"dest": "/b/a.txt", "dstMtime": 1700000000, "dstSize": 6, "source": "/b/a.txt", "srcMtime": 1700000000, "srcSize": 6}], "op": "copy", "t": "C"}, {"c": -3, "t": "d"}], "status": 200},
+  {"content": "hello\n", "exists": true},
+  {"lines": [{"l": "[1/1] Moving /b/c.jpg…", "t": "i"}, {"l": "[1/1] Skipping /b/c.jpg: destination exists", "t": "i"}, {"c": [{"dest": "/b/c.jpg", "dstMtime": 1700000000, "dstSize": 9, "source": "/b/c.jpg", "srcMtime": 1700000000, "srcSize": 9}], "op": "move", "t": "C"}, {"c": -3, "t": "d"}], "status": 200},
+  {"exists": true},
+  {"lines": [{"l": "Could not find /nope", "t": "x"}, {"c": -1, "t": "d"}], "status": 200},
+  {"lines": [{"l": "Missing params", "t": "x"}, {"c": -1, "t": "d"}], "status": 200}
+]

@@ -1,0 +1,57 @@
+# Warnings this package accepts: `code idiom path count`.
+# `shibac check --update-lint` rewrites this file; a line that matches
+# fewer sites than it records is reported as stale.
+# The cast is meant to wrap.
+W0008 as_truncating src/features/audit.shiba 1
+# The mutex guards a compound update.
+W0008 mutex_atomic src/features/audit.shiba 1
+# The mutex guards a compound update.
+W0008 mutex_atomic src/features/checksums.shiba 1
+# The cast is meant to wrap.
+W0008 as_truncating src/features/checksums.shiba 1
+# JSON written by hand keeps the exact bytes of the wire format.
+W0008 json_derive src/features/checksums.shiba 2
+# JSON written by hand keeps the exact bytes of the wire format.
+W0008 json_derive src/features/duplicates.shiba 1
+# The mutex guards a compound update.
+W0008 mutex_atomic src/features/favorites.shiba 1
+# JSON written by hand keeps the exact bytes of the wire format.
+W0008 json_derive src/features/favorites.shiba 1
+# The cast is meant to wrap.
+W0008 as_truncating src/features/listing.shiba 2
+# JSON written by hand keeps the exact bytes of the wire format.
+W0008 json_derive src/features/page.shiba 1
+# The cast is meant to wrap.
+W0008 as_truncating src/features/peerduplicates.shiba 1
+# The mutex guards a compound update.
+W0008 mutex_atomic src/features/photos.shiba 1
+# JSON written by hand keeps the exact bytes of the wire format.
+W0008 json_derive src/features/quota.shiba 1
+# JSON written by hand keeps the exact bytes of the wire format.
+W0008 json_derive src/features/resolve.shiba 1
+# JSON written by hand keeps the exact bytes of the wire format.
+W0008 json_derive src/features/search.shiba 3
+# The mutex guards a compound update.
+W0008 mutex_atomic src/features/shares.shiba 1
+# JSON written by hand keeps the exact bytes of the wire format.
+W0008 json_derive src/features/shares.shiba 1
+# JSON written by hand keeps the exact bytes of the wire format.
+W0008 json_derive src/features/transform.shiba 1
+# No file system watcher: the sleep is the timer of the fingerprint poll.
+W0008 sleep_poll src/features/watch.shiba 1
+# JSON written by hand keeps the exact bytes of the wire format.
+W0008 json_derive src/features/zipstream.shiba 1
+# JSON written by hand keeps the exact bytes of the wire format.
+W0008 json_derive src/fsops/folderpolicy.shiba 1
+# The mutex guards a compound update.
+W0008 mutex_atomic src/fsops/trash.shiba 2
+# The cast is meant to wrap.
+W0008 as_truncating src/fsops/undo.shiba 1
+# The mutex guards a compound update.
+W0008 mutex_atomic src/fsops/undo.shiba 1
+# JSON written by hand keeps the exact bytes of the wire format.
+W0008 json_derive src/index/contentindex.shiba 1
+# The cast is meant to wrap.
+W0008 as_truncating src/jobs/mod.shiba 1
+# The mutex guards a compound update.
+W0008 mutex_atomic src/jobs/scheduler.shiba 1

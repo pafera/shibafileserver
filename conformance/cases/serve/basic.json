@@ -1,0 +1,88 @@
+{
+  "fixture": "listing",
+  "steps": [
+    {
+      "method": "GET",
+      "path": "/a.txt",
+      "compare": [
+        "status",
+        "headers:Content-Type,Content-Disposition,Content-Length,Accept-Ranges,Content-Encoding,X-Content-Type-Options,Content-Security-Policy",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/a.txt",
+      "headers": {"Range": "bytes=0-3"},
+      "compare": ["status", "headers:Content-Range,Content-Length,Content-Type", "body"]
+    },
+    {
+      "method": "GET",
+      "path": "/a.txt",
+      "headers": {"Range": "bytes=-3"},
+      "compare": ["status", "headers:Content-Range,Content-Length", "body"]
+    },
+    {
+      "method": "GET",
+      "path": "/a.txt",
+      "headers": {"Range": "bytes=3-"},
+      "compare": ["status", "headers:Content-Range,Content-Length", "body"]
+    },
+    {
+      "method": "GET",
+      "path": "/a.txt",
+      "headers": {"Range": "bytes=100-200"},
+      "compare": ["status", "headers:Content-Range"]
+    },
+    {
+      "method": "HEAD",
+      "path": "/a.txt",
+      "compare": ["status", "headers:Content-Type,Content-Length,Accept-Ranges"]
+    },
+    {
+      "method": "GET",
+      "path": "/a.txt?isattachment=1",
+      "compare": ["status", "headers:Content-Disposition", "body"]
+    },
+    {
+      "method": "GET",
+      "path": "/page.html",
+      "compare": [
+        "status",
+        "headers:Content-Type,Content-Security-Policy",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/doc.pdf",
+      "compare": [
+        "status",
+        "headers:Content-Type,Content-Disposition,Content-Security-Policy",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/nope.txt",
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "GET",
+      "path": "/secret/inside.txt",
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "GET",
+      "path": "/a.txt",
+      "revalidate": true,
+      "compare": ["status"]
+    },
+    {
+      "method": "GET",
+      "path": "/a.txt",
+      "headers": {"If-Modified-Since": "Thu, 01 Jan 2032 00:00:00 GMT"},
+      "compare": ["status"]
+    }
+  ]
+}

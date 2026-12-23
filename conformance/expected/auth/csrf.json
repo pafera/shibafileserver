@@ -1,0 +1,6 @@
+[
+  {"json": {"canadmin": false, "canmanage": false, "canread": true, "canshell": false, "canwrite": true}, "status": 200},
+  {"json": {"code": "csrf-invalid", "errors": ["Invalid or missing CSRF token"]}, "status": 403},
+  {"json": {"code": "csrf-invalid", "errors": ["Invalid or missing CSRF token"]}, "status": 403},
+  {"status": 200}
+]

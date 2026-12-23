@@ -1,0 +1,313 @@
+//! Paths the server keeps for itself: the config directory (which holds the
+//! log, `sessionkey` and the TLS key) and the thumbnail cache.
+//!
+//! `serverroot` defaults to `$HOME` and the config directory usually sits
+//! inside it, so out of the box the served tree CONTAINS the config: a READ
+//! caller could download `shibafileserver.cfg` and a WRITE caller could
+//! upload a new one that set `shellpassword`.
+//!
+//! Two shapes: a reserved directory strictly inside the root is refused whole;
+//! a reserved directory that IS the root (or an ancestor of it, where refusing
+//! it whole would refuse everything) refuses only the server's own files in it,
+//! by name.
+//!
+//! Names are folded to lower case everywhere, not only on a case-insensitive
+//! filesystem: APFS and NTFS treat `SHIBAFILESERVER.KEY` as the same file, and
+//! refusing one extra spelling on Linux fails closed.
+use std::env
+use std::path::Path
+use std::sync::Mutex
+
+use pkg::config::paths
+use pkg::sys::fs
+
+/// Name prefix of an extraction's private staging directory.
+pub const EXTRACT_STAGING_PREFIX: &str = ".shiba-extract-"
+
+/// Who is asking, where the server's own paths are concerned.
+///
+/// SHELL can already run commands as this process, so refusing it a path it
+/// could `cat` one request later would be theatre. Every caller states which it
+/// is, so a new request path cannot quietly pick the wrong one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Audience {
+    /// Every tier below SHELL, and every internal subsystem.
+    Served
+    /// A SHELL-tier caller: the server's own paths resolve normally.
+    Shell
+}
+
+impl Audience {
+    /// True when this caller may reach the server's own files.
+    pub fn reaches_own_files(&self) -> bool {
+        match self {
+            Audience::Shell => true
+            Audience::Served => false
+        }
+    }
+}
+
+/// What is reserved, for one (root, config dir, thumbdir) triple.
+#[derive(Clone)]
+pub struct Reserved {
+    /// Refused with everything under them.
+    pub dirs: Vec<String>
+    /// Directories whose server-owned FILES are refused by name.
+    pub filedirs: Vec<String>
+    /// Lower-cased file-name prefixes refused inside `filedirs`.
+    pub prefixes: Vec<String>
+}
+
+static INSTALLED: Mutex<Option<Reserved>> = Mutex::new(None)
+
+/// Installs the process-wide reserved set the resolvers consult.
+pub fn install(root: &str, configdir: Option<&str>, thumbdir: &str) {
+    let built = build(root, configdir, thumbdir)
+    let mut slot = INSTALLED.lock()
+    *slot = Some(built)
+}
+
+/// The process-wide reserved set, built from the config directory on first use.
+pub fn current() -> Reserved {
+    let mut slot = INSTALLED.lock()
+    if let Some(found) = &*slot {
+        return found.clone()
+    }
+    let built = build("", Some(&paths::config_dir()), "")
+    *slot = Some(built.clone())
+    built
+}
+
+/// The reserved set for one configuration.
+pub fn build(root: &str, configdir: Option<&str>, thumbdir: &str) -> Reserved {
+    let root = if root.is_empty() {
+        None
+    } else {
+        Some(absolute(root))
+    }
+    let mut reserved = Reserved {
+        dirs: Vec::new(),
+        filedirs: Vec::new(),
+        prefixes: Vec::new(),
+    }
+    reserved.prefixes.push("shibafileserver")
+    reserved.prefixes.push("launchd-std")
+    let mainname = paths::main_config_file_name().to_lowercase()
+    if !mainname.starts_with("shibafileserver") {
+        reserved.prefixes.push(mainname)
+    }
+    let mut candidates: Vec<String> = Vec::new()
+    if let Some(dir) = configdir {
+        candidates.push(absolute(dir))
+    }
+    if !thumbdir.is_empty() {
+        candidates.push(absolute(thumbdir))
+    }
+    for dir in &candidates {
+        match &root {
+            // The root sits at or under this directory: refusing it whole
+            // would refuse the entire tree.
+            Some(found) => {
+                if under(found, dir) {
+                    reserved.filedirs.push(dir.clone())
+                } else {
+                    reserved.dirs.push(dir.clone())
+                }
+            }
+            // Without a root to compare against, the conservative shape.
+            None => {
+                reserved.filedirs.push(dir.clone())
+            }
+        }
+    }
+    // Credential stores under the home directory are never served.
+    if let Some(found) = &root {
+        if let Ok(home) = env::var("HOME") {
+            let stores = [".ssh", ".gnupg", ".aws", ".kube", ".docker"]
+            for &store in &stores {
+                let dir = absolute(&paths::join(&home, store))
+                if under(&dir, found) && !under(found, &dir) {
+                    reserved.dirs.push(dir)
+                }
+            }
+        }
+    }
+    reserved
+}
+
+/// True when `path` — canonical, or a canonical parent plus a leaf that does
+/// not exist yet — is the server's own and must not be served, listed, walked
+/// or written through the file API by `audience`.
+pub fn is_reserved(path: &str, audience: Audience) -> bool {
+    let reserved = current()
+    is_reserved_in(&reserved, path, audience)
+}
+
+/// [`is_reserved`] against an explicit set, so a test needs no global state.
+pub fn is_reserved_in(reserved: &Reserved, path: &str, audience: Audience) -> bool {
+    // A `..` would make the prefix test meaningless; resolvers never hand one
+    // over, so refuse rather than guess.
+    if has_parent_dir(path) {
+        return true
+    }
+    // An extraction's staging directory is refused to EVERYONE, shell
+    // included: it is not a secret, it is a directory being written right now.
+    if in_staging(path) {
+        return true
+    }
+    if audience.reaches_own_files() {
+        return false
+    }
+    for dir in &reserved.dirs {
+        if under(path, dir) {
+            return true
+        }
+    }
+    let path_ref = Path::new(path)
+    let Some(found) = path_ref.parent() else {
+        return false
+    }
+    let parent = found.as_str().to_string()
+    let Some(found) = path_ref.file_name() else {
+        return false
+    }
+    let name = found.to_lowercase()
+    for dir in &reserved.filedirs {
+        if under(&parent, dir) && under(dir, &parent) {
+            for prefix in &reserved.prefixes {
+                if name.starts_with(prefix.as_str()) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// True when `path` (canonical) is a strict ANCESTOR of a reserved directory.
+/// Renaming or deleting it would carry the config dir into a served name.
+pub fn contains_reserved(path: &str, audience: Audience) -> bool {
+    let reserved = current()
+    contains_reserved_in(&reserved, path, audience)
+}
+
+/// [`contains_reserved`] against an explicit set.
+pub fn contains_reserved_in(reserved: &Reserved, path: &str, audience: Audience) -> bool {
+    if has_parent_dir(path) {
+        return true
+    }
+    if audience.reaches_own_files() {
+        return false
+    }
+    for item in &reserved.dirs {
+        let dir = item.as_str()
+        if under(dir, path) && !under(path, dir) {
+            return true
+        }
+    }
+    for filedir in &reserved.filedirs {
+        let dir = filedir.as_str()
+        if under(dir, path) && !under(path, dir) {
+            return true
+        }
+    }
+    false
+}
+
+/// Human-readable descriptions of every reserved location inside `root`, for
+/// the startup warning and `doctor`.
+pub fn inside_served_root(root: &str) -> Vec<String> {
+    let reserved = current()
+    let served = absolute(root)
+    let mut found: Vec<String> = Vec::new()
+    for dir in &reserved.dirs {
+        if under(dir, &served) {
+            found.push(dir.clone())
+        }
+    }
+    for dir in &reserved.filedirs {
+        if under(dir, &served) {
+            found.push(dir.clone())
+        }
+    }
+    found
+}
+
+/// `path` passes through an extraction staging directory.
+fn in_staging(path: &str) -> bool {
+    let path_ref = Path::new(path)
+    for component in path_ref.components() {
+        if component.as_str().to_lowercase().starts_with(EXTRACT_STAGING_PREFIX) {
+            return true
+        }
+    }
+    false
+}
+
+fn has_parent_dir(path: &str) -> bool {
+    let path_ref = Path::new(path)
+    for component in path_ref.components() {
+        if component == ".." {
+            return true
+        }
+    }
+    false
+}
+
+/// `path` equals `base` or lies below it, component-wise and case-folded.
+fn under(path: &str, base: &str) -> bool {
+    let path_ref = Path::new(path)
+    let base_ref = Path::new(base)
+    let mut have = path_ref.components()
+    let mut want = base_ref.components()
+    loop {
+        let Some(name) = want.next() else {
+            return true
+        }
+        let expected = name.as_str().to_lowercase()
+        let Some(name) = have.next() else {
+            return false
+        }
+        let given = name.as_str().to_lowercase()
+        if given != expected {
+            return false
+        }
+    }
+}
+
+/// Canonical form; for a path that does not exist yet, its nearest existing
+/// ancestor canonicalized plus the rest.
+fn absolute(path: &str) -> String {
+    let mut current = if path.starts_with("/") {
+        path.to_string()
+    } else {
+        match env::current_dir() {
+            Ok(cwd) => paths::join(&cwd.to_string_lossy(), path)
+            Err(_) => path.to_string()
+        }
+    }
+    let mut tail: Vec<String> = Vec::new()
+    loop {
+        if let Ok(canonical) = fs::realpath(&current) {
+            let mut resolved = canonical.as_str().to_string()
+            let mut index = tail.len()
+            while index > 0 {
+                index -= 1
+                resolved = paths::join(&resolved, &tail[index])
+            }
+            return resolved
+        }
+        let current_text = current.clone()
+        let current_ref = Path::new(&current_text)
+        let Some(found) = current_ref.parent() else {
+            return path.to_string()
+        }
+        let parent = found.as_str().to_string()
+        let Some(found) = current_ref.file_name() else {
+            return path.to_string()
+        }
+        let name = found.to_string()
+        tail.push(name)
+        current = parent
+    }
+}

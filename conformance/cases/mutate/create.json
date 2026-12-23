@@ -1,0 +1,40 @@
+{
+  "fixture": "listing",
+  "config": {"writepassword": "w"},
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/newfolder",
+      "json": {"foldername": "/created"},
+      "compare": ["status", "json"]
+    },
+    {"fs": "/created", "compare": ["exists"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/newfile",
+      "json": {"filename": "/created/note.txt"},
+      "compare": ["status", "json"]
+    },
+    {"fs": "/created/note.txt", "compare": ["exists", "content"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/newfile",
+      "json": {"filename": "/created/note.txt"},
+      "compare": ["status", "json"]
+    },
+    {"fs": "/created/note.txt", "compare": ["content"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/newfile",
+      "json": {"filename": "/missing/note.txt"},
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/newfolder",
+      "json": {"foldername": "/"},
+      "compare": ["status", "json"]
+    }
+  ]
+}

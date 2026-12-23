@@ -1,0 +1,1938 @@
+//! A persistent index of the served tree, so the **first** search is fast
+//! rather than only the second.
+//!
+//! The premise is unchanged: a directory's mtime moves when an entry is
+//! created, removed or renamed inside it, so a refresh can compare the stored
+//! mtime and reuse a listing whose mtime has not moved — a tree of 200 000
+//! files in 5 000 directories costs 5 000 `stat` calls to revalidate instead of
+//! 200 000.
+//!
+//! The index is only ever a source of **candidate paths**. Every path it yields
+//! goes through the same re-verification a cached scan does: `stat` it, re-test
+//! it against `.shibapolicy`, and report the size and mtime read *now*. The one
+//! failure re-verification cannot fix is a file created after the walk, so the
+//! index is served only while its generation matches the mutation generation —
+//! any mutation makes it stale, and a stale index is not consulted at all.
+//!
+//! Threading: there is no async runtime here, so the refresher is one thread
+//! that polls a request flag. `building` is the in-flight claim (not a
+//! debounce stamp), the cooldown is measured from *completion* and scales with
+//! what the walk cost, and a request the cooldown turns away is retried once it
+//! elapses rather than dropped.
+use std::collections::BTreeMap
+use std::collections::BTreeSet
+use std::json
+use std::normalize
+use std::sync::Arc
+use std::sync::LazyLock
+use std::sync::Mutex
+use std::sync::Notify
+use std::sync::atomic::AtomicBool
+use std::thread
+use std::time::Duration
+use std::time::Instant
+
+use pkg::config::load::StaticConfig
+use pkg::config::paths
+use pkg::config::persist
+use pkg::features::listing::FileEntry
+use pkg::features::search
+use pkg::fsops::folderpolicy
+use pkg::fsops::reserved::Audience
+use pkg::httpcore::app::Context
+use pkg::index
+use pkg::sys::fs
+use pkg::sys::time
+use pkg::util::fnv::Hasher
+use pkg::util::log
+
+/// Where the index is persisted, inside the resolved config directory.
+///
+/// A state file like every other: a listing of every filename in the served
+/// tree is exactly the disclosure `ENABLE_PRIVATE_FILES` exists to prevent, so
+/// it is written `0600` through `paths::write_atomic`.
+pub const INDEX_FILE: &str = "shibafileserverindex.cfg"
+
+/// Config key switching indexing on or off (default on).
+pub const ENABLE_KEY: &str = "searchindex"
+
+/// Config key holding the entry ceiling. `0` disables indexing.
+const MAX_ENTRIES_KEY: &str = "searchindexmaxentries"
+
+/// Default ceiling on how many entries may be indexed.
+///
+/// Above this the index is discarded rather than truncated: a truncated index
+/// answers "no matches" for files that are plainly there, which is worse than
+/// being slow.
+pub const DEFAULT_MAX_INDEX_ENTRIES: usize = 400_000
+
+/// Shortest gap between one refresh **finishing** and the next starting.
+const MIN_REFRESH_GAP_MS: i64 = 3_000
+
+/// How many times the last walk's own duration to rest afterwards.
+const REFRESH_COST_MULTIPLIER: u64 = 2
+
+/// How long a burst of mutations is allowed to settle before the refresh runs.
+const REFRESH_QUIET: Duration = Duration::from_millis(3_000)
+
+/// How long an "this tree is too large to index" verdict stands.
+const OVERSIZED_RETRY_SECS: i64 = 3_600
+
+/// Ceiling on `IndexState::pending_dirty`.
+const MAX_PENDING_DIRTY: usize = 4_096
+
+/// Config key: minutes between backstop re-walks. `0` disables them.
+const REWALK_KEY: &str = "searchindexrewalkminutes"
+
+/// Default for [`REWALK_KEY`].
+const DEFAULT_REWALK_MINUTES: i64 = 5
+
+/// How many least-recently-read directories each backstop pass re-reads.
+const BACKSTOP_DIRS: usize = 256
+
+/// Minimum wall-clock gap between two writes of the index file.
+const SAVE_INTERVAL_SECS: i64 = 300
+
+// =====================================================================
+/// One entry inside an indexed directory.
+///
+/// Single-letter fields because this is written once per file in the served
+/// tree: at 200 000 entries spelled-out names are several megabytes of JSON.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct IndexedEntry {
+    /// Entry name within its directory — not a path.
+    pub n: String
+    /// Size in bytes, following symlinks.
+    pub s: u64
+    /// Modification time in unix seconds.
+    pub m: i64
+    /// [`FileEntry`] flag bits.
+    pub f: i64
+}
+
+/// One directory's listing plus the mtime it was read at.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct IndexedDir {
+    /// The directory's own mtime when this listing was read.
+    pub m: i64
+    /// When this listing was read, unix seconds.
+    ///
+    /// Without it the mtime comparison is unsound at exactly one point: mtimes
+    /// are whole seconds, so a directory written at 12:00:03.1, read at
+    /// 12:00:03.9 and written again at 12:00:03.95 carries mtime `3` on both
+    /// reads. A stored listing is therefore reusable only when `m < r`.
+    pub r: i64
+    /// Its immediate children, sorted by name.
+    pub e: Vec<IndexedEntry>
+}
+
+impl IndexedDir {
+    /// Whether this stored listing may be reused for a directory now carrying
+    /// `mtime`.
+    pub fn still_valid_at(&self, mtime: i64) -> bool {
+        self.m == mtime && self.m < self.r
+    }
+}
+
+/// The whole index: every directory under the root, keyed by its
+/// root-relative path.
+///
+/// The root itself is the empty string and every other key begins with `/`, so
+/// `root + key + "/" + name` is an absolute path with no special case.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SearchIndex {
+    /// The absolute server root this describes. A mismatch on load discards the
+    /// file: an index of a different tree is not a stale index, it is a wrong
+    /// one.
+    pub root: String
+    /// When the walk that produced this finished, unix seconds.
+    pub built: i64
+    /// Directories, keyed by root-relative path.
+    pub dirs: BTreeMap<String, IndexedDir>
+    /// Total entries across every directory.
+    pub count: usize
+    /// A hash over every directory key and every entry in it.
+    ///
+    /// Answers "did this refresh change anything?", which decides whether the
+    /// multi-megabyte file is rewritten — accumulated during the walk, so the
+    /// comparison afterwards is one `u64`.
+    #[json(default)]
+    pub fingerprint: u64
+    /// Directories that could not be read on this walk. Not stored in `dirs`,
+    /// so the next refresh re-reads them, and a query whose folder contains one
+    /// falls back to the live walk rather than answering as though the
+    /// directory were empty.
+    #[json(default)]
+    pub unreadable: Vec<String>
+}
+
+// =====================================================================
+/// The in-memory holder.
+///
+/// `generation` is deliberately **not** persisted: the counter restarts at zero
+/// every process, so a value read from disk would compare equal to a
+/// freshly-started server's and claim a tree nobody has looked at since the
+/// last shutdown is current.
+struct IndexState {
+    index: Option<Arc<SearchIndex>>
+    /// Bumped by every change to `index`.
+    index_version: u64
+    /// The mutation generation this index was observed at, or `None` for one
+    /// restored from disk and not yet revalidated.
+    generation: Option<u64>
+    /// True while a walk or a patch is in flight.
+    building: bool
+    /// When the last refresh **finished**, for the cooldown.
+    finished: Option<Instant>
+    /// How long the last walk took, in milliseconds.
+    last_walk_ms: Option<u64>
+    /// Set once the ceiling has been exceeded.
+    oversized: bool
+    oversized_at: Option<Instant>
+    /// True when the in-memory index has moved since it was last written.
+    dirty: bool
+    /// Bumped every time `dirty` is set, so a clear after an unlocked write
+    /// cannot drop a change that landed while it ran.
+    save_generation: u64
+    saved: Option<Instant>
+    /// Directory keys a change was reported in and not yet re-read.
+    pending_dirty: BTreeSet<String>
+    /// A full walk is wanted whatever the generation says.
+    walk_requested: bool
+    /// The root of the walk in progress, so a change reported before the first
+    /// index exists is queued, not dropped.
+    building_root: Option<String>
+    /// Indexing is switched off, so status says so instead of "building".
+    disabled: bool
+}
+
+impl IndexState {
+    fn empty() -> IndexState {
+        IndexState {
+            index: None,
+            index_version: 0,
+            generation: None,
+            building: false,
+            finished: None,
+            last_walk_ms: None,
+            oversized: false,
+            oversized_at: None,
+            dirty: false,
+            save_generation: 0,
+            saved: None,
+            pending_dirty: BTreeSet::new(),
+            walk_requested: false,
+            building_root: None,
+            disabled: false,
+        }
+    }
+    fn set_index(&mut self, index: Option<Arc<SearchIndex>>) {
+        self.index = index
+        self.index_moved()
+    }
+    fn index_moved(&mut self) {
+        self.index_version = self.index_version.wrapping_add(1)
+    }
+}
+
+fn make_state() -> Mutex<IndexState> {
+    Mutex::new(IndexState::empty())
+}
+
+static STATE: LazyLock<Mutex<IndexState>> = LazyLock::new(make_state)
+
+/// Set by [`request_refresh`], cleared by the refresher thread.
+static REQUESTED: AtomicBool = AtomicBool::new(false)
+
+/// Wakes the refresher after `REQUESTED` is set.
+static WAKE: Notify = Notify::new()
+
+/// Whether this process has joined the flush cycle yet.
+static REGISTERED: AtomicBool = AtomicBool::new(false)
+
+// =====================================================================
+/// Reads one directory into an index listing.
+///
+/// `fs::stat` per child, i.e. following symlinks, because that is what a
+/// listing reports. An entry whose metadata cannot be read is skipped rather
+/// than stored with zeroes: a candidate that cannot be `stat`'d is dropped at
+/// query time anyway.
+fn read_directory(dir: &str) -> Option<Vec<IndexedEntry>> {
+    let Ok(listing) = fs::read_dir(dir) else {
+        return None
+    }
+    let mut entries: Vec<IndexedEntry> = Vec::new()
+    for child in &listing {
+        let Ok(found) = std::str::from_utf8(&child.name) else {
+            continue
+        }
+        let name = found.to_string()
+        let path = format("{dir}/{name}")
+        let Ok(metadata) = fs::stat(&path) else {
+            continue
+        }
+        let mut flags = 0
+        if metadata.is_dir() {
+            flags |= FileEntry::IS_DIR
+        }
+        if metadata.is_file() {
+            flags |= FileEntry::IS_FILE
+        }
+        // `read_dir`'s kind does NOT follow symlinks, so this is the only place
+        // that can tell a symlinked directory from a real one.
+        if child.kind == 4 {
+            flags |= FileEntry::IS_SYMLINK
+        }
+        entries.push(
+            IndexedEntry {
+                n: name,
+                s: metadata.len(),
+                m: fs::mtime_secs(&metadata),
+                f: flags,
+            },
+        )
+    }
+    // A listing must be a function of the directory's contents alone, or the
+    // fingerprint cannot decide whether anything changed.
+    entries.sort_by(fn(left, right) { left.n.cmp(&right.n) })
+    Some(entries)
+}
+
+/// Absolute path of a root-relative directory key.
+fn dir_path(root: &str, key: &str) -> String {
+    if key.is_empty() {
+        return root.to_string()
+    }
+    let rest = key.strip_prefix('/').unwrap_or_else(fn() { key })
+    format("{root}/{rest}")
+}
+
+/// Whether a walk that listed `entry` inside `parent` descends into it.
+fn descends_into(parent: &str, entry: &IndexedEntry) -> bool {
+    if (entry.f & FileEntry::IS_DIR) == 0 {
+        return false
+    }
+    // A symlinked directory is listed but not descended into, matching the live
+    // walk. It is also what stops a symlink loop turning the refresh into an
+    // infinite one.
+    if (entry.f & FileEntry::IS_SYMLINK) != 0 {
+        return false
+    }
+    // The same pruning every recursive walk over this tree owes
+    // `.shibapolicy`: a resolver check guards the path a client *names*, and
+    // says nothing about what a walk of a visible parent descends into.
+    let child = format("{parent}/{}", entry.n)
+    !folderpolicy::declares_hidden(&child, Audience::Served)
+}
+
+/// The directory walk shared by a full build and a patch: visits `start` and
+/// everything below it into `dirs`, returning `(entries, reused)`, or `None`
+/// once more than `max_entries` entries have been seen.
+fn walk_into(
+    root: &str,
+    start: Vec<String>,
+    previous: Option<&SearchIndex>,
+    forced: &BTreeSet<String>,
+    max_entries: usize,
+    dirs: &mut BTreeMap<String, IndexedDir>,
+    unreadable: &mut Vec<String>,
+) -> Option<(usize, usize)> {
+    // An explicit stack rather than recursion: anyone with write access can
+    // create a deeply nested tree, and a stack overflow in a walk is a process
+    // abort, not an error.
+    let mut pending = start
+    let mut count: usize = 0
+    let mut reused: usize = 0
+    while !pending.is_empty() {
+        let key = pending.pop().unwrap()
+        let abs = dir_path(root, &key)
+        let Ok(metadata) = fs::stat(&abs) else {
+            continue
+        }
+        let mtime = fs::mtime_secs(&metadata)
+        let mut entries: Vec<IndexedEntry> = Vec::new()
+        let mut read_at: i64 = 0
+        let mut stored_listing = false
+        if let Some(prev) = previous {
+            if let Some(stored) = prev.dirs.get(&key) {
+                if stored.still_valid_at(mtime) && !forced.contains(&key) {
+                    // The saving that makes this feature affordable:
+                    // an unchanged directory costs one `stat`.
+                    reused += 1
+                    entries = stored.e.clone()
+                    read_at = stored.r
+                    stored_listing = true
+                }
+            }
+        }
+        if !stored_listing {
+            // Stamped BEFORE the read, so a change landing during it has
+            // mtime >= r and is not trusted as seen.
+            read_at = time::now_unix()
+            let Some(found) = read_directory(&abs) else {
+                unreadable.push(key)
+                continue
+            }
+            entries = found
+        }
+        count += entries.len()
+        if count > max_entries {
+            return None
+        }
+        for entry in &entries {
+            if descends_into(&abs, entry) {
+                pending.push(format("{key}/{}", entry.n))
+            }
+        }
+        dirs.insert(
+            key,
+            IndexedDir {
+                m: mtime,
+                r: read_at,
+                e: entries,
+            },
+        )
+    }
+    Some((count, reused))
+}
+
+/// Walks the tree, reusing `previous` for every directory whose mtime has not
+/// moved. `None` means the tree exceeds `max_entries`.
+fn build_forcing(
+    root: &str,
+    previous: Option<&SearchIndex>,
+    forced: &BTreeSet<String>,
+    max_entries: usize,
+) -> Option<SearchIndex> {
+    let mut dirs: BTreeMap<String, IndexedDir> = BTreeMap::new()
+    let mut unreadable: Vec<String> = Vec::new()
+    // Only reuse a previous index of the SAME tree.
+    let reusable = match previous {
+        Some(found) => if found.root == root {
+            Some(found)
+        } else {
+            None
+        }
+        None => None
+    }
+    let mut start: Vec<String> = Vec::new()
+    start.push(String::new())
+    let outcome = walk_into(root, start, reusable, forced, max_entries, &mut dirs, &mut unreadable)?
+    let (count, reused) = outcome
+    // Hashed over the FINISHED map, because the visit order is a stack pop
+    // order. Only the listings are hashed, not `IndexedDir`'s own `m`/`r`:
+    // `r` moves on every re-read by construction, so including it would make
+    // every refresh rewrite the whole file.
+    let mut hasher = Hasher::new()
+    for (key, dir) in dirs.iter() {
+        hasher.write(key.as_bytes())
+        for entry in &dir.e {
+            hasher.write(entry.n.as_bytes())
+            hasher.write_u64(entry.s)
+            hasher.write_i64(entry.m)
+            hasher.write_i64(entry.f)
+        }
+    }
+    log::write_line(
+        &format("[index] {count} entries across {} directories ({reused} unchanged)", dirs.len()),
+    )
+    Some(
+        SearchIndex {
+            root: root.to_string(),
+            built: time::now_unix(),
+            dirs,
+            count,
+            fingerprint: hasher.value(),
+            unreadable,
+        },
+    )
+}
+
+// =====================================================================
+// Changes reported from outside the server.
+//
+// Everything else keys on the mutation generation, which only this server's own
+// handlers move — so a file created, edited or deleted by anything else would be
+// invisible for as long as the process ran. `note_changed` is how the polled
+// watcher and `savefile` (whose in-place write restamps no directory) say which
+// directories moved. They are re-read by a patch — just those directories, no
+// walk — and the generation is deliberately NOT bumped.
+/// What a patch found: directories to (re)store, subtrees to drop.
+struct Patch {
+    store: BTreeMap<String, IndexedDir>
+    remove: Vec<String>
+    unreadable: Vec<String>
+    needs_walk: bool
+}
+
+impl Patch {
+    fn new() -> Patch {
+        Patch {
+            store: BTreeMap::new(),
+            remove: Vec::new(),
+            unreadable: Vec::new(),
+            needs_walk: false,
+        }
+    }
+}
+
+/// Re-reads each of `keys` against `index`.
+fn read_patch(index: &SearchIndex, keys: &BTreeSet<String>, max_entries: usize) -> Patch {
+    let mut patch = Patch::new()
+    let root = index.root.as_str()
+    for key in keys.iter() {
+        // Absent from the index: it is new, and its parent's re-read discovers
+        // it — or it is under a pruned subtree and stays out.
+        let Some(stored) = index.dirs.get(key) else {
+            continue
+        }
+        let abs = dir_path(root, key)
+        let gone = match fs::lstat(&abs) {
+            Ok(metadata) => !metadata.is_dir()
+            Err(_) => true
+        }
+        let hidden = !key.is_empty() && folderpolicy::declares_hidden(&abs, Audience::Served)
+        if gone || hidden {
+            if key.is_empty() {
+                patch.needs_walk = true
+            } else {
+                patch.remove.push(key.clone())
+            }
+            continue
+        }
+        let Ok(metadata) = fs::stat(&abs) else {
+            continue
+        }
+        let Some(entries) = read_directory(&abs) else {
+            patch.unreadable.push(key.clone())
+            patch.remove.push(key.clone())
+            continue
+        }
+        // A subdirectory that is no longer one we descend into.
+        for old in &stored.e {
+            if !descends_into(&abs, old) {
+                continue
+            }
+            let mut still_there = false
+            for fresh_entry in &entries {
+                if fresh_entry.n == old.n && descends_into(&abs, fresh_entry) {
+                    still_there = true
+                }
+            }
+            if !still_there {
+                patch.remove.push(format("{key}/{}", old.n))
+            }
+        }
+        // A subdirectory the index has never seen — created, or moved in with
+        // its contents — is walked now.
+        let mut fresh: Vec<String> = Vec::new()
+        for entry in &entries {
+            if !descends_into(&abs, entry) {
+                continue
+            }
+            let child = format("{key}/{}", entry.n)
+            if !index.dirs.contains_key(&child) {
+                fresh.push(child)
+            }
+        }
+        if !fresh.is_empty() {
+            let outcome = walk_into(
+                root,
+                fresh,
+                None,
+                &BTreeSet::new(),
+                max_entries,
+                &mut patch.store,
+                &mut patch.unreadable,
+            )
+            if let None = outcome {
+                patch.needs_walk = true
+            }
+        }
+        patch.store.insert(
+            key.clone(),
+            IndexedDir {
+                m: fs::mtime_secs(&metadata),
+                r: time::now_unix(),
+                e: entries,
+            },
+        )
+    }
+    patch
+}
+
+/// Removes `key` and everything below it.
+fn remove_subtree(dirs: &mut BTreeMap<String, IndexedDir>, key: &str) {
+    let prefix = format("{key}/")
+    let mut doomed: Vec<String> = Vec::new()
+    for (candidate, _) in dirs.iter() {
+        if candidate == key || candidate.starts_with(prefix.as_str()) {
+            doomed.push(candidate.clone())
+        }
+    }
+    for gone in &doomed {
+        dirs.remove(gone)
+    }
+}
+
+/// The index key of the directory holding `path`, and of `path` itself, when it
+/// lies under the indexed root.
+fn keys_for(root: &str, path: &str) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new()
+    // Keys are `/`-separated; on Windows a changed path arrives as
+    // `C:\root\sub/a.png`, so both sides take one spelling first.
+    let root = paths::slashed(root)
+    let path = paths::slashed(path)
+    let path = path.as_str()
+    let trimmed = root.trim_end_matches('/')
+    let relative = if path == trimmed {
+        ""
+    } else {
+        let Some(found) = path.strip_prefix(trimmed) else {
+            return keys
+        }
+        if !found.starts_with('/') {
+            return keys
+        }
+        found
+    }
+    if relative.is_empty() {
+        keys.push(String::new())
+        return keys
+    }
+    keys.push(
+        match relative.rfind('/') {
+            Some(at) => String::from(&relative[..at])
+            None => String::new()
+        },
+    )
+    keys.push(relative.to_string())
+    keys
+}
+
+// =====================================================================
+/// Reads a persisted index, if one describes this root.
+pub fn load(root: &str) {
+    let path = paths::state_path(INDEX_FILE)
+    if !fs::exists(&path) {
+        return
+    }
+    let value = persist::load_value("index", &path)
+    let Ok(index) = json::from_value::<SearchIndex>(&value) else {
+        return
+    }
+    if index.root.is_empty() {
+        return
+    }
+    if index.root != root {
+        log::write_line("[index] stored index describes a different root — rebuilding")
+        return
+    }
+    log::write_line(&format("[index] loaded {} entries from {path}", index.count))
+    let mut guard = STATE.force().lock()
+    let slot = &mut *guard
+    slot.set_index(Some(Arc::new(index)))
+    // Deliberately left `None`: the counter restarts every process, so a value
+    // from disk would claim a tree nobody has looked at is current.
+    slot.generation = None
+}
+
+/// Persists the current index. Returns whether it was written.
+fn save(index: &SearchIndex) -> bool {
+    let path = paths::state_path(INDEX_FILE)
+    let payload = persist::encode(&index.to_json(), false)
+    match paths::write_atomic(&path, payload.as_bytes()) {
+        Ok(_) => true
+        Err(why) => {
+            log::write_line(&format("[index] could not write {path}: {}", why.message()))
+            false
+        }
+    }
+}
+
+/// Joins the shared flush cycle, once per process.
+fn register_flusher() {
+    if REGISTERED.swap(true) {
+        return
+    }
+    persist::register(flush)
+}
+
+/// The flush cycle's entry: writes the index when it moved and the interval has
+/// elapsed, or unconditionally on a shutdown flush.
+fn flush(force: bool) {
+    let mut snapshot: Option<Arc<SearchIndex>> = None
+    let mut generation: u64 = 0
+    {
+        let mut guard = STATE.force().lock()
+        let slot = &mut *guard
+        if !slot.dirty {
+            return
+        }
+        if !force {
+            if let Some(saved) = slot.saved {
+                if i64::saturating_from(saved.elapsed().as_secs()) < SAVE_INTERVAL_SECS {
+                    return
+                }
+            }
+        }
+        let Some(found) = &slot.index else {
+            return
+        }
+        snapshot = Some(Arc::clone(found))
+        generation = slot.save_generation
+    }
+    let saved = match &snapshot {
+        Some(index) => save(index)
+        None => false
+    }
+    let mut guard = STATE.force().lock()
+    let slot = &mut *guard
+    // Only if nothing marked the index dirty while `save` ran: the clear
+    // happens after the write and outside the lock, so a mutation in that
+    // window would otherwise be dropped.
+    if saved && slot.save_generation == generation {
+        slot.dirty = false
+    }
+    slot.saved = Some(Instant::now())
+}
+
+// =====================================================================
+/// The configured entry ceiling, or `0` when indexing is off.
+pub fn max_entries(config: &StaticConfig) -> usize {
+    if config.number(ENABLE_KEY, 1) == 0 {
+        return 0
+    }
+    let ceiling = config.number(MAX_ENTRIES_KEY, DEFAULT_MAX_INDEX_ENTRIES as i64)
+    if ceiling > 0 {
+        return usize::saturating_from(ceiling)
+    }
+    0
+}
+
+/// Drops the in-memory index once indexing has been switched off. The file on
+/// disk is left alone; switching indexing back on reloads it as a base for the
+/// next walk.
+pub fn discard() {
+    let mut guard = STATE.force().lock()
+    let slot = &mut *guard
+    slot.set_index(None)
+    slot.generation = None
+    slot.pending_dirty.clear()
+    slot.walk_requested = false
+    slot.disabled = true
+}
+
+/// Follows the `searchindex` switch without a restart. Returns whether indexing
+/// is on.
+pub fn apply_enabled(root: &str, enabled: bool) -> bool {
+    let was_disabled = {
+        let mut guard = STATE.force().lock()
+        let slot = &mut *guard
+        slot.disabled
+    }
+    if !enabled {
+        if !was_disabled {
+            discard()
+            log::write_line("[index] search indexing is disabled; search walks the tree")
+        }
+        return false
+    }
+    if was_disabled {
+        {
+            let mut guard = STATE.force().lock()
+            let slot = &mut *guard
+            slot.disabled = false
+        }
+        load(root)
+        log::write_line("[index] search indexing is enabled")
+    }
+    true
+}
+
+/// Asks the refresher thread to revalidate the index soon.
+///
+/// Called from `auth::scope::audit`, so a mutating handler gets this by writing
+/// the audit line it would have written anyway.
+pub fn request_refresh() {
+    REQUESTED.store(true)
+    WAKE.notify_one()
+}
+
+/// Asks for a full walk regardless of the generation.
+pub fn request_full_walk() {
+    {
+        let mut guard = STATE.force().lock()
+        let slot = &mut *guard
+        slot.walk_requested = true
+    }
+    request_refresh()
+}
+
+/// Records that `paths` changed, so their directories are re-read on the next
+/// refresh even if their mtimes did not move.
+pub fn note_changed(paths: &[String]) {
+    if paths.is_empty() {
+        return
+    }
+    {
+        let mut guard = STATE.force().lock()
+        let slot = &mut *guard
+        // Before the first index exists, key against the walk in progress: it
+        // may already have read the reported directory.
+        let mut root: Option<String> = slot.building_root.clone()
+        if let Some(found) = &slot.index {
+            root = Some(found.root.clone())
+        }
+        let Some(base) = root else {
+            // No walk yet; the first one reads everything anyway.
+            return
+        }
+        for path in paths {
+            for key in keys_for(&base, path) {
+                if slot.pending_dirty.len() >= MAX_PENDING_DIRTY {
+                    slot.walk_requested = true
+                    break
+                }
+                slot.pending_dirty.insert(key)
+            }
+        }
+    }
+    request_refresh()
+}
+
+/// The periodic backstop: a full walk plus a forced re-read of the
+/// least-recently-read directories, which in rotation catches in-place edits
+/// nothing reported.
+fn schedule_backstop() {
+    let mut guard = STATE.force().lock()
+    let slot = &mut *guard
+    let mut oldest: Vec<(i64, String)> = Vec::new()
+    if let Some(index) = &slot.index {
+        for (key, dir) in index.dirs.iter() {
+            oldest.push((dir.r, key.clone()))
+        }
+    }
+    oldest.sort_by(fn(left, right) { left.0.cmp(&right.0) })
+    let mut index = 0
+    while index < oldest.len() && index < BACKSTOP_DIRS {
+        if slot.pending_dirty.len() >= MAX_PENDING_DIRTY {
+            break
+        }
+        slot.pending_dirty.insert(oldest[index].1.clone())
+        index += 1
+    }
+    slot.walk_requested = true
+}
+
+/// How long to rest after a walk that took `last_walk_ms`.
+fn cooldown_ms(last_walk_ms: &Option<u64>) -> i64 {
+    let rest = match last_walk_ms {
+        Some(taken) => i64::saturating_from(*taken * REFRESH_COST_MULTIPLIER)
+        None => MIN_REFRESH_GAP_MS
+    }
+    if rest > MIN_REFRESH_GAP_MS {
+        rest
+    } else {
+        MIN_REFRESH_GAP_MS
+    }
+}
+
+/// Releases the in-flight claim and records what the walk cost. Called on every
+/// way out of a walk, including the ones that publish nothing.
+fn release_build(started: Instant) {
+    let mut again = false
+    {
+        let mut guard = STATE.force().lock()
+        let slot = &mut *guard
+        slot.building = false
+        slot.finished = Some(Instant::now())
+        slot.last_walk_ms = Some(started.elapsed().as_millis_u64())
+        again = !slot.pending_dirty.is_empty() || slot.walk_requested
+    }
+    pkg::index::contentindex::request_pass()
+    if again {
+        request_refresh()
+    }
+}
+
+/// Rebuilds the index if it is stale, honouring the cooldown.
+///
+/// Returns `Some(wait)` when a stale index was turned away only by the
+/// cooldown, so the caller can retry once it has elapsed rather than dropping
+/// the request until the next mutation.
+pub fn refresh_if_stale(root: &str, max_entries: usize) -> Option<Duration> {
+    if max_entries == 0 {
+        return None
+    }
+    let generation = search::generation()
+    let mut patch_keys: BTreeSet<String> = BTreeSet::new()
+    let mut full = false
+    {
+        let mut guard = STATE.force().lock()
+        let slot = &mut *guard
+        if slot.building {
+            return None
+        }
+        if slot.oversized {
+            if let Some(at) = slot.oversized_at {
+                if i64::saturating_from(at.elapsed().as_secs()) < OVERSIZED_RETRY_SECS {
+                    return None
+                }
+            }
+        }
+        full = slot.generation != Some(generation) || slot.walk_requested
+        if !full {
+            // Current as far as the server's own mutations go; what is left is
+            // changes reported from outside, which only need their own
+            // directories re-read — no walk, no cooldown.
+            if slot.pending_dirty.is_empty() || slot.index.is_none() {
+                return None
+            }
+            slot.building = true
+            patch_keys = take_pending(&mut slot.pending_dirty)
+        } else {
+            if let Some(finished) = &slot.finished {
+                let rest = cooldown_ms(&slot.last_walk_ms)
+                let elapsed = i64::saturating_from(finished.elapsed().as_millis())
+                if elapsed < rest {
+                    return Some(Duration::from_millis(u64::saturating_from(rest - elapsed)))
+                }
+            }
+            slot.building = true
+            slot.walk_requested = false
+        }
+    }
+    if !patch_keys.is_empty() {
+        patch_claimed(root, max_entries, patch_keys)
+        return None
+    }
+    if full {
+        rebuild_claimed(root, max_entries)
+    }
+    None
+}
+
+/// Walks the tree and publishes the result, unconditionally.
+pub fn rebuild(root: &str, max_entries: usize) {
+    if max_entries == 0 {
+        return
+    }
+    {
+        let mut guard = STATE.force().lock()
+        let slot = &mut *guard
+        if slot.building {
+            return
+        }
+        slot.building = true
+    }
+    rebuild_claimed(root, max_entries)
+}
+
+/// The walk itself, for a caller that has already set `building`.
+fn rebuild_claimed(root: &str, max_entries: usize) {
+    let started = Instant::now()
+    let generation = search::generation()
+    let mut previous: Option<Arc<SearchIndex>> = None
+    let mut forced: BTreeSet<String> = BTreeSet::new()
+    {
+        let mut guard = STATE.force().lock()
+        let slot = &mut *guard
+        slot.building_root = Some(root.to_string())
+        if let Some(found) = &slot.index {
+            previous = Some(Arc::clone(found))
+        }
+        forced = take_pending(&mut slot.pending_dirty)
+    }
+    let requeue = forced.clone()
+    let built = build_forcing(
+        root,
+        match &previous {
+            Some(found) => Some(found.get())
+            None => None
+        },
+        &forced,
+        max_entries,
+    )
+    let Some(built_index) = built else {
+        log::write_line(
+            &format(
+                "[index] more than {max_entries} entries under the server root — not indexing. Search keeps its existing walk; raise or clear {MAX_ENTRIES_KEY} to change this. This will be re-tested in {} minutes.",
+                OVERSIZED_RETRY_SECS / 60,
+            ),
+        )
+        {
+            let mut guard = STATE.force().lock()
+            let slot = &mut *guard
+            slot.oversized = true
+            slot.oversized_at = Some(Instant::now())
+            slot.set_index(None)
+            slot.generation = None
+            // The queued re-reads are kept for the next walk.
+            for key in requeue {
+                if slot.pending_dirty.len() >= MAX_PENDING_DIRTY {
+                    slot.walk_requested = true
+                    break
+                }
+                slot.pending_dirty.insert(key)
+            }
+        }
+        release_build(started)
+        return
+    }
+    // Compared BEFORE the lock is taken and against one `u64`.
+    let changed = {
+        let mut guard = STATE.force().lock()
+        let slot = &mut *guard
+        match &slot.index {
+            Some(existing) => existing.fingerprint != built_index.fingerprint
+            None => true
+        }
+    }
+    let mut publish = true
+    {
+        let mut guard = STATE.force().lock()
+        let slot = &mut *guard
+        // Indexing was switched off while this walk ran.
+        if slot.disabled {
+            publish = false
+        } else {
+            // The generation captured BEFORE the walk: a mutation that
+            // landed while it ran leaves the counter ahead, so the
+            // index is stored but not yet current.
+            slot.generation = Some(generation)
+            slot.set_index(Some(Arc::new(built_index)))
+            slot.oversized = false
+            slot.oversized_at = None
+        }
+    }
+    if publish {
+        log::write_line(
+            &format(
+                "[index] refreshed in {} ms{}",
+                started.elapsed().as_millis(),
+                if changed {
+                    ""
+                } else {
+                    " (no changes)"
+                },
+            ),
+        )
+        // A mutation that landed during the walk left the published
+        // generation behind the current one; the cooldown decides when
+        // the retry actually runs, so this cannot spin.
+        if search::generation() != generation {
+            request_refresh()
+        }
+        if changed {
+            register_flusher()
+            let mut guard = STATE.force().lock()
+            let slot = &mut *guard
+            slot.dirty = true
+            slot.save_generation = slot.save_generation.wrapping_add(1)
+        }
+    }
+    release_build(started)
+}
+
+/// Re-reads the reported directories and applies the result in place.
+fn patch_claimed(root: &str, max_entries: usize, keys: BTreeSet<String>) {
+    let mut outcome: Option<Patch> = None
+    {
+        let guard = STATE.force().lock()
+        let slot = &*guard
+        if let Some(index) = &slot.index {
+            if index.root == root {
+                outcome = Some(read_patch(index.get(), &keys, max_entries))
+            }
+        }
+    }
+    let mut again = false
+    {
+        let mut guard = STATE.force().lock()
+        let slot = &mut *guard
+        slot.building = false
+        again = !slot.pending_dirty.is_empty() || slot.walk_requested
+    }
+    if let Some(patch) = outcome {
+        let mut moved = false
+        {
+            let mut guard = STATE.force().lock()
+            let slot = &mut *guard
+            if patch.needs_walk {
+                slot.walk_requested = true
+            }
+            if !patch.store.is_empty() || !patch.remove.is_empty() {
+                let current = slot.index.take()
+                if let Some(shared) = current {
+                    // Clones only if a reader (the flusher mid-save)
+                    // holds the Arc.
+                    let mut index = match Arc::try_unwrap(shared) {
+                        Ok(owned) => owned
+                        Err(shared) => shared.get().clone()
+                    }
+                    for key in &patch.remove {
+                        remove_subtree(&mut index.dirs, key)
+                    }
+                    let mut stored: Vec<String> = Vec::new()
+                    for (key, dir) in patch.store.iter() {
+                        stored.push(key.clone())
+                        index.dirs.insert(key.clone(), dir.clone())
+                    }
+                    let mut kept: Vec<String> = Vec::new()
+                    for key in index.unreadable.iter() {
+                        let mut drop_it = false
+                        for fresh in &stored {
+                            if fresh == key {
+                                drop_it = true
+                            }
+                        }
+                        for gone in &patch.remove {
+                            if gone == key {
+                                drop_it = true
+                            }
+                        }
+                        if !drop_it {
+                            kept.push(key.clone())
+                        }
+                    }
+                    index.unreadable = kept
+                    for key in patch.unreadable.iter() {
+                        index.unreadable.push(key.clone())
+                    }
+                    let mut count: usize = 0
+                    for (_, dir) in index.dirs.iter() {
+                        count += dir.e.len()
+                    }
+                    index.count = count
+                    // No longer describes the listings; the next full
+                    // walk's compare then sees a change.
+                    index.fingerprint = 0
+                    if count > max_entries {
+                        slot.walk_requested = true
+                    }
+                    slot.index = Some(Arc::new(index))
+                    moved = true
+                }
+            }
+        }
+        if moved {
+            let mut guard = STATE.force().lock()
+            let slot = &mut *guard
+            // Mutated in place, so any memoized view of it is now stale.
+            slot.index_moved()
+            slot.dirty = true
+            slot.save_generation = slot.save_generation.wrapping_add(1)
+        }
+    }
+    pkg::index::contentindex::request_pass()
+    if again {
+        request_refresh()
+    }
+}
+
+/// Empties a `BTreeSet`, returning what it held.
+fn take_pending(set: &mut BTreeSet<String>) -> BTreeSet<String> {
+    let mut taken: BTreeSet<String> = BTreeSet::new()
+    for key in set.iter() {
+        taken.insert(key.clone())
+    }
+    set.clear()
+    taken
+}
+
+// =====================================================================
+/// Candidate paths for one term search.
+pub struct IndexCandidates {
+    /// Absolute paths that matched every term, sorted.
+    pub paths: Vec<String>
+    /// How many entries were considered — what a walk would call "scanned".
+    pub scanned: usize
+    /// True when collection stopped at the cap.
+    pub truncated: bool
+    /// Age of the index, in seconds, for the line the user is shown.
+    pub age: i64
+}
+
+/// One entry the index can offer to a whole-set query.
+pub struct IndexedCandidate {
+    /// Absolute path on disk.
+    pub path: String
+    /// Path relative to the searched folder, with a leading `/`.
+    pub relative: String
+    /// The modification time the index recorded. Used to *rank*, never to
+    /// report.
+    pub modified: i64
+}
+
+/// Whether any component of `relative` begins with a dot.
+fn has_dot_component(relative: &str) -> bool {
+    for segment in relative.split('/') {
+        if is_dot_name(segment) {
+            return true
+        }
+    }
+    false
+}
+
+/// One path component that hides its subtree.
+fn is_dot_name(segment: &str) -> bool {
+    segment.starts_with('.') && segment != "." && segment != ".."
+}
+
+/// The directory keys at or below `folder_key`, with their path relative to it.
+fn subtree_keys(index: &SearchIndex, folder_key: &str) -> Vec<String> {
+    let prefix = format("{folder_key}/")
+    let mut keys: Vec<String> = Vec::new()
+    for (key, _) in index.dirs.iter() {
+        if key == folder_key || key.starts_with(prefix.as_str()) {
+            keys.push(key.clone())
+        }
+    }
+    keys
+}
+
+/// The matching loop behind [`candidates`]: `(paths, scanned, truncated)`.
+fn collect_candidates(
+    index: &SearchIndex,
+    folder_key: &str,
+    folder_abs: &str,
+    include_hidden: bool,
+    terms: &[String],
+    cap: usize,
+) -> (Vec<String>, usize, bool) {
+    let base = folder_abs.trim_end_matches('/')
+    let mut paths: Vec<String> = Vec::new()
+    let mut scanned: usize = 0
+    for key in subtree_keys(index, folder_key) {
+        let Some(dir) = index.dirs.get(&key) else {
+            continue
+        }
+        let relative = &key[folder_key.len()..]
+        let dir_hidden = !include_hidden && has_dot_component(relative)
+        for entry in &dir.e {
+            scanned += 1
+            if dir_hidden || (!include_hidden && is_dot_name(&entry.n)) {
+                continue
+            }
+            // Terms are compared against the path RELATIVE TO THE SEARCHED
+            // FOLDER, intervening directory names included.
+            let lowered = normalize::fold_name(&format("{relative}/{}", entry.n))
+            let mut holds = true
+            for term in terms {
+                if !lowered.contains(term.as_str()) {
+                    holds = false
+                    break
+                }
+            }
+            if !holds {
+                continue
+            }
+            if paths.len() >= cap {
+                return (paths, scanned, true)
+            }
+            paths.push(format("{base}{relative}/{}", entry.n))
+        }
+    }
+    (paths, scanned, false)
+}
+
+/// Collect generously: the caller drops candidates that have since been deleted
+/// or hidden, so handing it exactly `maxresults` would report a short answer as
+/// a complete one.
+fn candidate_cap(maxresults: usize) -> usize {
+    let doubled = maxresults * 2
+    if doubled > 1_024 {
+        doubled
+    } else {
+        1_024
+    }
+}
+
+/// Answers a term search from the index, or `None` — meaning "walk it properly"
+/// — when the index cannot answer with certainty.
+pub fn candidates(
+    folder_abs: &str,
+    include_hidden: bool,
+    terms: &[String],
+    maxresults: usize,
+) -> Option<IndexCandidates> {
+    if terms.is_empty() {
+        return None
+    }
+    let guard = STATE.force().lock()
+    let slot = &*guard
+    let index = current(slot)?
+    let folder_key = covers(index, folder_abs, include_hidden)?
+    let cap = candidate_cap(maxresults)
+    let (mut paths, scanned, truncated) = collect_candidates(
+        index,
+        &folder_key,
+        folder_abs,
+        include_hidden,
+        terms,
+        cap,
+    )
+    paths.sort()
+    Some(
+        IndexCandidates {
+            paths,
+            scanned,
+            truncated,
+            age: age_of(index),
+        },
+    )
+}
+
+/// [`candidates`], or — when only a mutation since the last refresh stops the
+/// index answering — a revalidated view of just the searched subtree.
+pub fn candidates_or_overlay(
+    folder_abs: &str,
+    include_hidden: bool,
+    terms: &[String],
+    maxresults: usize,
+) -> Option<IndexCandidates> {
+    if terms.is_empty() {
+        return None
+    }
+    if let Some(found) = candidates(folder_abs, include_hidden, terms, maxresults) {
+        return Some(found)
+    }
+    candidates_with_overlay(folder_abs, include_hidden, terms, candidate_cap(maxresults))
+}
+
+/// A term search against an index a mutation made stale: revalidate just the
+/// searched subtree exactly as the incremental refresh does, and answer from
+/// that. One `stat` per directory; only the moved or reported ones re-read.
+fn candidates_with_overlay(
+    folder_abs: &str,
+    include_hidden: bool,
+    terms: &[String],
+    cap: usize,
+) -> Option<IndexCandidates> {
+    let mut snapshot: Option<Arc<SearchIndex>> = None
+    let mut dirty: BTreeSet<String> = BTreeSet::new()
+    {
+        let guard = STATE.force().lock()
+        let slot = &*guard
+        // Validated at least once by this process.
+        if let None = slot.generation {
+            return None
+        }
+        let Some(found) = &slot.index else {
+            return None
+        }
+        snapshot = Some(Arc::clone(found))
+        for key in slot.pending_dirty.iter() {
+            dirty.insert(key.clone())
+        }
+    }
+    let shared = snapshot.unwrap()
+    let index_ref: &SearchIndex = shared.get()
+    let folder_key = covers(index_ref, folder_abs, include_hidden)?
+    let root = index_ref.root.clone()
+    let mut changed: BTreeSet<String> = BTreeSet::new()
+    for key in subtree_keys(index_ref, &folder_key) {
+        let Some(dir) = index_ref.dirs.get(&key) else {
+            continue
+        }
+        let moved = match fs::stat(&dir_path(&root, &key)) {
+            Ok(metadata) => !dir.still_valid_at(fs::mtime_secs(&metadata))
+            Err(_) => true
+        }
+        if dirty.contains(&key) || moved {
+            changed.insert(key)
+        }
+    }
+    let patch = read_patch(index_ref, &changed, DEFAULT_MAX_INDEX_ENTRIES)
+    if patch.needs_walk || !patch.unreadable.is_empty() {
+        return None
+    }
+    for gone in patch.remove.iter() {
+        if gone == &folder_key {
+            return None
+        }
+    }
+    // The index's listings with the patch laid over them.
+    let base = folder_abs.trim_end_matches('/')
+    let mut paths: Vec<String> = Vec::new()
+    let mut scanned: usize = 0
+    let mut truncated = false
+    let mut keys = subtree_keys(index_ref, &folder_key)
+    for (key, _) in patch.store.iter() {
+        let mut present = false
+        for known in keys.iter() {
+            if known == key {
+                present = true
+            }
+        }
+        if !present {
+            keys.push(key.clone())
+        }
+    }
+    keys.sort()
+    let mut at = 0
+    while at < keys.len() {
+        let key = keys[at].clone()
+        at += 1
+        let mut removed = false
+        for gone in &patch.remove {
+            if key == *gone {
+                removed = true
+            }
+        }
+        if removed {
+            continue
+        }
+        let dir = match patch.store.get(&key) {
+            Some(found) => found
+            None => match index_ref.dirs.get(&key) {
+                Some(found) => found
+                None => continue
+            }
+        }
+        let relative = &key[folder_key.len()..]
+        let dir_hidden = !include_hidden && has_dot_component(relative)
+        for entry in &dir.e {
+            scanned += 1
+            if dir_hidden || (!include_hidden && is_dot_name(&entry.n)) {
+                continue
+            }
+            let lowered = normalize::fold_name(&format("{relative}/{}", entry.n))
+            let mut holds = true
+            for term in terms {
+                if !lowered.contains(term.as_str()) {
+                    holds = false
+                    break
+                }
+            }
+            if !holds {
+                continue
+            }
+            if paths.len() >= cap {
+                truncated = true
+                at = keys.len()
+                break
+            }
+            paths.push(format("{base}{relative}/{}", entry.n))
+        }
+    }
+    paths.sort()
+    Some(
+        IndexCandidates {
+            paths,
+            scanned,
+            truncated,
+            age: age_of(index_ref),
+        },
+    )
+}
+
+/// Every file at or below `folder_abs`, from the index — what `recent` and
+/// `slideshow` need and [`candidates`] cannot give them.
+pub fn listing(folder_abs: &str, include_hidden: bool) -> Option<(Vec<IndexedCandidate>, i64)> {
+    let guard = STATE.force().lock()
+    let slot = &*guard
+    let index = current(slot)?
+    let folder_key = covers(index, folder_abs, include_hidden)?
+    let base = folder_abs.trim_end_matches('/')
+    let mut found: Vec<IndexedCandidate> = Vec::new()
+    for key in subtree_keys(index, &folder_key) {
+        let Some(dir) = index.dirs.get(&key) else {
+            continue
+        }
+        let relative = &key[folder_key.len()..]
+        if !include_hidden && has_dot_component(relative) {
+            continue
+        }
+        for entry in &dir.e {
+            // Directories are not results in either mode.
+            if (entry.f & FileEntry::IS_DIR) != 0 {
+                continue
+            }
+            if !include_hidden && is_dot_name(&entry.n) {
+                continue
+            }
+            let path = format("{base}{relative}/{}", entry.n)
+            found.push(
+                IndexedCandidate {
+                    relative: String::from(&path[base.len()..]),
+                    path,
+                    modified: entry.m,
+                },
+            )
+        }
+    }
+    Some((found, age_of(index)))
+}
+
+/// Every regular file the index holds, as `(root-relative key, size, mtime)` —
+/// the to-do list the content index plans its passes from.
+pub fn file_list(root: &str) -> Option<Arc<Vec<(String, u64, i64)>>> {
+    let mut files: Vec<(String, u64, i64)> = Vec::new()
+    {
+        let guard = STATE.force().lock()
+        let slot = &*guard
+        let Some(index) = &slot.index else {
+            return None
+        }
+        if index.root != root {
+            return None
+        }
+        for (key, dir) in index.dirs.iter() {
+            for entry in &dir.e {
+                let wanted = (entry.f & (FileEntry::IS_DIR | FileEntry::IS_SYMLINK)) == 0 &&
+                    (entry.f & FileEntry::IS_FILE) != 0
+                if !wanted {
+                    continue
+                }
+                files.push((format("{key}/{}", entry.n), entry.s, entry.m))
+            }
+        }
+    }
+    Some(Arc::new(files))
+}
+
+/// The index, unless it is stale or restored from disk and not yet revalidated.
+fn current(slot: &IndexState) -> Option<&Arc<SearchIndex>> {
+    let Some(found) = &slot.generation else {
+        return None
+    }
+    let generation = *found
+    if generation != search::generation() {
+        return None
+    }
+    slot.index.as_ref()
+}
+
+/// The requested folder's key when `index` covers it the way the walk would.
+fn covers(index: &SearchIndex, folder_abs: &str, include_hidden: bool) -> Option<String> {
+    let folder_key = folder_key(&index.root, folder_abs)?
+    if !index.dirs.contains_key(&folder_key) {
+        return None
+    }
+    // A directory below this folder could not be read: its subtree is unknown,
+    // not empty.
+    let prefix = format("{folder_key}/")
+    for key in &index.unreadable {
+        if key.as_str() == folder_key || key.starts_with(prefix.as_str()) {
+            return None
+        }
+    }
+    // The walk applies its dotfile filter to the ROOT entry as well as to
+    // everything below it, so a dotted index root with dotfiles off yields
+    // nothing at all.
+    let root_is_dotted = paths::base_name(&index.root).starts_with('.')
+    if !include_hidden && (root_is_dotted || has_dot_component(&folder_key)) {
+        return None
+    }
+    Some(folder_key)
+}
+
+/// The index key for an absolute folder path, or `None` when it is not under
+/// the indexed root.
+///
+/// Compared component-wise rather than by string prefix, so `/srv/media2` is
+/// not treated as living inside `/srv/media`.
+fn folder_key(root: &str, folder_abs: &str) -> Option<String> {
+    let root = paths::slashed(root)
+    let folder_abs = paths::slashed(folder_abs)
+    let folder_abs = folder_abs.as_str()
+    let trimmed = root.trim_end_matches('/')
+    if folder_abs == trimmed {
+        return Some(String::new())
+    }
+    let rest = folder_abs.strip_prefix(trimmed)?
+    if !rest.starts_with('/') {
+        return None
+    }
+    Some(rest.trim_end_matches('/').to_string())
+}
+
+/// How long ago the walk behind this index finished, in seconds.
+fn age_of(index: &SearchIndex) -> i64 {
+    let age = time::now_unix() - index.built
+    if age > 0 {
+        age
+    } else {
+        0
+    }
+}
+
+// =====================================================================
+/// What the index currently holds, for the operator-facing report.
+///
+/// | state       | meaning                                              |
+/// |-------------|------------------------------------------------------|
+/// | `disabled`  | indexing is switched off (`searchindex`)             |
+/// | `oversized` | the tree exceeds `searchindexmaxentries`             |
+/// | `building`  | no index yet — the first walk has not finished       |
+/// | `stale`     | one exists but a mutation has moved past it          |
+/// | `ready`     | searches of indexed folders are answered from memory |
+pub fn status() -> json::Value {
+    let mut status = name_status()
+    let content = pkg::index::contentindex::status()
+    let semantic = json!({"state": "off"})
+    match status.as_object() {
+        Some(object) => {
+            let mut object = object.clone()
+            object.insert("content", content)
+            object.insert("semantic", semantic)
+            json::Value::object(object)
+        }
+        None => status
+    }
+}
+
+fn name_status() -> json::Value {
+    let guard = STATE.force().lock()
+    let slot = &*guard
+    let refreshing = slot.building
+    let mut object = json::Object::new()
+    if slot.disabled {
+        object.insert("state", json::Value::text("disabled"))
+        object.insert("refreshing", false.to_json())
+        return json::Value::object(object)
+    }
+    if slot.oversized {
+        object.insert("state", json::Value::text("oversized"))
+        object.insert("refreshing", refreshing.to_json())
+        return json::Value::object(object)
+    }
+    match &slot.index {
+        None => {
+            object.insert("state", json::Value::text("building"))
+            object.insert("refreshing", refreshing.to_json())
+        }
+        Some(index) => {
+            let ready = slot.generation == Some(search::generation())
+            object.insert(
+                "state",
+                json::Value::text(
+                    if ready {
+                        "ready"
+                    } else {
+                        "stale"
+                    },
+                ),
+            )
+            object.insert("refreshing", refreshing.to_json())
+            object.insert("entries", index.count.to_json())
+            object.insert("directories", index.dirs.len().to_json())
+            object.insert("built", index.built.to_json())
+        }
+    }
+    json::Value::object(object)
+}
+
+// =====================================================================
+/// Minutes between backstop passes, from `searchindexrewalkminutes`; `0` is
+/// off.
+pub fn rewalk_minutes(config: &StaticConfig) -> i64 {
+    let minutes = config.number(REWALK_KEY, DEFAULT_REWALK_MINUTES)
+    if minutes > 0 {
+        minutes
+    } else {
+        0
+    }
+}
+
+/// Starts the thread that answers [`request_refresh`].
+///
+/// Separate from the 60 s tick on purpose: the tick runs its sweeps
+/// sequentially, so a long walk would delay every other maintenance job behind
+/// it. A request is coalesced over `REFRESH_QUIET` and then bounded by the
+/// cost-proportional cooldown; a request the cooldown turns away is retried
+/// once it elapses.
+pub fn spawn_refresher(context: Arc<Context>) {
+    register_flusher()
+    let _ = thread::spawn(
+        move fn() -> () {
+            // The startup warm-up, so the FIRST search of the process is the
+            // one the index serves rather than the one that pays for the walk.
+            let startup = context.get().config()
+            let startup_max = max_entries(&startup)
+            if apply_enabled(&startup.serverroot, startup_max != 0) {
+                let _ = refresh_if_stale(&startup.serverroot, startup_max)
+            }
+            let mut pending_since: Option<Instant> = None
+            let mut next_backstop = time::now_unix() + rewalk_minutes(&context.get().config()) * 60
+            loop {
+                let backstop_in = if rewalk_minutes(&context.get().config()) > 0 {
+                    next_backstop - time::now_unix()
+                } else {
+                    60
+                }
+                let requested = index::await_request(
+                    &REQUESTED,
+                    &WAKE,
+                    &mut pending_since,
+                    REFRESH_QUIET,
+                    index::wait_for_secs(backstop_in),
+                )
+                let config = context.get().config()
+                let now = time::now_unix()
+                let minutes = rewalk_minutes(&config)
+                let period = if minutes > 0 {
+                    minutes * 60
+                } else {
+                    0
+                }
+                let backstop_due = period > 0 && now >= next_backstop
+                if backstop_due {
+                    schedule_backstop()
+                    next_backstop = now + period
+                }
+                if !backstop_due && !requested {
+                    continue
+                }
+                let max = max_entries(&config)
+                if !apply_enabled(&config.serverroot, max != 0) {
+                    continue
+                }
+                while let Some(wait) = refresh_if_stale(&config.serverroot, max) {
+                    thread::sleep(wait)
+                }
+            }
+            return
+        },
+    )
+}
+
+// =====================================================================
+/// The `searchindex` switch and the file name, for `doctor`.
+pub fn enabled(config: &StaticConfig) -> bool {
+    max_entries(config) != 0
+}
+
+/// Drops every piece of in-memory state, for a test.
+pub fn reset_for_test() {
+    let mut guard = STATE.force().lock()
+    let slot = &mut *guard
+    *slot = IndexState::empty()
+    REQUESTED.store(false)
+}
+
+#[test]
+fn a_listing_is_reusable_only_when_its_mtime_was_already_past() {
+    let settled = IndexedDir {
+        m: 10,
+        r: 11,
+        e: Vec::new(),
+    }
+    assert(settled.still_valid_at(10), "m < r and the mtime matches")
+    assert(!settled.still_valid_at(11), "a moved mtime is not reusable")
+    let same_second = IndexedDir {
+        m: 10,
+        r: 10,
+        e: Vec::new(),
+    }
+    assert(!same_second.still_valid_at(10), "read in the same second is not proof")
+}
+
+#[test]
+fn a_folder_key_never_treats_a_sibling_prefix_as_inside() {
+    assert(folder_key("/srv/media", "/srv/media") == Some(String::new()), "the root")
+    assert(folder_key("/srv/media", "/srv/media/b") == Some("/b".to_string()), "a subfolder")
+    assert(folder_key("/srv/media", "/srv/media2") == None, "a sibling prefix")
+    assert(folder_key("/srv/media", "/srv") == None, "above the root")
+}
+
+#[test]
+fn a_dotted_component_hides_everything_below_it() {
+    assert(has_dot_component("/.config/app"), "a dotted directory")
+    assert(!has_dot_component("/a/b"), "no dots")
+    assert(!has_dot_component("/a/./b"), "a single dot is not a hidden name")
+    assert(!has_dot_component("/a/../b"), "nor is a double dot")
+}
+
+#[test]
+fn a_key_for_a_changed_path_names_its_parent_and_itself() {
+    let keys = keys_for("/srv/media", "/srv/media/b/c.txt")
+    assert(keys.len() == 2, "the parent and the path itself")
+    assert(keys[0] == "/b", "the parent")
+    assert(keys[1] == "/b/c.txt", "the path itself")
+    assert(keys_for("/srv/media", "/srv/media").len() == 1, "the root")
+    assert(keys_for("/srv/media", "/elsewhere/x").is_empty(), "outside the root")
+}
+
+/// A fresh directory for one test.
+fn scratch(name: &str) -> String {
+    let directory = format("/tmp/sfs-test-{}-{name}", std::process::id())
+    let _cleared = fs::remove_tree(&directory)
+    if let Err(why) = fs::mkdir(&directory, 493) {
+        panic(&why.message())
+    }
+    directory
+}
+
+/// Writes `text` into `path`.
+fn write_text(path: &str, text: &str) {
+    if let Err(why) = fs::write_file(path, text.as_bytes(), 420) {
+        panic(&why.message())
+    }
+}
+
+/// Publishes `index` the way a finished walk does.
+fn publish(index: SearchIndex) {
+    let mut guard = STATE.force().lock()
+    let slot = &mut *guard
+    slot.generation = Some(search::generation())
+    slot.set_index(Some(Arc::new(index)))
+}
+
+#[test]
+fn a_walk_indexes_every_directory_and_sorts_each_listing() {
+    reset_for_test()
+    let root = scratch("index-walk")
+    let _ = fs::mkdir(&format("{root}/b"), 493)
+    write_text(&format("{root}/z10.txt"), "ten")
+    write_text(&format("{root}/z9.txt"), "nine")
+    write_text(&format("{root}/b/c.jpg"), "")
+    let empty: BTreeSet<String> = BTreeSet::new()
+    let Some(index) = build_forcing(&root, None, &empty, 1_000) else {
+        panic("the tree is under the ceiling")
+    }
+    assert(index.count == 4, "three files and the subdirectory")
+    assert(index.dirs.len() == 2, "the root and /b")
+    let Some(top) = index.dirs.get(&"".to_string()) else {
+        panic("the root listing")
+    }
+    assert(top.e.len() == 3, "z10, z9 and b")
+    assert(top.e[0].n == "b", "sorted by name")
+    assert(top.e[1].n == "z10.txt", "sorted by name")
+    assert(top.e[2].n == "z9.txt", "sorted by name")
+    let Some(sub) = index.dirs.get(&"/b".to_string()) else {
+        panic("the subdirectory")
+    }
+    assert(sub.e[0].n == "c.jpg", "the one file")
+    reset_for_test()
+    let _ = fs::remove_tree(&root)
+}
+
+#[test]
+fn an_unchanged_directory_is_reused_rather_than_reread() {
+    reset_for_test()
+    let root = scratch("index-reuse")
+    write_text(&format("{root}/a.txt"), "a")
+    let empty: BTreeSet<String> = BTreeSet::new()
+    let Some(first) = build_forcing(&root, None, &empty, 1_000) else {
+        panic("built")
+    }
+    // A listing read in the same second as the directory was stamped is not
+    // trusted, so make the stored read time strictly later.
+    let mut settled = first.clone()
+    for (_, dir) in settled.dirs.iter_mut() {
+        dir.r = dir.m + 1
+    }
+    let Some(second) = build_forcing(&root, Some(&settled), &empty, 1_000) else {
+        panic("rebuilt")
+    }
+    assert(second.count == 1, "the same one file")
+    assert(second.fingerprint == settled.fingerprint, "nothing changed, so no rewrite")
+    reset_for_test()
+    let _ = fs::remove_tree(&root)
+}
+
+#[test]
+fn an_index_survives_a_round_trip_through_the_state_file_schema() {
+    let mut dirs: BTreeMap<String, IndexedDir> = BTreeMap::new()
+    let mut entries: Vec<IndexedEntry> = Vec::new()
+    entries.push(
+        IndexedEntry {
+            n: "a.txt",
+            s: 12,
+            m: 1_700_000_000,
+            f: FileEntry::IS_FILE,
+        },
+    )
+    dirs.insert(
+        String::new(),
+        IndexedDir {
+            m: 5,
+            r: 6,
+            e: entries,
+        },
+    )
+    let index = SearchIndex {
+        root: "/srv/media",
+        built: 1_700_000_001,
+        dirs,
+        count: 1,
+        fingerprint: 12_345,
+        unreadable: Vec::new(),
+    }
+    let encoded = json::to_string(&index.to_json())
+    let parsed = match json::parse(&encoded) {
+        Ok(found) => found
+        Err(why) => panic(why.message())
+    }
+    let Ok(back) = json::from_value::<SearchIndex>(&parsed) else {
+        panic("the schema reads back")
+    }
+    assert(back.root == "/srv/media", "the root")
+    assert(back.count == 1, "the count")
+    assert(back.fingerprint == 12_345, "the fingerprint")
+    let Some(listing) = back.dirs.get(&"".to_string()) else {
+        panic("the root listing")
+    }
+    assert(listing.e[0].n == "a.txt", "the entry")
+    assert(listing.e[0].s == 12, "its size")
+    assert(listing.still_valid_at(5), "and its validity rule")
+}
+
+#[test]
+fn a_term_search_answers_from_a_published_index() {
+    reset_for_test()
+    let root = scratch("index-search")
+    let _ = fs::mkdir(&format("{root}/b"), 493)
+    write_text(&format("{root}/b/z10.txt"), "ten")
+    write_text(&format("{root}/b/other.txt"), "other")
+    write_text(&format("{root}/b/.hidden"), "")
+    let empty: BTreeSet<String> = BTreeSet::new()
+    let Some(index) = build_forcing(&root, None, &empty, 1_000) else {
+        panic("built")
+    }
+    publish(index)
+    let mut terms: Vec<String> = Vec::new()
+    terms.push("z10")
+    let Some(hit) = candidates(&root, false, &terms, 50) else {
+        panic("the index answers")
+    }
+    assert(hit.paths.len() == 1, "one match")
+    assert(hit.paths[0] == format("{root}/b/z10.txt"), "the path")
+    assert(hit.scanned == 4, "every entry considered, the directory included")
+    // A dot name is not a candidate unless it was asked for.
+    let mut hidden: Vec<String> = Vec::new()
+    hidden.push("hidden")
+    let Some(without) = candidates(&root, false, &hidden, 50) else {
+        panic("the index answers")
+    }
+    assert(without.paths.is_empty(), "a dotfile is hidden")
+    let Some(with) = candidates(&root, true, &hidden, 50) else {
+        panic("the index answers")
+    }
+    assert(with.paths.len() == 1, "and shown when asked for")
+    reset_for_test()
+    let _ = fs::remove_tree(&root)
+}
+
+#[test]
+fn a_stale_index_is_not_served() {
+    reset_for_test()
+    let root = scratch("index-stale")
+    write_text(&format("{root}/a.txt"), "a")
+    let empty: BTreeSet<String> = BTreeSet::new()
+    let Some(index) = build_forcing(&root, None, &empty, 1_000) else {
+        panic("built")
+    }
+    publish(index)
+    // A mutation moves the generation; the index must not answer from a view
+    // of a tree that has since changed.
+    search::invalidate()
+    let mut terms: Vec<String> = Vec::new()
+    terms.push("a")
+    assert(candidates(&root, false, &terms, 50).is_none(), "stale means walk")
+    reset_for_test()
+    let _ = fs::remove_tree(&root)
+}

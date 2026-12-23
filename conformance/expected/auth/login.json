@@ -1,0 +1,6 @@
+[
+  {"json": {"canadmin": false, "canmanage": false, "canread": true, "canshell": false, "canwrite": true}, "status": 200},
+  {"json": {"dirs": ["b", "empty"], "freespace": "<masked>", "lastuseddirs": [], "offset": 0, "totaldirs": 2, "truncated": false}, "status": 200},
+  {"json": {"canadmin": false, "canmanage": false, "canread": false, "canshell": false, "canwrite": false}, "status": 200},
+  {"status": 403}
+]

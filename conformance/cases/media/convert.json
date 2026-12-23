@@ -1,0 +1,42 @@
+{
+  "fixture": "media",
+  "config": {"writepassword": "w"},
+  "requires": ["magick"],
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/convertimage",
+      "json": {
+        "filepath": "/photo.jpg",
+        "format": "jpg",
+        "resolution": "800",
+        "quality": "85"
+      },
+      "compare": ["status", "body"]
+    },
+    {"fs": "/photo - 800 q85.jpg", "compare": ["exists"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/convertimage",
+      "json": {
+        "filepath": "/logo.svg",
+        "format": "png",
+        "resolution": "original",
+        "quality": "85"
+      },
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/convertimage",
+      "json": {
+        "filepath": "/photo.jpg",
+        "format": "tiff",
+        "resolution": "800",
+        "quality": "85"
+      },
+      "compare": ["status", "body"]
+    }
+  ]
+}

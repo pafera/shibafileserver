@@ -1,0 +1,1508 @@
+//! `POST /_fileapi/search`: the walk-backed search.
+//!
+//! Three modes share one walk — a term search over the path, a plain
+//! enumeration when the term is empty, and the two whole-set modes `recent` and
+//! `slideshow` — and every one of them answers the same `FileEntry` row the
+//! listing does, because the frontend renders both through the same code.
+//!
+//! Two bounds keep a search from being an unbounded filesystem read:
+//! `maxsearchresults` (results, and a walk that stopped early says so) and
+//! `maxsearchseconds` (the walk's own deadline). Both fall back to their
+//! defaults when configured to zero or below, which is a misconfiguration
+//! rather than "unlimited".
+//!
+//! A 60 s cache of the last completed walk answers a repeat term search
+//! without touching the disk. It is only ever a *candidate* list: every path it
+//! yields is re-stat'd, re-checked for `.deleted` and re-checked for a hidden
+//! policy before it becomes a row, so a stale entry costs a miss rather than a
+//! wrong answer.
+use std::json
+use std::normalize
+use std::sync::Mutex
+use std::sync::atomic::AtomicU64
+use std::time::Duration
+use std::time::Instant
+
+use pkg::auth::access
+use pkg::auth::scope::AccessLevel
+use pkg::config::paths
+use pkg::features::page
+use pkg::fsops::folderpolicy
+use pkg::fsops::names
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::fsops::walk
+use pkg::httpcore::app::Context
+use pkg::httpcore::ndjson::Emitter
+use pkg::httpcore::ndjson::streaming_response
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::index::contentindex
+use pkg::index::searchindex
+use pkg::media::discover
+use pkg::regex::Regex
+use pkg::sys::fs
+use pkg::sys::time
+use pkg::util::formats
+use pkg::util::percent
+
+/// Results a search returns when `maxsearchresults` is unset.
+pub const DEFAULT_MAX_SEARCH_RESULTS: usize = 10000
+
+/// Seconds a walk may run when `maxsearchseconds` is unset.
+pub const DEFAULT_MAX_SEARCH_SECONDS: u64 = 300
+
+/// Bytes of one file a content search reads when `maxcontentsearchbytes` is
+/// unset.
+pub const DEFAULT_MAX_CONTENT_BYTES: u64 = 8 * 1024 * 1024
+
+/// Entries between two progress lines.
+const PROGRESS_INTERVAL: usize = 2048
+
+/// Files `recent` keeps.
+const RECENT_LIMIT: usize = 4096
+
+/// Rows in one `r` line.
+const RESULT_BATCH: usize = 128
+
+/// How long a completed walk answers a repeat query.
+const SCAN_CACHE_TTL_SECS: i64 = 60
+
+/// Paths the scan cache holds; a longer walk is not cached at all.
+const SCAN_CACHE_MAX_ENTRIES: usize = 100000
+
+/// How much of a file the binary sniff looks at.
+const BINARY_SNIFF_BYTES: usize = 8000
+
+/// Extensions one `filters` may name.
+const MAX_EXTENSIONS: usize = 64
+
+/// Bytes in one extension.
+const MAX_EXTENSION_LEN: usize = 16
+
+/// Bytes in a `nameregex`.
+const MAX_REGEX_LEN: usize = 256
+
+/// Bytes of compiled program a `nameregex` may need, as PaferaFileServer's
+/// `size_limit`.
+const REGEX_SIZE_LIMIT: usize = 256 * 1024
+
+/// Every key a search body may carry, including `csrf_token`.
+const KNOWN_KEYS: [&'static str; 13] = [
+    "password",
+    "filepath",
+    "foldername",
+    "recent",
+    "slideshow",
+    "showhiddenfiles",
+    "searchterm",
+    "content",
+    "stream",
+    "filters",
+    "semantic",
+    "kinds",
+    "csrf_token",
+]
+
+/// The keys a `filters` object may carry.
+const FILTER_KEYS: [&'static str; 7] = [
+    "minsize",
+    "maxsize",
+    "modifiedafter",
+    "modifiedbefore",
+    "extensions",
+    "filetype",
+    "nameregex",
+]
+
+/// The `filetype` categories, in the order the error message lists them.
+const SEARCH_CATEGORIES: [&'static str; 5] = ["image", "video", "audio", "document", "archive"]
+
+// ---------------------------------------------------------------------------
+/// The `filters` object, validated.
+///
+/// Every key is ANDed with the others and with the query. A size, extension or
+/// type filter is a statement about a file, so it never matches a directory;
+/// a date filter and the name regex do.
+pub struct Filters {
+    minsize: Option<u64>
+    maxsize: Option<u64>
+    modifiedafter: Option<i64>
+    modifiedbefore: Option<i64>
+    extensions: Vec<String>
+    filetype: String
+    nameregex: Option<Regex>
+}
+
+impl Filters {
+    /// Nothing set: every entry is admitted.
+    pub fn none() -> Filters {
+        Filters {
+            minsize: None,
+            maxsize: None,
+            modifiedafter: None,
+            modifiedbefore: None,
+            extensions: Vec::new(),
+            filetype: String::new(),
+            nameregex: None,
+        }
+    }
+    /// Validates `value`; `Err` is the message an `invalid-request` reply
+    /// carries.
+    fn compile(value: &json::Value) -> Result<Filters, String> {
+        let Some(object) = value.as_object() else {
+            return Err("invalid type for `filters`: expected an object")
+        }
+        for index in 0..FILTER_KEYS.len() {}
+        let mut known = 0
+        for &filter_key in &FILTER_KEYS {
+            if object.contains_key(filter_key) {
+                known += 1
+            }
+        }
+        if object.len() > known {
+            return Err("the `filters` object names a field this endpoint does not take")
+        }
+        let mut filters = Filters::none()
+        filters.minsize = optional_u64(object, "minsize")?
+        filters.maxsize = optional_u64(object, "maxsize")?
+        filters.modifiedafter = optional_i64(object, "modifiedafter")?
+        filters.modifiedbefore = optional_i64(object, "modifiedbefore")?
+        if let (Some(low), Some(high)) = (&filters.minsize, &filters.maxsize) {
+            if *low > *high {
+                return Err("minsize is larger than maxsize")
+            }
+        }
+        if let (Some(low), Some(high)) = (&filters.modifiedafter, &filters.modifiedbefore) {
+            if *low > *high {
+                return Err("modifiedafter is later than modifiedbefore")
+            }
+        }
+        if let Some(list) = object.get("extensions") {
+            let Some(items) = list.as_array() else {
+                return Err("invalid type for `extensions`: expected an array")
+            }
+            if items.len() > MAX_EXTENSIONS {
+                return Err(format("At most {MAX_EXTENSIONS} extensions"))
+            }
+            for item in items {
+                let Some(raw) = item.as_str() else {
+                    return Err("invalid type for `extensions`: expected an array of strings")
+                }
+                let extension = raw.trim().trim_start_matches(".").to_lowercase()
+                if extension.is_empty() || extension.len() > MAX_EXTENSION_LEN ||
+                    extension.contains("/") ||
+                    extension.contains("\\") ||
+                    extension.contains(".") ||
+                    extension.contains(" ") ||
+                    extension.contains("\t") {
+                    return Err(format("Invalid extension: {raw}"))
+                }
+                filters.extensions.push(extension)
+            }
+        }
+        if let Some(value) = object.get("filetype") {
+            let Some(found) = value.as_str() else {
+                return Err("invalid type for `filetype`: expected a string")
+            }
+            let text = found.trim()
+            if !text.is_empty() {
+                let mut ok = false
+                for &search_category in &SEARCH_CATEGORIES {
+                    if search_category == text {
+                        ok = true
+                    }
+                }
+                if !ok {
+                    return Err(
+                        format(
+                            "Unknown filetype \"{text}\"; expected one of image, video, audio, document, archive",
+                        ),
+                    )
+                }
+                filters.filetype = text.to_string()
+            }
+        }
+        if let Some(value) = object.get("nameregex") {
+            let Some(text) = value.as_str() else {
+                return Err("invalid type for `nameregex`: expected a string")
+            }
+            if !text.is_empty() {
+                if text.len() > MAX_REGEX_LEN {
+                    return Err(format("nameregex is longer than {MAX_REGEX_LEN} bytes"))
+                }
+                // The name is folded before it is matched, so the pattern is
+                // compiled case-insensitively — what PaferaFileServer's
+                // `case_insensitive(true)` does.
+                let pattern = format("(?i){text}")
+                filters.nameregex = match Regex::new(&pattern) {
+                    Ok(found) => Some(found)
+                    Err(why) => {
+                        return Err(format("Invalid nameregex: {}", why.message()))
+                    }
+                }
+            }
+        }
+        Ok(filters)
+    }
+    /// Whether at least one filter is set.
+    fn active(&self) -> bool {
+        if self.minsize.is_some() || self.maxsize.is_some() {
+            return true
+        }
+        if self.modifiedafter.is_some() || self.modifiedbefore.is_some() {
+            return true
+        }
+        if !self.extensions.is_empty() || !self.filetype.is_empty() {
+            return true
+        }
+        self.nameregex.is_some()
+    }
+    /// Whether a filter needs the entry's size, and so excludes a directory.
+    fn files_only(&self) -> bool {
+        if self.minsize.is_some() || self.maxsize.is_some() {
+            return true
+        }
+        !self.extensions.is_empty() || !self.filetype.is_empty()
+    }
+    /// The checks that need only the name, before a content read.
+    fn admits_name(&self, name: &str) -> bool {
+        if !self.extensions.is_empty() || !self.filetype.is_empty() {
+            let extension = extension_of(name)
+            let mut listed = false
+            for item in &self.extensions {
+                if *item == extension {
+                    listed = true
+                }
+            }
+            let mut typed = false
+            if !self.filetype.is_empty() {
+                if let Some(found) = discover::in_category(&self.filetype, &extension) {
+                    typed = found
+                }
+            }
+            if !listed && !typed {
+                return false
+            }
+        }
+        match &self.nameregex {
+            Some(found) => found.is_match(&fold(name))
+            None => true
+        }
+    }
+    /// Every check; `name` is the basename.
+    fn admits(&self, name: &str, is_dir: bool, size: u64, modified: i64) -> bool {
+        if !self.active() {
+            return true
+        }
+        if is_dir && self.files_only() {
+            return false
+        }
+        if !is_dir {
+            if let Some(low) = self.minsize {
+                if size < low {
+                    return false
+                }
+            }
+            if let Some(high) = self.maxsize {
+                if size > high {
+                    return false
+                }
+            }
+        }
+        if let Some(low) = self.modifiedafter {
+            if modified < low {
+                return false
+            }
+        }
+        if let Some(high) = self.modifiedbefore {
+            if modified > high {
+                return false
+            }
+        }
+        self.admits_name(name)
+    }
+}
+
+// ---------------------------------------------------------------------------
+/// A parsed search body.
+struct SearchRequest {
+    password: String
+    filepath: String
+    foldername: String
+    recent: i64
+    slideshow: i64
+    showhiddenfiles: i64
+    searchterm: String
+    content: i64
+    stream: i64
+    filters: Filters
+    semantic: i64
+    kinds: Vec<String>
+}
+
+/// The body, refusing an unknown key and a wrong type.
+fn parse_request(body: &json::Value) -> Result<SearchRequest, String> {
+    let Some(object) = body.as_object() else {
+        return Err("the request body was empty, too large, or unreadable")
+    }
+    let mut known = 0
+    for &known_key in &KNOWN_KEYS {
+        if object.contains_key(known_key) {
+            known += 1
+        }
+    }
+    if object.len() > known {
+        return Err("the request body names a field this endpoint does not take")
+    }
+    let mut request = SearchRequest {
+        password: String::new(),
+        filepath: String::new(),
+        foldername: String::new(),
+        recent: 0,
+        slideshow: 0,
+        showhiddenfiles: 0,
+        searchterm: String::new(),
+        content: 0,
+        stream: 0,
+        filters: Filters::none(),
+        semantic: 0,
+        kinds: Vec::new(),
+    }
+    request.password = text_field(object, "password")?
+    request.filepath = text_field(object, "filepath")?
+    request.foldername = text_field(object, "foldername")?
+    request.searchterm = text_field(object, "searchterm")?
+    request.recent = int_field(object, "recent")?
+    request.slideshow = int_field(object, "slideshow")?
+    request.showhiddenfiles = int_field(object, "showhiddenfiles")?
+    request.content = int_field(object, "content")?
+    request.stream = int_field(object, "stream")?
+    request.semantic = int_field(object, "semantic")?
+    if let Some(value) = object.get("filters") {
+        request.filters = Filters::compile(value)?
+    }
+    if let Some(value) = object.get("kinds") {
+        let Some(items) = value.as_array() else {
+            return Err("invalid type for `kinds`: expected an array")
+        }
+        for item in items {
+            let Some(text) = item.as_str() else {
+                return Err("invalid type for `kinds`: expected an array of strings")
+            }
+            request.kinds.push(text.to_string())
+        }
+    }
+    Ok(request)
+}
+
+/// A string field, defaulting to empty when absent.
+fn text_field(object: &json::Object, name: &str) -> Result<String, String> {
+    let Some(value) = object.get(name) else {
+        return Ok(String::new())
+    }
+    match value.as_str() {
+        Some(found) => Ok(found.to_string())
+        None => Err(format("invalid type for `{name}`: expected a string"))
+    }
+}
+
+/// An integer field, defaulting to 0 when absent.
+fn int_field(object: &json::Object, name: &str) -> Result<i64, String> {
+    let Some(value) = object.get(name) else {
+        return Ok(0)
+    }
+    match value.as_i64() {
+        Some(found) => Ok(found)
+        None => Err(format("invalid type for `{name}`: expected an integer"))
+    }
+}
+
+/// An unsigned integer field, absent when the key is.
+fn optional_u64(object: &json::Object, name: &str) -> Result<Option<u64>, String> {
+    let Some(value) = object.get(name) else {
+        return Ok(None)
+    }
+    match value.as_u64() {
+        Some(found) => Ok(Some(found))
+        None => {
+            Err(format("invalid type for `{name}`: expected an integer"))
+        }
+    }
+}
+
+/// A signed integer field, absent when the key is.
+fn optional_i64(object: &json::Object, name: &str) -> Result<Option<i64>, String> {
+    let Some(value) = object.get(name) else {
+        return Ok(None)
+    }
+    match value.as_i64() {
+        Some(found) => Ok(Some(found))
+        None => {
+            Err(format("invalid type for `{name}`: expected an integer"))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+/// NFC, then lowercase.
+fn fold(text: &str) -> String {
+    normalize::fold_name(text)
+}
+
+/// The extension of the basename of `name`, lowercased and without its dot.
+fn extension_of(name: &str) -> String {
+    let basename = match paths::last_separator(&name) {
+        Some(at) => &name[at + 1..]
+        None => name
+    }
+    let Some(at) = basename.rfind('.') else {
+        return String::new()
+    }
+    // A leading dot is a hidden name, not an extension.
+    if at == 0 {
+        return String::new()
+    }
+    String::from(&basename[at + 1..]).to_lowercase()
+}
+
+/// The query, folded and split on spaces, with `"` grouping a phrase.
+fn split_terms(searchterm: &str) -> Vec<String> {
+    let folded = fold(searchterm)
+    let mut terms: Vec<String> = Vec::new()
+    let mut current = String::new()
+    let mut inquote = false
+    for character in folded.chars() {
+        if character == '"' {
+            inquote = !inquote
+            continue
+        }
+        if character == ' ' && !inquote {
+            if !current.is_empty() {
+                terms.push(current.clone())
+                current.clear()
+            }
+            continue
+        }
+        current.push(character)
+    }
+    if !current.is_empty() {
+        terms.push(current)
+    }
+    terms
+}
+
+// ---------------------------------------------------------------------------
+/// The last completed walk, which is reused for 60 s.
+struct CacheEntry {
+    root: String
+    include_hidden: bool
+    generation: u64
+    at: Instant
+    paths: Vec<String>
+}
+
+static CACHE: Mutex<Vec<CacheEntry>> = Mutex::new(Vec::new())
+
+/// Bumped by every mutation, so a cache entry from before it is unusable even
+/// inside the TTL.
+static GENERATION: AtomicU64 = AtomicU64::new(0)
+
+/// The mutation generation the scan cache and the search index are keyed on.
+///
+/// The index is served only while its own generation matches this one: any
+/// mutation makes it stale, and a stale index is not consulted at all — the one
+/// failure a search must not have is reporting a file that exists as missing.
+pub fn generation() -> u64 {
+    GENERATION.load()
+}
+
+/// Drops the cached walk. Called by `auth::scope::audit` after a mutation: a
+/// file that was renamed a moment ago is not at its old path any more, and a
+/// search that answered from the cache would report it missing.
+pub fn invalidate() {
+    GENERATION.fetch_add(1)
+    let mut guard = CACHE.lock()
+    let entries = &mut *guard
+    entries.clear()
+}
+
+/// The cached walk for `(root, include_hidden)`, with its age in seconds.
+fn cached_paths(root: &str, include_hidden: bool) -> Option<(Vec<String>, i64)> {
+    let guard = CACHE.lock()
+    let entries = &*guard
+    for entry in entries {
+        if entry.root != root || entry.include_hidden != include_hidden {
+            continue
+        }
+        if entry.generation != GENERATION.load() {
+            return None
+        }
+        let age = entry.at.elapsed()
+        if age > Duration::from_secs(SCAN_CACHE_TTL_SECS as u64) {
+            return None
+        }
+        return Some((entry.paths.clone(), i64::saturating_from(age.as_secs())))
+    }
+    None
+}
+
+/// Remembers a completed walk.
+fn store_scan(root: &str, include_hidden: bool, paths: Vec<String>) {
+    let generation = GENERATION.load()
+    let mut guard = CACHE.lock()
+    let entries = &mut *guard
+    entries.clear()
+    entries.push(
+        CacheEntry {
+            root: root.to_string(),
+            include_hidden,
+            generation,
+            at: Instant::now(),
+            paths,
+        },
+    )
+}
+
+/// Drops the cached walk without counting it as a change, for a test.
+pub fn reset_for_test() {
+    let mut guard = CACHE.lock()
+    let entries = &mut *guard
+    entries.clear()
+}
+
+// ---------------------------------------------------------------------------
+/// One search, after validation.
+struct Plan {
+    root: String
+    serverroot: String
+    foldername: String
+    terms: Vec<String>
+    include_hidden: bool
+    audience: Audience
+    recent: i64
+    slideshow: i64
+    contentsearch: bool
+    maxresults: usize
+    maxseconds: u64
+    maxcontentbytes: u64
+    filters: Filters
+    /// The content index's view of this query, when it is on and has entries.
+    query: Option<contentindex::Query>
+}
+
+/// What a run produced.
+struct Outcome {
+    rows: Vec<json::Value>
+    scanned: usize
+    truncated: bool
+    cancelled: bool
+    cached: bool
+    cacheage: i64
+    source: &'static str
+    contentread: usize
+    /// Files the content index skipped without opening.
+    contentindexed: usize
+}
+
+impl Outcome {
+    fn new() -> Outcome {
+        Outcome {
+            rows: Vec::new(),
+            scanned: 0,
+            truncated: false,
+            cancelled: false,
+            cached: false,
+            cacheage: 0,
+            source: "walk",
+            contentread: 0,
+            contentindexed: 0,
+        }
+    }
+}
+
+/// Collects rows and, when streaming, ships them in batches.
+struct Collector<'a> {
+    emitter: Option<&'a Emitter>
+    rows: Vec<json::Value>
+    emitted: usize
+}
+
+impl<'a> Collector<'a> {
+    fn new(emitter: Option<&'a Emitter>) -> Collector<'a> {
+        Collector {
+            emitter,
+            rows: Vec::new(),
+            emitted: 0,
+        }
+    }
+    /// Whether the client is still there.
+    fn alive(&self) -> bool {
+        match &self.emitter {
+            Some(found) => !found.is_closed()
+            None => true
+        }
+    }
+    /// Adds a row, flushing when the batch is full. `false` means the client
+    /// went away.
+    fn push(&mut self, row: json::Value) -> bool {
+        self.rows.push(row)
+        if self.rows.len() < RESULT_BATCH {
+            return true
+        }
+        self.flush()
+    }
+    /// Ships what is pending. A buffered run keeps everything instead.
+    fn flush(&mut self) -> bool {
+        if self.rows.is_empty() {
+            return true
+        }
+        if let Some(found) = &self.emitter {
+            found.results(self.rows.as_slice())
+            if found.is_closed() {
+                return false
+            }
+            self.emitted += self.rows.len()
+            self.rows.clear()
+        }
+        true
+    }
+    /// How many rows this run has produced so far.
+    fn found(&self) -> usize {
+        self.emitted + self.rows.len()
+    }
+}
+
+/// The row the frontend reads, in the listing's field order.
+fn file_entry(entry: &walk::WalkEntry, filename: &str) -> json::Value {
+    json!({
+        "filename": filename,
+        "size": entry.size,
+        "modified": entry.modified,
+        "flags": entry.flags,
+    })
+}
+
+/// The name a row carries: the path under the searched folder, `/`-led when the
+/// folder is the root and relative otherwise.
+fn shaped_name(foldername: &str, relative: &str) -> String {
+    if foldername == "/" {
+        return relative.to_string()
+    }
+    if relative.len() <= 1 {
+        return String::new()
+    }
+    String::from(&relative[1..])
+}
+
+/// The name a slideshow row carries: the folder joined to the relative path,
+/// never producing `//`.
+fn joined_path(foldername: &str, relative: &str) -> String {
+    if foldername == "/" {
+        return relative.to_string()
+    }
+    format("{foldername}{relative}")
+}
+
+/// Whether `path` is still a result after the cache remembered it.
+fn candidate_survives(path: &str, serverroot: &str, audience: Audience) -> bool {
+    if let Err(_) = fs::stat(path) {
+        return false
+    }
+    // A soft-deleted folder renames only itself, so every component is checked
+    // and not just the leaf.
+    let mut rest = path
+    loop {
+        let (part, tail) = match rest.find('/') {
+            Some(at) => (&rest[..at], Some(&rest[at + 1..]))
+            None => (rest, None)
+        }
+        if names::is_soft_deleted(part) {
+            return false
+        }
+        let Some(next) = tail else {
+            break
+        }
+        rest = next
+    }
+    !folderpolicy::is_hidden(serverroot, path, audience)
+}
+
+/// Whether the first [`BINARY_SNIFF_BYTES`] bytes contain a NUL.
+pub fn is_binary(bytes: &[u8]) -> bool {
+    let sniff = if bytes.len() < BINARY_SNIFF_BYTES {
+        bytes.len()
+    } else {
+        BINARY_SNIFF_BYTES
+    }
+    for at in 0..sniff {
+        if bytes[at] == b'\0' {
+            return true
+        }
+    }
+    false
+}
+
+/// `bytes` folded the way the query is: valid UTF-8 through [`fold`], anything
+/// else ASCII-lowercased in place.
+///
+/// This is the exact byte sequence the content check searches, so the content
+/// index signs the same bytes it will be asked about.
+pub fn fold_content(bytes: &[u8]) -> Vec<u8> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => fold(text).into_bytes()
+        Err(_) => {
+            let mut out: Vec<u8> = Vec::new()
+            for byte in bytes {
+                let mut folded = *byte
+                if folded >= b'A' && folded <= b'Z' {
+                    folded += 32
+                }
+                out.push(folded)
+            }
+            out
+        }
+    }
+}
+
+/// Whether `path` holds every term, read as text.
+///
+/// `None` when the file was not read at all — not a regular file, over the cap,
+/// refused by a filter, or unreadable — so the caller can report `contentread`
+/// as the number of files this search actually opened.
+fn content_matches(
+    path: &str,
+    terms: &[String],
+    maxbytes: u64,
+    filters: &Filters,
+    index: Option<&contentindex::Query>,
+    out: &mut Outcome,
+) -> Option<bool> {
+    let Ok(metadata) = fs::stat(path) else {
+        return None
+    }
+    if !metadata.is_file() {
+        return None
+    }
+    let size = metadata.len()
+    // A file over the cap is skipped rather than read partly: a term that
+    // straddles the cap would be a false negative either way, and this one
+    // costs no read.
+    if size > maxbytes {
+        return None
+    }
+    let name = match paths::last_separator(&path) {
+        Some(at) => &path[at + 1..]
+        None => path
+    }
+    if !filters.admits(name, false, size, fs::mtime_secs(&metadata)) {
+        return None
+    }
+    // The index can only skip a file that cannot match; anything it lets
+    // through is read and verified below.
+    if let Some(query) = index {
+        if query.check(path, &metadata) == contentindex::Verdict::Excluded {
+            out.contentindexed += 1
+            return Some(false)
+        }
+    }
+    let Ok(bytes) = fs::read_file(path) else {
+        return None
+    }
+    if is_binary(&bytes) {
+        return Some(false)
+    }
+    let text = String::from_utf8_lossy(&fold_content(&bytes))
+    for term in terms {
+        if !text.contains(term.as_str()) {
+            return Some(false)
+        }
+    }
+    Some(true)
+}
+
+/// Answers a term search from a list of candidate paths — the scan cache's
+/// remembered walk, or the index's — re-verifying every one.
+fn answer_from_paths(
+    plan: &Plan,
+    paths: &[String],
+    source: &'static str,
+    age: i64,
+    scanned: usize,
+    truncated: bool,
+    collector: &mut Collector,
+    out: &mut Outcome,
+) {
+    out.cached = true
+    out.cacheage = age
+    out.source = source
+    out.scanned = scanned
+    out.truncated = truncated
+    for item in paths {
+        let path = item.as_str()
+        if collector.found() >= plan.maxresults {
+            out.truncated = true
+            break
+        }
+        if !candidate_survives(path, &plan.serverroot, plan.audience) {
+            continue
+        }
+        let relative = match path.strip_prefix(plan.root.as_str()) {
+            Some(rest) => rest.to_string()
+            None => path.to_string()
+        }
+        if !relative_holds_terms(&relative, &plan.terms) {
+            continue
+        }
+        let Ok(metadata) = fs::stat(path) else {
+            continue
+        }
+        let name = match paths::last_separator(&path) {
+            Some(at) => &path[at + 1..]
+            None => path
+        }
+        let mut flags = 0
+        if metadata.is_dir() {
+            flags |= 1
+        }
+        if metadata.is_file() {
+            flags |= 2
+        }
+        if !plan.filters.admits(
+            name,
+            metadata.is_dir(),
+            metadata.len(),
+            fs::mtime_secs(&metadata),
+        ) {
+            continue
+        }
+        let row = json!({
+            "filename": shaped_name(&plan.foldername, &relative),
+            "size": metadata.len(),
+            "modified": fs::mtime_secs(&metadata),
+            "flags": flags,
+        })
+        if !collector.push(row) {
+            out.cancelled = true
+            break
+        }
+    }
+    collector.flush()
+    return
+}
+
+/// Answers `recent` or `slideshow` from the index's remembered listing.
+///
+/// Neither mode has search terms, so there is nothing to filter on and the
+/// whole set is the answer — which the scan cache cannot serve, because it
+/// remembers paths and nothing else. The index remembers each entry's mtime, so
+/// `recent` ranks two hundred thousand remembered entries and stats only the
+/// few thousand that could be in the answer, where a walk has to stat every
+/// file before it knows which ones are newest.
+///
+/// The stored mtime is used to RANK and never to report: every entry that
+/// survives is re-`stat`'d, so what the client sees is as fresh as a walk's.
+fn listing_from_index(
+    plan: &Plan,
+    mut found: Vec<searchindex::IndexedCandidate>,
+    age: i64,
+    collector: &mut Collector,
+    out: &mut Outcome,
+) {
+    out.cached = true
+    out.cacheage = age
+    out.source = "index"
+    out.scanned = found.len()
+    if let Some(emitter) = &collector.emitter {
+        emitter.info(&format("Searching the index built {age}s ago"))
+    }
+    if plan.recent != 0 {
+        // Rank on the remembered mtimes, then keep enough headroom that
+        // candidates deleted since cannot make the answer short.
+        found.sort_by(fn(left, right) { right.modified.cmp(&left.modified) })
+        if found.len() > RECENT_LIMIT * 2 {
+            found.truncate(RECENT_LIMIT * 2)
+        }
+    } else if plan.slideshow != 0 {
+        let mut kept: Vec<searchindex::IndexedCandidate> = Vec::new()
+        for candidate in found {
+            if discover::is_image(&extension_of(&candidate.relative)) {
+                kept.push(candidate)
+            }
+        }
+        found = kept
+    }
+    let mut files: Vec<walk::WalkEntry> = Vec::new()
+    for candidate in found.iter() {
+        if !candidate_survives(&candidate.path, &plan.serverroot, plan.audience) {
+            continue
+        }
+        let Ok(metadata) = fs::stat(&candidate.path) else {
+            continue
+        }
+        let modified = fs::mtime_secs(&metadata)
+        let mut flags = 0
+        if metadata.is_dir() {
+            flags |= 1
+        }
+        if metadata.is_file() {
+            flags |= 2
+        }
+        // `recent` drops directories and anything whose stat failed.
+        if plan.recent != 0 && ((flags & 1) != 0 || modified == 0) {
+            continue
+        }
+        let name = match paths::last_separator(&candidate.path) {
+            Some(at) => &candidate.path[at + 1..]
+            None => &candidate.path
+        }
+        files.push(
+            walk::WalkEntry {
+                path: candidate.path.clone(),
+                relative: candidate.relative.clone(),
+                name: name.to_string(),
+                is_dir: metadata.is_dir(),
+                is_file: metadata.is_file(),
+                flags,
+                size: metadata.len(),
+                modified,
+            },
+        )
+    }
+    if plan.recent != 0 {
+        // Re-sorted on the FRESH mtimes: an in-place write does not restamp the
+        // parent directory, so a remembered mtime can be behind.
+        sort_newest_first(&mut files)
+        if files.len() > RECENT_LIMIT {
+            files.truncate(RECENT_LIMIT)
+        }
+    }
+    for entry in files.iter() {
+        let name = if plan.recent != 0 {
+            shaped_name(&plan.foldername, &entry.relative)
+        } else {
+            joined_path(&plan.foldername, &entry.relative)
+        }
+        if !collector.push(file_entry(entry, &name)) {
+            out.cancelled = true
+            break
+        }
+    }
+    collector.flush()
+    return
+}
+
+/// Runs one search, answering from the cache when it can.
+fn run(plan: &Plan, emitter: Option<&Emitter>) -> Outcome {
+    let mut out = Outcome::new()
+    let mut collector = Collector::new(emitter)
+    let term_mode = plan.recent == 0 && plan.slideshow == 0 && !plan.terms.is_empty()
+    // The two whole-set modes are the ones a user actually waits on, and the
+    // index can serve them.
+    if plan.recent != 0 || plan.slideshow != 0 {
+        if let Some(found) = searchindex::listing(&plan.root, plan.include_hidden) {
+            let (candidates, age) = found
+            listing_from_index(plan, candidates, age, &mut collector, &mut out)
+            out.rows = collector.rows
+            return out
+        }
+    }
+    if term_mode && !plan.contentsearch {
+        // The sixty-second scan cache first: it is the narrower and fresher of
+        // the two, and it is keyed on this exact folder, so when it hits it is
+        // strictly the better answer.
+        if let Some((paths, age)) = cached_paths(&plan.root, plan.include_hidden) {
+            let scanned = paths.len()
+            answer_from_paths(plan, &paths, "scan", age, scanned, false, &mut collector, &mut out)
+            out.rows = collector.rows
+            return out
+        }
+        // Then the persistent index, which is what makes the FIRST query
+        // against a folder fast. It answers `None` whenever it cannot answer
+        // with certainty.
+        if let Some(hit) = searchindex::candidates_or_overlay(
+            &plan.root,
+            plan.include_hidden,
+            &plan.terms,
+            plan.maxresults,
+        ) {
+            answer_from_paths(
+                plan,
+                &hit.paths,
+                "index",
+                hit.age,
+                hit.scanned,
+                hit.truncated,
+                &mut collector,
+                &mut out,
+            )
+            out.rows = collector.rows
+            return out
+        }
+    }
+    let mut options = walk::WalkOptions::new(plan.include_hidden, plan.audience)
+    options.max_seconds = plan.maxseconds
+    let mut walker = walk::Walker::new(&plan.root, options)
+    let mut scanned_paths: Vec<String> = Vec::new()
+    let mut cacheable = true
+    let mut whole: Vec<walk::WalkEntry> = Vec::new()
+    let mut visited = 0
+    let mut truncated = false
+    loop {
+        let Some(entry) = walker.next() else {
+            break
+        }
+        visited += 1
+        if !collector.alive() {
+            out.cancelled = true
+            break
+        }
+        if visited % PROGRESS_INTERVAL == 0 {
+            let found = if plan.recent != 0 || plan.slideshow != 0 {
+                whole.len()
+            } else {
+                collector.found()
+            }
+            if let Some(found_emitter) = &collector.emitter {
+                found_emitter.info(&format("Scanned {visited} entries · {found} match(es)"))
+            }
+        }
+        // The cap is a pagination bound for a results list, so the two
+        // whole-set modes are exempt: `recent` wants the newest n rather than
+        // the first n, and a slideshow that stopped at the cap would end
+        // partway through the folder.
+        let found_so_far = if plan.recent != 0 || plan.slideshow != 0 {
+            whole.len()
+        } else {
+            collector.found()
+        }
+        if plan.recent == 0 && plan.slideshow == 0 && found_so_far >= plan.maxresults {
+            truncated = true
+            break
+        }
+        if cacheable {
+            if scanned_paths.len() >= SCAN_CACHE_MAX_ENTRIES {
+                cacheable = false
+                scanned_paths.clear()
+            } else {
+                scanned_paths.push(entry.path.clone())
+            }
+        }
+        let relative = entry.relative.as_str()
+        if plan.recent != 0 {
+            if (entry.flags & 1) != 0 || entry.modified == 0 {
+                continue
+            }
+            whole.push(entry)
+            if whole.len() >= RECENT_LIMIT * 2 {
+                sort_newest_first(&mut whole)
+                whole.truncate(RECENT_LIMIT)
+            }
+        } else if plan.slideshow != 0 {
+            if discover::is_image(&extension_of(relative)) {
+                whole.push(entry)
+            }
+        } else if plan.terms.is_empty() {
+            if !entry.is_file {
+                continue
+            }
+            if !plan.filters.admits(&entry.name, false, entry.size, entry.modified) {
+                continue
+            }
+            let row = file_entry(&entry, &joined_path(&plan.foldername, relative))
+            if !collector.push(row) {
+                out.cancelled = true
+                break
+            }
+        } else {
+            let name_matches = relative_holds_terms(relative, &plan.terms)
+            let name_admitted = plan.filters.admits_name(&entry.name)
+            if name_matches {
+                if !name_admitted {
+                    continue
+                }
+                let is_dir = (entry.flags & 1) != 0
+                if !plan.filters.admits(&entry.name, is_dir, entry.size, entry.modified) {
+                    continue
+                }
+                let row = file_entry(&entry, &shaped_name(&plan.foldername, relative))
+                if !collector.push(row) {
+                    out.cancelled = true
+                    break
+                }
+            } else if plan.contentsearch && name_admitted && entry.is_file {
+                let Some(matched) = content_matches(
+                    &entry.path,
+                    &plan.terms,
+                    plan.maxcontentbytes,
+                    &plan.filters,
+                    plan.query.as_ref(),
+                    &mut out,
+                ) else {
+                    continue
+                }
+                out.contentread += 1
+                if !matched {
+                    continue
+                }
+                let row = file_entry(&entry, &shaped_name(&plan.foldername, relative))
+                if !collector.push(row) {
+                    out.cancelled = true
+                    break
+                }
+            }
+        }
+    }
+    // A walk that stopped at its own deadline says so through its report.
+    if walker.truncated() {
+        truncated = true
+    }
+    if plan.recent != 0 && !out.cancelled {
+        sort_newest_first(&mut whole)
+        whole.truncate(RECENT_LIMIT)
+    }
+    if plan.recent != 0 || plan.slideshow != 0 {
+        for entry in &whole {
+            let name = if plan.recent != 0 {
+                shaped_name(&plan.foldername, &entry.relative)
+            } else {
+                joined_path(&plan.foldername, &entry.relative)
+            }
+            if !collector.push(file_entry(entry, &name)) {
+                out.cancelled = true
+                break
+            }
+        }
+    }
+    // Only a walk that saw the whole tree may be reused: a truncated one saw a
+    // prefix, and answering a later query from a prefix reports "not found"
+    // for files that are there.
+    if !truncated && !out.cancelled && cacheable && term_mode && !plan.contentsearch {
+        store_scan(&plan.root, plan.include_hidden, scanned_paths)
+    }
+    collector.flush()
+    out.rows = collector.rows
+    out.scanned = visited
+    out.truncated = truncated
+    out
+}
+
+/// Whether every term is a substring of the folded path.
+fn relative_holds_terms(relative: &str, terms: &[String]) -> bool {
+    let folded = fold(relative)
+    for term in terms {
+        if !folded.contains(term.as_str()) {
+            return false
+        }
+    }
+    true
+}
+
+/// Newest first, which is the only order `recent` may be in.
+fn sort_newest_first(entries: &mut Vec<walk::WalkEntry>) {
+    entries.sort_by(fn(left, right) { right.modified.cmp(&left.modified) })
+}
+
+/// The streaming summary line's `v`.
+fn summary_value(out: &Outcome, plan: &Plan) -> json::Value {
+    let mut summary = json::Object::from([
+        ("scanned", out.scanned.to_json()),
+        ("truncated", out.truncated.to_json()),
+    ])
+    if out.cached {
+        summary.insert("cached", true.to_json())
+        summary.insert("cacheage", out.cacheage.to_json())
+    }
+    summary.insert("source", out.source.to_json())
+    if plan.contentsearch {
+        summary.insert("contentread", out.contentread.to_json())
+        summary.insert("contentindexed", out.contentindexed.to_json())
+    }
+    json::Value::Object(summary)
+}
+
+// ---------------------------------------------------------------------------
+/// `POST /_fileapi/search`.
+pub fn search(context: &Context, request: &mut Request) -> Response {
+    let body = request.read_json_default()?
+    let parsed = parse_request(&body).or_code("invalid-request")?
+    if !page::may_read(context, request) {
+        return Response::error(
+            "permission-denied",
+            "Listing files requires login. Please log in first.",
+        )
+    }
+    let now = time::now_unix()
+    // Dotfiles are shown to a caller who *proved* a credential with this
+    // request, not to one who merely sent a string: a password that does not
+    // verify must not widen what a search sees.
+    let mut password_verified = false
+    let presented = if !parsed.password.is_empty() {
+        Some(parsed.password.clone())
+    } else {
+        match request.header("X-Shiba-Password") {
+            Some(found) => Some(found.to_string())
+            None => None
+        }
+    }
+    if let Some(password) = presented {
+        if let Some(credential) = access::verified(context, &request.peer, &password, now, true) {
+            password_verified = credential.level.allows(&AccessLevel::Read)
+        }
+    }
+    let include_hidden = parsed.showhiddenfiles != 0 || password_verified
+    // A bad filter is a 400 rather than an empty answer.
+    if parsed.filters.active() &&
+        (!parsed.filepath.is_empty() || parsed.recent != 0 || parsed.slideshow != 0) {
+        return Response::error(
+            "invalid-request",
+            "Search filters apply only to a folder search, not to filepath, recent or slideshow",
+        )
+    }
+    let serverroot = page::served_root(context, request)
+    let siteflags = context.config().flags
+    let audience = Audience::Served
+    if !parsed.filepath.is_empty() {
+        return describe_single_file(&serverroot, &parsed.filepath, siteflags, audience)
+    }
+    if parsed.foldername.is_empty() {
+        return Response::error("invalid-request", "No folder name given")
+    }
+    let terms = split_terms(&parsed.searchterm)
+    let Ok(folderpath) = percent::decode(&parsed.foldername) else {
+        return Response::error("invalid-request", "Invalid folder path encoding")
+    }
+    let Some(fullpath) = resolve::read_with_flags(
+        &serverroot,
+        &folderpath,
+        siteflags,
+        audience,
+    ) else {
+        return Response::error("not-found", &format("Could not find {}", parsed.foldername))
+    }
+    let Ok(metadata) = fs::stat(&fullpath) else {
+        return Response::error(
+            "not-found",
+            &format("Could not find {}", resolve::display_path(&serverroot, &fullpath)),
+        )
+    }
+    if !metadata.is_dir() {
+        return Response::error(
+            "not-found",
+            &format("Could not find {}", resolve::display_path(&serverroot, &fullpath)),
+        )
+    }
+    let config = context.config()
+    let maxresults = match config.number("maxsearchresults", DEFAULT_MAX_SEARCH_RESULTS as i64) {
+        found if found > 0 => usize::saturating_from(found)
+        _ => DEFAULT_MAX_SEARCH_RESULTS
+    }
+    let maxseconds = match config.number("maxsearchseconds", DEFAULT_MAX_SEARCH_SECONDS as i64) {
+        found if found > 0 => u64::saturating_from(found)
+        _ => DEFAULT_MAX_SEARCH_SECONDS
+    }
+    if parsed.semantic != 0 {
+        if (siteflags & pkg::config::flags::ENABLE_SEMANTIC_SEARCH) == 0 {
+            return Response::error(
+                "feature-disabled",
+                "Semantic search is off on this server (enablesemanticsearch).",
+            )
+        }
+        return Response::error("invalid-request", "Semantic search needs a query")
+    }
+    let contentsearch = parsed.content != 0 && !terms.is_empty()
+    // Built once per request: the trigrams of every term, and the index's
+    // answer for each file the walk reaches.
+    let query = if contentsearch {
+        contentindex::Query::new(&terms)
+    } else {
+        None
+    }
+    let maxcontentbytes = match config.number(
+        "maxcontentsearchbytes",
+        DEFAULT_MAX_CONTENT_BYTES as i64,
+    ) {
+        found if found > 0 => u64::saturating_from(found)
+        _ => DEFAULT_MAX_CONTENT_BYTES
+    }
+    let plan = Plan {
+        root: fullpath,
+        serverroot,
+        foldername: parsed.foldername,
+        terms,
+        include_hidden,
+        audience,
+        recent: parsed.recent,
+        slideshow: parsed.slideshow,
+        contentsearch,
+        maxresults,
+        maxseconds,
+        maxcontentbytes,
+        filters: parsed.filters,
+        query,
+    }
+    if parsed.stream == 0 {
+        let out = run(&plan, None)
+        let mut envelope = json::Object::from([
+            ("files", json::Value::Array(out.rows)),
+            ("truncated", out.truncated.to_json()),
+            ("source", out.source.to_json()),
+        ])
+        if contentsearch {
+            envelope.insert("contentread", out.contentread.to_json())
+            envelope.insert("contentindexed", out.contentindexed.to_json())
+        }
+        return Response::json(200, &json::Value::Object(envelope))
+    }
+    streaming_response(
+        context,
+        Box::new(
+            move fn(emitter: Emitter) {
+                emitter.info("Searching…")
+                let outcome = run(&plan, Some(&emitter))
+                emitter.summary(&summary_value(&outcome, &plan))
+                let code = if outcome.cancelled {
+                    -2
+                } else {
+                    0
+                }
+                emitter.done(code)
+            },
+        ),
+    )
+}
+
+/// `{"files":[…]}` for one file, which is what the viewer asks for before it
+/// opens a preview.
+fn describe_single_file(
+    serverroot: &str,
+    filepath: &str,
+    siteflags: i64,
+    audience: Audience,
+) -> Response {
+    let Ok(decoded) = percent::decode(filepath) else {
+        return Response::error("invalid-request", "Invalid filepath encoding")
+    }
+    let Some(fullpath) = resolve::read_with_flags(serverroot, &decoded, siteflags, audience) else {
+        return Response::error("not-found", &format("Could not find {filepath}"))
+    }
+    let Some(at) = paths::last_separator(&fullpath) else {
+        return Response::error("invalid-path", "Could not determine file name")
+    }
+    let name = String::from(&fullpath[at + 1..])
+    let Ok(metadata) = fs::stat(&fullpath) else {
+        return Response::error("not-found", &format("Could not find {filepath}"))
+    }
+    let mut flags = 0
+    if metadata.is_dir() {
+        flags |= 1
+    }
+    if metadata.is_file() {
+        flags |= 2
+    }
+    let modified = fs::mtime_secs(&metadata)
+    let mut files: Vec<json::Value> = Vec::new()
+    if (flags & 1) == 0 && modified != 0 {
+        let row = json!({
+            "filename": name,
+            "size": metadata.len(),
+            "modified": modified,
+            "flags": flags,
+        })
+        files.push(row)
+    }
+    let envelope = json!({"files": files})
+    Response::json(200, &envelope)
+}
+
+// ---------------------------------------------------------------------------
+#[test]
+fn terms_are_folded_and_quotes_group_a_phrase() {
+    let terms = split_terms("Holiday 2024")
+    assert(terms.len() == 2, "two words are two terms")
+    assert(terms[0] == "holiday", "the term is folded")
+    let quoted = split_terms("\"my photos\" x")
+    assert(quoted.len() == 2, "a quoted phrase is one term")
+    assert(quoted[0] == "my photos", "the quotes are removed")
+    let empty = split_terms("")
+    assert(empty.is_empty(), "an empty query has no terms")
+}
+
+#[test]
+fn an_extension_is_the_last_dot_and_never_a_hidden_name() {
+    assert(extension_of("a.TXT") == "txt", "the extension is folded")
+    assert(extension_of("a.tar.gz") == "gz", "only the last dot counts")
+    assert(extension_of(".hidden") == "", "a leading dot is not an extension")
+    assert(extension_of("noext") == "", "no dot is no extension")
+    assert(extension_of("/a/b/photo.JPG") == "jpg", "the basename is what counts")
+}
+
+#[test]
+fn the_row_name_is_root_led_only_under_the_root() {
+    assert(shaped_name("/", "/a/b.txt") == "/a/b.txt", "the root keeps its slash")
+    assert(shaped_name("/sub", "/b.txt") == "b.txt", "a folder drops it")
+    assert(joined_path("/", "/a/b.txt") == "/a/b.txt", "joined never doubles")
+    assert(joined_path("/sub", "/b.txt") == "/sub/b.txt", "joined is a prefix")
+}
+
+#[test]
+fn size_filters_exclude_directories_and_are_inclusive() {
+    let value = json!({"minsize": 10, "maxsize": 20})
+    let Ok(filters) = Filters::compile(&value) else {
+        panic("the filters should compile")
+    }
+    assert(filters.admits("a.txt", false, 10, 0), "the low bound is inclusive")
+    assert(filters.admits("a.txt", false, 20, 0), "the high bound is inclusive")
+    assert(!filters.admits("a.txt", false, 9, 0), "below the low bound")
+    assert(!filters.admits("a.txt", false, 21, 0), "above the high bound")
+    assert(!filters.admits("dir", true, 15, 0), "a size filter never matches a directory")
+}
+
+#[test]
+fn an_extension_and_a_type_are_ored() {
+    let mut extensions: Vec<json::Value> = Vec::new()
+    extensions.push(json::Value::String(".TXT"))
+    let value = json!({"extensions": extensions, "filetype": "image"})
+    let Ok(filters) = Filters::compile(&value) else {
+        panic("the filters should compile")
+    }
+    assert(filters.admits("notes.txt", false, 1, 1), "the extension matches")
+    assert(filters.admits("Photo.JPG", false, 1, 1), "the type matches")
+    assert(!filters.admits("song.mp3", false, 1, 1), "neither matches")
+}
+
+#[test]
+fn a_name_regex_matches_case_insensitively() {
+    let value = json!({"nameregex": "^img_\\d{4}"})
+    let Ok(filters) = Filters::compile(&value) else {
+        panic("the filters should compile")
+    }
+    assert(filters.admits("IMG_2024.jpg", false, 1, 1), "the pattern is case-insensitive")
+    assert(filters.admits("img_1999", true, 0, 1), "a directory is matched too")
+    assert(!filters.admits("my_img_2024.jpg", false, 1, 1), "the anchor holds")
+}
+
+#[test]
+fn a_bad_filter_is_refused_with_the_reference_message() {
+    let value = json!({"minsize": 5, "maxsize": 1})
+    let Err(message) = Filters::compile(&value) else {
+        panic("minsize above maxsize should be refused")
+    }
+    assert(message == "minsize is larger than maxsize", "the message")
+    let typed = json!({"filetype": "spreadsheet"})
+    let Err(message) = Filters::compile(&typed) else {
+        panic("an unknown filetype should be refused")
+    }
+    assert(
+        message == "Unknown filetype \"spreadsheet\"; expected one of image, video, audio, document, archive",
+        "the message names the categories",
+    )
+}
+
+#[test]
+fn a_decomposed_name_matches_a_composed_query() {
+    // What Finder stores against what a keyboard types.
+    let terms = split_terms("CAFÉ")
+    assert(relative_holds_terms("/menus/cafe\u{301}.txt", &terms), "NFD name, NFC query")
+    assert(relative_holds_terms("/menus/café.txt", &split_terms("cafe\u{301}")), "and the reverse")
+}

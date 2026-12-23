@@ -1,0 +1,8 @@
+//! The module list for `pkg::config`.
+pub use pkg::config::flags
+pub use pkg::config::keys
+pub use pkg::config::load
+pub use pkg::config::logging
+pub use pkg::config::paths
+pub use pkg::config::persist
+pub use pkg::config::tests

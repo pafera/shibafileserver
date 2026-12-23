@@ -1,0 +1,619 @@
+//! File bodies: the catch-all's other half.
+//!
+//! These bytes are whatever a user put on disk and they come back from this
+//! origin, so every response goes through [`harden`]: a stored `notes.html` or
+//! `logo.svg` would otherwise run script with the victim's ambient session, and
+//! `HttpOnly` does not stop that — the script can still call every
+//! `/_fileapi/*` route with the victim's cookie.
+//!
+//! This module deliberately does NOT apply to HTML this server generates itself
+//! (the browse page): `sandbox` would strip our own markup of same-origin
+//! privileges and break navigation.
+use std::fs::File
+use std::path::Path
+
+use pkg::features::bandwidth
+use pkg::features::page
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::BodyStream
+use pkg::httpcore::response::Response
+use pkg::util::error::SfsError
+use pkg::util::time_fmt
+
+/// How much of a file one read hands the writer.
+const CHUNK: usize = 65536
+
+/// The CSP sent with every user-file body.
+///
+/// A bare `sandbox` drops the response into a unique opaque origin with
+/// scripting disabled, so navigating to a stored `.html` renders inert markup.
+/// It costs nothing for the formats that matter here: `sandbox` only applies to
+/// a response that becomes a *document*, so `<img>`, `<video>`, `<audio>` and
+/// CSS `url()` loads ignore it. `frame-ancestors` rides along because this
+/// header REPLACES the baseline one rather than merging with it.
+const FILE_BODY_CSP: &str = "sandbox; frame-ancestors 'none'"
+
+/// The same policy for a PDF body, which the in-app preview frames.
+const PDF_BODY_CSP: &str = "sandbox; frame-ancestors 'self'"
+
+/// Serves `abspath` as a file body.
+///
+/// `path` is the request path, used for the styled 404 when the file vanished
+/// between the resolver's check and the open.
+pub fn serve_file(context: &Context, request: &Request, abspath: &str, path: &str) -> Response {
+    // The read gate is unified with the listing's: a file body can never be
+    // downloaded anonymously while the listing that would show it is refused.
+    // A verified `?dl=` token is the one exception: it is a credential in the
+    // URL, and it authorizes exactly the one path it was signed for.
+    if request.download_root.is_none() && !page::may_read(context, request) {
+        return Response::text(
+            403,
+            "This server requires authentication to read files. Please login first.",
+        )
+    }
+    serve_file_trusted(context, request, abspath, path)
+}
+
+/// [`serve_file`] without the read gate, for a route whose own credential
+/// already authorized the body — a share token is one.
+pub fn serve_file_trusted(
+    context: &Context,
+    request: &Request,
+    abspath: &str,
+    path: &str,
+) -> Response {
+    let Ok(file) = File::open(abspath) else {
+        return page::not_found_response(path, &context.basepath())
+    }
+    let Ok(metadata) = file.metadata() else {
+        return page::not_found_response(path, &context.basepath())
+    }
+    if metadata.is_dir() {
+        return page::not_found_response(path, &context.basepath())
+    }
+    let total = metadata.len()
+    // `NamedFile` prefers UTF-8, so a text body carries the charset parameter.
+    let content_type = mime::with_charset(mime::first_or_octet_stream(abspath))
+    let filename = match Path::new(abspath).file_name() {
+        Some(found) => found.to_string()
+        None => "download"
+    }
+    // What a plain click does, before `?isattachment` has its say: `NamedFile`
+    // displays image/text/audio/video (plus javascript/json/wasm/xhtml) and
+    // downloads everything else, which is why a PDF used to arrive as a
+    // download.
+    let mut disposition = if mime::is_inline_type(&content_type) {
+        "inline".to_string()
+    } else {
+        "attachment"
+    }
+    let is_attachment = wants_attachment(request)
+    if is_attachment {
+        disposition = "attachment"
+    }
+    let modified = metadata.modified()
+    let age = modified.duration_since_epoch()
+    let etag = format(
+        "\"{:x}:{total:x}:{:x}:{:x}\"",
+        metadata.ino(),
+        age.as_secs(),
+        age.subsec_nanos(),
+    )
+    let mut response = Response::new(200)
+    response.set_header("Content-Type", &content_type)
+    response.set_header("Content-Disposition", &disposition_value(&disposition, &filename))
+    response.set_header("Last-Modified", &time_fmt::http_date(modified))
+    response.set_header("ETag", &etag)
+    response.set_header("Accept-Ranges", "bytes")
+    // A range is resolved before the precondition checks: an unsatisfiable
+    // range is a 416 even for a caller whose tag would have answered 304.
+    let mut offset: u64 = 0
+    let mut length = total
+    if let Some(text) = request.header("Range") {
+        let Ok(ranges) = parse_ranges(text, total) else {
+            response.status = 416
+            response.set_header("Content-Range", &format("bytes */{total}"))
+            return response
+        }
+        // A multi-range request serves the first range, never
+        // `multipart/byteranges`.
+        if ranges.len() > 0 {
+            let (start, count) = ranges[0]
+            offset = start
+            length = count
+        }
+    }
+    if precondition_failed(request, &etag, i64::saturating_from(age.as_secs())) {
+        response.status = 412
+        return response
+    }
+    if not_modified(request, &etag, i64::saturating_from(age.as_secs())) {
+        response.status = 304
+        return response
+    }
+    if offset != 0 || length != total {
+        response.status = 206
+        response.set_header(
+            "Content-Range",
+            &format("bytes {offset}-{}/{total}", offset + length - 1),
+        )
+    }
+    if is_attachment {
+        response = harden(response, &content_type)
+    } else {
+        // The relaxation is a separate call, made only where the intent is
+        // display, and gated on the same classifier that forces an active type
+        // to `attachment` — so the two cannot disagree.
+        response = inline_when_inert(response, &content_type)
+        response = harden(response, &content_type)
+    }
+    let stream = Box::new(
+        FileStream {
+            file,
+            offset,
+            remaining: length,
+        },
+    )
+    let mut served = Response::sized_stream(response.status, length, stream)
+    for (name, value) in response.headers.entries() {
+        served.set_header(&name, &value)
+    }
+    // Shaped last, so what leaves is the body every header above already
+    // describes: the length, the range and the encoding are settled.
+    bandwidth::shape(&context.config().document, request, served)
+}
+
+/// Whether a file of this type may become a *document* in the browser.
+///
+/// Three families qualify. A PDF is one: the browser has a viewer for it and
+/// no in-page renderer exists. The inert types a browser displays without
+/// running anything are the second. The markup types — `text/html`, XML and
+/// anything `…+xml` — are the third, and they qualify only because every file
+/// body carries [`FILE_BODY_CSP`], whose bare `sandbox` drops the response into
+/// a unique opaque origin with scripting disabled. The markup renders; its
+/// script does not run, so it cannot reach this origin's session or its
+/// `/_fileapi/*` routes.
+///
+/// Script source is the exception, and it is refused even though a browser
+/// would happily display it: `text/javascript` is on the displayable list only
+/// by its `text/` prefix, and serving it as a document is how a stored `.js`
+/// becomes a page. Everything else stays a download — there is nothing to show
+/// for an unknown binary.
+fn may_display_inline(content_type: &str) -> bool {
+    let essence = mime::essence_of(content_type)
+    if essence == "application/pdf" || essence == "text/html" || essence == "text/xml" ||
+        essence == "application/xml" ||
+        essence == "text/xsl" {
+        return true
+    }
+    if essence.ends_with("+xml") {
+        return true
+    }
+    if is_script_type(&essence) {
+        return false
+    }
+    mime::is_inline_type(content_type)
+}
+
+/// Whether `essence` is JavaScript or ECMAScript source.
+fn is_script_type(essence: &str) -> bool {
+    match essence {
+        "text/javascript" => true
+        "application/javascript" => true
+        "application/x-javascript" => true
+        "text/ecmascript" => true
+        "application/ecmascript" => true
+        _ => false
+    }
+}
+
+/// The headers [`harden`] adds, applied to a response carrying a raw file body.
+pub fn harden(mut response: Response, content_type: &str) -> Response {
+    response.set_header("X-Content-Type-Options", "nosniff")
+    let policy = if mime::essence_of(content_type) == "application/pdf" {
+        PDF_BODY_CSP
+    } else {
+        FILE_BODY_CSP
+    }
+    response.set_header("Content-Security-Policy", policy)
+    if response.headers.get("Content-Encoding").is_none() {
+        response.set_header("Content-Encoding", "identity")
+    }
+    if !may_display_inline(content_type) {
+        let existing = match response.headers.get("Content-Disposition") {
+            Some(found) => found.to_string()
+            None => String::new()
+        }
+        response.set_header("Content-Disposition", &force_disposition(&existing, "attachment"))
+    }
+    response
+}
+
+/// [`harden`]'s mirror: lets a displayable type display inline.
+///
+/// It is gated on the same classifier that decides what must be forced to
+/// `attachment`, so the two cannot disagree — a type is either displayable
+/// (allowed to open in the browser) or not (downloaded).
+fn inline_when_inert(mut response: Response, content_type: &str) -> Response {
+    if !may_display_inline(content_type) {
+        return response
+    }
+    let existing = match response.headers.get("Content-Disposition") {
+        Some(found) => found.to_string()
+        None => String::new()
+    }
+    response.set_header("Content-Disposition", &force_disposition(&existing, "inline"))
+    response
+}
+
+/// Rewrites a `Content-Disposition` value's kind, keeping every parameter.
+fn force_disposition(value: &str, kind: &str) -> String {
+    match value.find(';') {
+        Some(at) => format("{kind}{}", &value[at..])
+        None => kind.to_string()
+    }
+}
+
+/// The `Content-Disposition` for `filename`, with the RFC 5987 form when the
+/// name is not ASCII.
+pub fn disposition_value(disposition: &str, filename: &str) -> String {
+    let mut value = disposition.to_string()
+    value.push_str("; filename=\"")
+    value.push_str(&sanitize_filename(filename))
+    value.push('"')
+    if !is_ascii_text(filename) {
+        value.push_str("; filename*=UTF-8''")
+        value.push_str(&percent_encode_ext(filename))
+    }
+    value
+}
+
+/// Replaces the control characters some filesystems allow in a name, which
+/// would otherwise split the header.
+fn sanitize_filename(filename: &str) -> String {
+    let mut out = String::with_capacity(filename.len())
+    for character in filename.chars() {
+        if character == '\n' {
+            out.push_str("%0A")
+        } else if character == '\u{b}' {
+            out.push_str("%0B")
+        } else if character == '\u{c}' {
+            out.push_str("%0C")
+        } else if character == '\r' {
+            out.push_str("%0D")
+        } else {
+            out.push(character)
+        }
+    }
+    out
+}
+
+fn is_ascii_text(text: &str) -> bool {
+    for byte in text.as_bytes() {
+        if *byte >= 128 {
+            return false
+        }
+    }
+    true
+}
+
+/// Percent-encodes every byte outside RFC 3986's unreserved set, which is what
+/// an `ext-value` carries.
+fn percent_encode_ext(text: &str) -> String {
+    const HEX: [&'static str; 16] = [
+        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F",
+    ]
+    let mut out = String::with_capacity(text.len())
+    for byte in text.as_bytes() {
+        let plain = (*byte >= b'0' && *byte <= b'9') || (*byte >= b'A' && *byte <= b'Z') ||
+            (*byte >= b'a' && *byte <= b'z') ||
+            *byte == b'-' ||
+            *byte == b'.' ||
+            *byte == b'_' ||
+            *byte == b'~'
+        if plain {
+            out.push(*byte as char)
+        } else {
+            out.push('%')
+            out.push_str(HEX[(*byte >> 4) as usize])
+            out.push_str(HEX[(*byte & 15) as usize])
+        }
+    }
+    out
+}
+
+/// Whether the request asks for a download by name: the query carries a
+/// parameter whose KEY is exactly `isattachment`.
+fn wants_attachment(request: &Request) -> bool {
+    for param in request.query.split('&') {
+        let key = match param.find('=') {
+            Some(at) => &param[..at]
+            None => param
+        }
+        if key == "isattachment" {
+            return true
+        }
+    }
+    false
+}
+
+/// `If-Match` and `If-Unmodified-Since`: whether a precondition failed.
+fn precondition_failed(request: &Request, etag: &str, mtime: i64) -> bool {
+    if let Some(text) = request.header("If-Match") {
+        if !strong_match(text, etag) {
+            return true
+        }
+    }
+    if let Some(text) = request.header("If-Unmodified-Since") {
+        if let Some(since) = http_seconds(text) {
+            if mtime > since {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// `If-None-Match` and `If-Modified-Since`: whether the caller already has it.
+fn not_modified(request: &Request, etag: &str, mtime: i64) -> bool {
+    if let Some(text) = request.header("If-None-Match") {
+        // A present `If-None-Match` settles the question; the date form is
+        // only consulted when the tag form is absent (RFC 9110 §13.1.3).
+        return weak_match(text, etag)
+    }
+    if let Some(text) = request.header("If-Modified-Since") {
+        let Some(since) = http_seconds(text) else {
+            return false
+        }
+        return mtime <= since
+    }
+    false
+}
+
+/// `*`, or a tag equal to `etag` with no `W/` on either side.
+fn strong_match(header: &str, etag: &str) -> bool {
+    for candidate in header.split(',') {
+        let trimmed = candidate.trim()
+        if trimmed == "*" {
+            return true
+        }
+        if trimmed == etag {
+            return true
+        }
+    }
+    false
+}
+
+/// `*`, or a tag equal to `etag` after either side's `W/` is dropped.
+fn weak_match(header: &str, etag: &str) -> bool {
+    let bare = strip_weak(etag)
+    for candidate in header.split(',') {
+        let trimmed = strip_weak(candidate.trim())
+        if trimmed == "*" || trimmed == bare {
+            return true
+        }
+    }
+    false
+}
+
+fn strip_weak(tag: &str) -> &str {
+    tag.strip_prefix("W/").unwrap_or_else(fn() { tag })
+}
+
+/// The epoch seconds an HTTP date header names.
+///
+/// `DateTime::parse` reads RFC 3339 only, so the HTTP forms go through
+/// `time_fmt`, which names `DateTime::parse_http_date`.
+fn http_seconds(text: &str) -> Option<i64> {
+    match time_fmt::parse_http_date(text) {
+        Some(found) => Some(i64::saturating_from(found.duration_since_epoch().as_secs()))
+        None => None
+    }
+}
+
+/// One byte range: `(start, length)`.
+///
+/// `Err` is a 416: a malformed range, or one that overlaps nothing. An empty
+/// `Ok` means the header named no usable range, which is a plain 200.
+fn parse_ranges(header: &str, size: u64) -> Result<Vec<(u64, u64)>, ()> {
+    if header.is_empty() {
+        return Ok(Vec::new())
+    }
+    let rest = header.strip_prefix("bytes=").ok_or_else(fn() { () })?
+    let mut ranges: Vec<(u64, u64)> = Vec::new()
+    let mut no_overlap = false
+    for piece in rest.split(',') {
+        let trimmed = piece.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        match parse_single_range(trimmed, size) {
+            Ok(Some(range)) => ranges.push(range)
+            Ok(None) => {
+                no_overlap = true
+            }
+            Err(_) => return Err(())
+        }
+    }
+    if no_overlap && ranges.len() == 0 {
+        return Err(())
+    }
+    Ok(ranges)
+}
+
+/// One `first-last` / `first-` / `-suffix` range, or `None` when it overlaps
+/// nothing.
+fn parse_single_range(text: &str, size: u64) -> Result<Option<(u64, u64)>, ()> {
+    let dash = text.find('-').ok_or_else(fn() { () })?
+    let start_text = text[..dash].trim()
+    let end_text = text[dash + 1..].trim()
+    if start_text.is_empty() {
+        // `-N`: the last N bytes.
+        if end_text.is_empty() || end_text.starts_with('-') {
+            return Err(())
+        }
+        let mut length = parse_u64(end_text).ok_or_else(fn() { () })?
+        if length == 0 {
+            return Ok(None)
+        }
+        if length > size {
+            length = size
+        }
+        return Ok(Some((size - length, length)))
+    }
+    let start = parse_u64(start_text).ok_or_else(fn() { () })?
+    if start >= size {
+        return Ok(None)
+    }
+    if end_text.is_empty() {
+        return Ok(Some((start, size - start)))
+    }
+    let mut end = parse_u64(end_text).ok_or_else(fn() { () })?
+    if start > end {
+        return Err(())
+    }
+    if end >= size {
+        end = size - 1
+    }
+    Ok(Some((start, end - start + 1)))
+}
+
+/// A decimal `u64`, refusing anything else.
+fn parse_u64(text: &str) -> Option<u64> {
+    if text.is_empty() {
+        return None
+    }
+    let mut value: u64 = 0
+    for byte in text.as_bytes() {
+        if *byte < b'0' || *byte > b'9' {
+            return None
+        }
+        value = value.wrapping_mul(10).wrapping_add((*byte - 48) as u64)
+    }
+    Some(value)
+}
+
+/// A file body, read with `pread` in [`CHUNK`]-sized pieces.
+///
+/// `read_at` rather than seek-then-read: the offset is per call, so two
+/// responses for one file cannot disturb each other.
+pub struct FileStream {
+    file: File
+    offset: u64
+    remaining: u64
+}
+
+impl BodyStream for FileStream {
+    fn next_chunk(&mut self, out: &mut Vec<u8>) -> Result<bool, SfsError> {
+        if self.remaining == 0 {
+            return Ok(false)
+        }
+        let want = if self.remaining < CHUNK as u64 {
+            usize::try_from(self.remaining)?
+        } else {
+            CHUNK
+        }
+        let mut buffer: Vec<u8> = vec![0; want]
+        let got = self.file.read_at(&mut buffer, self.offset).map_err(
+            fn(why) { SfsError::new("io-failed", why.message()) },
+        )?
+        if got == 0 {
+            // The file shrank under us. The status line has gone out already,
+            // so the only honest signal left is an aborted body.
+            return Err(SfsError::new("io-failed", "the file ended early"))
+        }
+        out.extend_from_slice(&buffer[..got])
+        self.offset += got as u64
+        self.remaining -= got as u64
+        Ok(true)
+    }
+}
+
+#[test]
+fn a_click_opens_markup_in_the_browser_but_downloads_script() {
+    // A stored `.html` becomes a document — but every file body carries
+    // `sandbox`, so its script does not run. This is the pair that makes the
+    // relaxation safe: display is granted, execution is not.
+    assert(may_display_inline("text/html; charset=utf-8"), "html displays")
+    assert(may_display_inline("image/svg+xml"), "svg displays")
+    assert(may_display_inline("application/xhtml+xml"), "xhtml displays")
+    assert(may_display_inline("application/rss+xml"), "any +xml displays")
+    assert(may_display_inline("application/pdf"), "pdf displays in the viewer")
+    assert(may_display_inline("image/jpeg"), "an image displays")
+    assert(may_display_inline("video/mp4"), "a video displays")
+    assert(may_display_inline("audio/mpeg"), "a sound displays")
+    assert(may_display_inline("text/plain; charset=utf-8"), "text displays")
+    // Script source is refused despite its `text/` prefix: a `.js` served as
+    // a document is the case worth never granting.
+    assert(!may_display_inline("text/javascript"), "js is a download")
+    assert(!may_display_inline("application/javascript"), "so is app/js")
+    assert(!may_display_inline("application/x-javascript"), "and x-javascript")
+    assert(!may_display_inline("text/ecmascript"), "and ecmascript")
+    assert(!may_display_inline("application/ecmascript"), "and app ecmascript")
+    // Nothing to show for an unknown binary.
+    assert(!may_display_inline("application/octet-stream"), "a binary downloads")
+    assert(!may_display_inline(""), "an unknown type downloads")
+    assert(!may_display_inline("application/zip"), "an archive downloads")
+}
+
+#[test]
+fn ranges_follow_actix() {
+    let all = ranges_of("bytes=0-3", 10)
+    assert(all.len() == 1, "one range")
+    assert(all[0].0 == 0 && all[0].1 == 4, "0-3 is four bytes from zero")
+    let suffix = ranges_of("bytes=-3", 10)
+    assert(suffix[0].0 == 7 && suffix[0].1 == 3, "-3 is the last three bytes")
+    let open = ranges_of("bytes=3-", 10)
+    assert(open[0].0 == 3 && open[0].1 == 7, "3- runs to the end")
+    let clamped = ranges_of("bytes=0-99", 10)
+    assert(clamped[0].1 == 10, "an end past the file is clamped")
+    let first = ranges_of("bytes=0-1,5-6", 10)
+    assert(first.len() == 2, "both ranges parse")
+    assert(first[0].0 == 0 && first[1].0 == 5, "and the caller takes the first")
+    assert(ranges_rejected("bytes=10-", 10), "a start at the end overlaps nothing")
+    assert(ranges_rejected("bytes=5-1", 10), "a reversed range is invalid")
+    assert(ranges_rejected("bytes=-0", 10), "a zero-length suffix overlaps nothing")
+    assert(ranges_rejected("items=0-3", 10), "only the bytes unit is understood")
+    assert(ranges_of("", 10).len() == 0, "an empty header names no range")
+}
+
+/// The ranges a header names, or an empty list when it is rejected.
+fn ranges_of(header: &str, size: u64) -> Vec<(u64, u64)> {
+    parse_ranges(header, size).unwrap_or_default()
+}
+
+/// Whether the header is answered with a 416.
+fn ranges_rejected(header: &str, size: u64) -> bool {
+    match parse_ranges(header, size) {
+        Ok(_) => false
+        Err(_) => true
+    }
+}
+
+#[test]
+fn a_non_ascii_name_carries_the_extended_form() {
+    let value = disposition_value("attachment", "notes.txt")
+    assert(value == "attachment; filename=\"notes.txt\"", "an ASCII name is one parameter")
+    let extended = disposition_value("attachment", "Ünïcode.txt")
+    assert(
+        extended == "attachment; filename=\"Ünïcode.txt\"; filename*=UTF-8''%C3%9Cn%C3%AFcode.txt",
+        "a non-ASCII name also carries the RFC 5987 form",
+    )
+}
+
+#[test]
+fn a_newline_in_a_name_cannot_split_the_header() {
+    let value = disposition_value("attachment", "a\nb.txt")
+    assert(value.contains("%0A"), "the newline is escaped")
+}
+
+#[test]
+fn the_conditional_headers_decide_as_rfc9110_says() {
+    assert(weak_match("\"abc\"", "\"abc\""), "an exact tag matches")
+    assert(weak_match("W/\"abc\"", "\"abc\""), "a weak tag matches weakly")
+    assert(weak_match("*", "\"abc\""), "star matches anything")
+    assert(!weak_match("\"xyz\"", "\"abc\""), "a different tag does not")
+    assert(strong_match("\"abc\"", "\"abc\""), "a strong tag matches")
+    assert(!strong_match("W/\"abc\"", "\"abc\""), "a weak tag never matches strongly")
+}

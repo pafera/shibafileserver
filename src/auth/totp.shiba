@@ -1,0 +1,177 @@
+//! A time-based second factor (RFC 6238), for the tiers that can change the
+//! tree.
+//!
+//! Six digits, a thirty-second step, one step of skew either side, and a code
+//! is accepted only for a step later than the last one accepted for that
+//! secret, so a code seen over a shoulder cannot be replayed inside its window.
+//! The high-water mark lives in memory only.
+use std::collections::Map
+use std::sync::LazyLock
+use std::sync::Mutex
+
+use pkg::crypto
+use pkg::sys
+
+/// Digits in a code, as every authenticator app shows them.
+const DIGITS: u32 = 6
+
+/// Length of one time step, in seconds.
+const STEP_SECONDS: i64 = 30
+
+/// Bytes of entropy in a generated secret: the SHA-1 output size, and what
+/// RFC 4226 recommends.
+const SECRET_BYTES: usize = 20
+
+/// The last accepted step per secret, keyed by the hex SHA-256 of the secret.
+static USED_STEPS: LazyLock<Mutex<Map<String, i64>>> = LazyLock::new(make_used_steps)
+
+fn make_used_steps() -> Mutex<Map<String, i64>> {
+    Mutex::new(Map::new())
+}
+
+/// The code for `unix`, as a number below one million.
+pub fn code_at(secret: &[u8], unix: i64) -> u32 {
+    code_for_counter(secret, u64::saturating_from(step_of(unix)))
+}
+
+/// The code for `unix`, as six digits with leading zeros.
+pub fn code_text(secret: &[u8], unix: i64) -> String {
+    pad(code_at(secret, unix))
+}
+
+/// Whether `candidate` is a valid, unused code for `secret` at `unix`,
+/// consuming it when it is.
+pub fn verify(secret: &[u8], candidate: &str, unix: i64) -> bool {
+    let Some(step) = matching_step(secret, candidate, unix) else {
+        return false
+    }
+    let key = crypto::sha256_hex(secret)
+    let mut used = USED_STEPS.lock()
+    if let Some(last) = used.get(&key) {
+        if step <= *last {
+            return false
+        }
+    }
+    let _previous = used.insert(key, step)
+    true
+}
+
+/// The latest step at which `candidate` is valid for `secret`, or `None`.
+/// Pure: it consumes nothing.
+///
+/// Every step in the window is checked even after a match, so the time taken
+/// does not say which one matched, and the window is walked upwards so the
+/// last match is the latest step.
+pub fn matching_step(secret: &[u8], candidate: &str, unix: i64) -> Option<i64> {
+    let mut cleaned = String::with_capacity(candidate.len())
+    for character in candidate.chars() {
+        if character != ' ' {
+            cleaned.push(character)
+        }
+    }
+    if cleaned.len() != DIGITS as usize {
+        return None
+    }
+    let mut wanted: u32 = 0
+    for character in cleaned.chars() {
+        let digit = character.to_digit(10)?
+        wanted = wanted * 10 + digit
+    }
+    let step = step_of(unix)
+    let mut matched: Option<i64> = None
+    let mut offset: i64 = -1
+    while offset <= 1 {
+        let counter = step + offset
+        if counter >= 0 && code_for_counter(secret, u64::saturating_from(counter)) == wanted {
+            matched = Some(counter)
+        }
+        offset += 1
+    }
+    matched
+}
+
+/// A fresh secret, base32 as an authenticator app wants it.
+pub fn new_secret() -> String {
+    std::encoding::base32::encode(&sys::rand::bytes(SECRET_BYTES))
+}
+
+/// The secret bytes a base32 string holds, with the spellings an operator's
+/// paste arrives in tolerated: spaces between groups and dashes.
+pub fn decode_secret(text: &str) -> Option<Vec<u8>> {
+    let mut cleaned = String::with_capacity(text.len())
+    for character in text.chars() {
+        if character != ' ' && character != '-' {
+            cleaned.push(character)
+        }
+    }
+    match std::encoding::base32::decode(&cleaned) {
+        Ok(bytes) => {
+            Some(bytes)
+        }
+        Err(_) => {
+            None
+        }
+    }
+}
+
+/// The secret bytes a configured `totpsecret` holds, when it is usable.
+///
+/// A secret that decodes to fewer than ten bytes is refused: it is not enough
+/// entropy to be worth calling a second factor, and the operator's recovery is
+/// the config file either way.
+pub fn usable_secret(text: &str) -> Option<Vec<u8>> {
+    match decode_secret(text) {
+        Some(bytes) => {
+            if bytes.len() < 10 {
+                return None
+            }
+            Some(bytes)
+        }
+        None => {
+            None
+        }
+    }
+}
+
+/// The `otpauth://` URI an authenticator app reads, for `newtotp`.
+pub fn otpauth_uri(hostname: &str, secret: &str) -> String {
+    format(
+        "otpauth://totp/{hostname}?secret={secret}&issuer=ShibaFileServer&digits={DIGITS}&period={STEP_SECONDS}",
+    )
+}
+
+/// The step `unix` falls in.
+fn step_of(unix: i64) -> i64 {
+    if unix <= 0 {
+        return 0
+    }
+    unix / STEP_SECONDS
+}
+
+/// The code for one counter value, by RFC 4226 dynamic truncation.
+fn code_for_counter(secret: &[u8], counter: u64) -> u32 {
+    let bytes = counter.to_be_bytes()
+    let digest = crypto::hmac_sha1(secret, &bytes[..])
+    let offset = (digest[digest.len() - 1] & 15) as usize
+    let high = (digest[offset] as u32 & 127) << 24
+    let second = (digest[offset + 1] as u32) << 16
+    let third = (digest[offset + 2] as u32) << 8
+    let fourth = digest[offset + 3] as u32
+    let binary = high | second | third | fourth
+    let mut limit: u32 = 1
+    for count in 0..DIGITS {
+        limit *= 10
+    }
+    binary % limit
+}
+
+/// `value` as six digits with leading zeros.
+fn pad(value: u32) -> String {
+    let text = format("{value}")
+    let mut out = String::with_capacity(DIGITS as usize)
+    for index in text.len()..DIGITS as usize {
+        out.push('0')
+    }
+    out.push_str(&text)
+    out
+}

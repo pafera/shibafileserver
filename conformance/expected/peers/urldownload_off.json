@@ -1,0 +1,8 @@
+[
+  {"status": 200},
+  {"json": {"code": "feature-disabled", "errors": ["Downloading from a URL is off on this server (enableurldownload)."]}, "status": 403},
+  {"json": {"code": "feature-disabled", "errors": ["Downloading from a URL is off on this server (enableurldownload)."]}, "status": 403},
+  {"json": {"code": "feature-disabled", "errors": ["Downloading from a URL is off on this server (enableurldownload)."]}, "status": 403},
+  {"json": {"code": "feature-disabled", "errors": ["Downloading from a URL is off on this server (enableurldownload)."]}, "status": 403},
+  {}
+]

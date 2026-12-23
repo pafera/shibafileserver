@@ -1,0 +1,325 @@
+//! Persistent rotate / flip / crop (`/_fileapi/transformimage`).
+//!
+//! The request validation, the two argument builders and the output-coder table
+//! are IO-free, so every allow-list is asserted in a test rather than
+//! discovered by running a tool.
+//!
+//! A JPEG quarter turn or mirror goes through `jpegtran -copy all -perfect`,
+//! which is lossless and has no delegates at all; everything else goes through
+//! `magick` with the forced decoder, the private `policy.xml` and
+//! `MAGICK_LIMITS`. Either way the tool only ever sees a file whose magic bytes
+//! the allowlist called an image.
+/// Wall-clock ceiling for one transform, in seconds.
+pub const TRANSFORM_TIMEOUT_SECS: u64 = 120
+
+/// Largest crop coordinate or extent accepted, in pixels.
+pub const MAX_CROP_PIXELS: u64 = 100000
+
+/// The word a new sibling's name puts before its extension.
+pub const NEW_FILE_WORD: &str = "Edited"
+
+/// A crop rectangle, in pixels.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct CropRect {
+    pub x: u32
+    pub y: u32
+    pub width: u32
+    pub height: u32
+}
+
+/// The mirror axis; applied after the rotation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Flip {
+    None
+    Horizontal
+    Vertical
+}
+
+/// A validated transform.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TransformSpec {
+    pub rotate: u32
+    pub flip: Flip
+    pub crop: Option<CropRect>
+    pub replace: bool
+}
+
+/// Normalizes a rotation to 0, 90, 180 or 270 clockwise.
+///
+/// A negative turn is the same as its complement — `-90` is `270` — which is what
+/// `rem_euclid` would say, spelled out because a `%` that kept the sign would
+/// hand `magick -rotate -90` a value the allowlist below then rejects.
+fn normalize_rotation(rotate: i64) -> u32 {
+    let mut degrees = rotate % 360
+    if degrees < 0 {
+        degrees += 360
+    }
+    u32::saturating_from(degrees)
+}
+
+/// True when a crop coordinate or extent is past the accepted ceiling.
+fn crop_too_large(crop: &CropRect) -> bool {
+    if crop.x as u64 > MAX_CROP_PIXELS {
+        return true
+    }
+    if crop.y as u64 > MAX_CROP_PIXELS {
+        return true
+    }
+    if crop.width as u64 > MAX_CROP_PIXELS {
+        return true
+    }
+    crop.height as u64 > MAX_CROP_PIXELS
+}
+
+/// Validates the request's operation fields.
+///
+/// A no-op is refused rather than answered with a copy: a request that names no
+/// operation is a client bug, and silently producing an identical file beside the
+/// original is the version of that bug nobody notices.
+pub fn transform_spec(rotate: i64, flip: &str, crop: Option<CropRect>, mode: &str) -> Result<
+    TransformSpec,
+    String,
+> {
+    let degrees = normalize_rotation(rotate)
+    if degrees % 90 != 0 {
+        return Err("rotate must be a multiple of 90")
+    }
+    let axis = match flip {
+        "" => Flip::None
+        "none" => Flip::None
+        "horizontal" => Flip::Horizontal
+        "vertical" => Flip::Vertical
+        _ => {
+            return Err("flip must be \"horizontal\" or \"vertical\"")
+        }
+    }
+    if let Some(rect) = crop {
+        if rect.width == 0 || rect.height == 0 {
+            return Err("crop width and height must be positive")
+        }
+        if crop_too_large(&rect) {
+            return Err("crop rectangle is too large")
+        }
+    }
+    let replace = match mode {
+        "" => false
+        "new" => false
+        "replace" => true
+        _ => return Err("mode must be \"new\" or \"replace\"")
+    }
+    let mut nothing = degrees == 0 && axis == Flip::None
+    if let Some(_) = crop {
+        nothing = false
+    }
+    if nothing {
+        return Err("nothing to do: give rotate, flip or crop")
+    }
+    Ok(
+        TransformSpec {
+            rotate: degrees,
+            flip: axis,
+            crop,
+            replace,
+        },
+    )
+}
+
+/// The coder an output is written with, for an input decoded as `decoder` — the
+/// same format back, or `None` when ImageMagick cannot faithfully write it (raw,
+/// HEIC, PSD…).
+pub fn output_coder(decoder: &str) -> Option<&'static str> {
+    match decoder {
+        "jpeg" => Some("jpeg")
+        "png" => Some("png")
+        "gif" => Some("gif")
+        "webp" => Some("webp")
+        "tiff" => Some("tiff")
+        "bmp" => Some("bmp")
+        _ => None
+    }
+}
+
+/// `magick` arguments after `MAGICK_LIMITS`: the forced decoder, then
+/// `-auto-orient` (so the ops apply to the picture as it is seen), the ops in
+/// request order, and the forced output coder.
+pub fn magick_args(decoder: &str, src: &str, spec: &TransformSpec, out: &str) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new()
+    args.push(format("{decoder}:{src}"))
+    args.push("-auto-orient")
+    if spec.rotate != 0 {
+        args.push("-rotate")
+        args.push(format("{}", spec.rotate))
+    }
+    match spec.flip {
+        Flip::Horizontal => args.push("-flop")
+        Flip::Vertical => args.push("-flip")
+        Flip::None => {}
+    }
+    if let Some(rect) = spec.crop {
+        args.push("-crop")
+        args.push(format("{}x{}+{}+{}", rect.width, rect.height, rect.x, rect.y))
+        args.push("+repage")
+    }
+    let coder = output_coder(decoder).unwrap_or_else(fn() { decoder })
+    args.push(format("{coder}:{out}"))
+    args
+}
+
+/// `jpegtran` arguments, or `None` when it cannot do this losslessly in one step:
+/// it takes one transform, and has no crop worth trusting to `-perfect`.
+pub fn jpegtran_args(spec: &TransformSpec, src: &str, out: &str) -> Option<Vec<String>> {
+    if let Some(_) = spec.crop {
+        return None
+    }
+    let mut kind: &str = ""
+    let mut value: &str = ""
+    if spec.rotate == 0 {
+        match spec.flip {
+            Flip::Horizontal => {
+                kind = "-flip"
+                value = "horizontal"
+            }
+            Flip::Vertical => {
+                kind = "-flip"
+                value = "vertical"
+            }
+            Flip::None => return None
+        }
+    } else {
+        match spec.flip {
+            Flip::None => {}
+            _ => return None
+        }
+        if spec.rotate == 90 {
+            kind = "-rotate"
+            value = "90"
+        } else if spec.rotate == 180 {
+            kind = "-rotate"
+            value = "180"
+        } else if spec.rotate == 270 {
+            kind = "-rotate"
+            value = "270"
+        } else {
+            return None
+        }
+    }
+    let mut args: Vec<String> = Vec::new()
+    args.push("-copy")
+    args.push("all")
+    args.push("-perfect")
+    args.push(kind.to_string())
+    args.push(value.to_string())
+    args.push("-outfile")
+    args.push(out.to_string())
+    args.push(src.to_string())
+    Some(args)
+}
+
+#[test]
+fn rotation_is_normalized_and_validated() {
+    assert(
+        transform_spec(-90, "", None, "").unwrap().rotate == 270,
+        "a negative turn is its complement",
+    )
+    assert(transform_spec(450, "", None, "").unwrap().rotate == 90, "modulo 360")
+    assert(transform_spec(45, "", None, "").is_err(), "not a quarter turn")
+    assert(transform_spec(0, "", None, "").is_err(), "a no-op is refused")
+    assert(transform_spec(0, "diagonal", None, "").is_err(), "not an axis")
+    assert(transform_spec(90, "", None, "overwrite").is_err(), "not a mode")
+    assert(
+        transform_spec(90, "", None, "replace").unwrap().replace,
+        "replace is the only mode that replaces",
+    )
+}
+
+#[test]
+fn crop_rectangles_are_bounded() {
+    let zero = CropRect {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 5,
+    }
+    let huge = CropRect {
+        x: 0,
+        y: 0,
+        width: (MAX_CROP_PIXELS + 1) as u32,
+        height: 5,
+    }
+    assert(transform_spec(0, "", Some(zero), "").is_err(), "a zero-width crop is refused")
+    assert(transform_spec(0, "", Some(huge), "").is_err(), "an oversized crop is refused")
+}
+
+#[test]
+fn magick_arguments_force_both_coders_and_orient_first() {
+    let crop = CropRect {
+        x: 1,
+        y: 2,
+        width: 30,
+        height: 40,
+    }
+    let spec = transform_spec(90, "horizontal", Some(crop), "").unwrap()
+    let args = magick_args("png", "/r/a.png", &spec, "/r/o")
+    let expected: Vec<String> = vec![
+        "png:/r/a.png",
+        "-auto-orient",
+        "-rotate",
+        "90",
+        "-flop",
+        "-crop",
+        "30x40+1+2",
+        "+repage",
+        "png:/r/o",
+    ]
+    assert(args == expected, "the decoder is forced first and the coder last")
+    let vertical = transform_spec(0, "vertical", None, "").unwrap()
+    let other = magick_args("jpeg", "/a.jpg", &vertical, "/o")
+    let expected: Vec<String> = vec!["jpeg:/a.jpg", "-auto-orient", "-flip", "jpeg:/o"]
+    assert(other == expected, "orientation precedes the operation")
+}
+
+#[test]
+fn jpegtran_takes_exactly_one_lossless_op() {
+    let quarter = transform_spec(90, "", None, "").unwrap()
+    let args = jpegtran_args(&quarter, "/a.jpg", "/o").unwrap()
+    let expected: Vec<String> = vec![
+        "-copy",
+        "all",
+        "-perfect",
+        "-rotate",
+        "90",
+        "-outfile",
+        "/o",
+        "/a.jpg",
+    ]
+    assert(args == expected, "the lossless quarter turn")
+    let mirror = transform_spec(0, "horizontal", None, "").unwrap()
+    let flip = jpegtran_args(&mirror, "/a", "/o").unwrap()
+    assert(flip[3] == "-flip", "a mirror is one op too")
+    let both = transform_spec(90, "vertical", None, "").unwrap()
+    assert(
+        jpegtran_args(&both, "/a", "/o").is_none(),
+        "jpegtran takes one transform, so two fall back to magick",
+    )
+    let crop = CropRect {
+        x: 0,
+        y: 0,
+        width: 8,
+        height: 8,
+    }
+    let cropped = transform_spec(90, "", Some(crop), "").unwrap()
+    assert(jpegtran_args(&cropped, "/a", "/o").is_none(), "a crop is never lossless")
+}
+
+#[test]
+fn only_writable_raster_formats_are_saved_back() {
+    let writable: [&str; 6] = ["jpeg", "png", "gif", "webp", "tiff", "bmp"]
+    for &item in &writable {
+        let coder = output_coder(item).unwrap()
+        assert(coder == item, "a writable format keeps its own coder")
+    }
+    let refused: [&str; 5] = ["heic", "avif", "cr2", "psd", "jxl"]
+    for at in 0..refused.len() {
+        assert(output_coder(refused[at]).is_none(), "no faithful encoder, no transform")
+    }
+}

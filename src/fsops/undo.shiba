@@ -1,0 +1,500 @@
+//! The undo ring: the last twenty reversible operations.
+//!
+//! A mutation records enough to name what it did, and `undo` replays the
+//! inverse by id. Twenty entries, because this is the "I just did that by
+//! mistake" window, not a history.
+//!
+//! Persisted through the shared state-file envelope, so a restart does not take
+//! the window with it — the event most likely to leave a stale entry lying
+//! around is exactly the one a memory-only log would forget.
+use std::json
+use std::sync::Mutex
+use std::sync::atomic::AtomicBool
+use std::sync::atomic::AtomicU64
+
+use pkg::config::paths
+use pkg::config::persist
+use pkg::sys::time
+use pkg::util::log
+
+/// How many operations the ring remembers.
+pub const UNDO_MAX_ENTRIES: usize = 20
+
+/// File holding the log, in the config directory.
+pub const UNDO_LOG_FILE: &str = "shibafileserverundolog.cfg"
+
+/// The suffix a soft-deleted entry carries, for the label that strips it.
+const TRASH_SUFFIX: &str = ".deleted"
+
+/// One undoable file operation.
+///
+/// `op` is one of `move`, `copy`, `rename`, `delete`, `duplicate`, `undelete`.
+/// `path1` is the source or original path; `path2` is the destination or result
+/// path, empty for a delete.
+#[derive(Clone, Serialize, Deserialize)]
+#[json(lenient)]
+pub struct UndoEntry {
+    /// Unique hex identifier: nanoseconds plus a counter.
+    pub id: String
+    /// The operation type.
+    pub op: String
+    /// Source / original absolute path (for a delete: the `.deleted` path).
+    pub path1: String
+    /// Destination / result absolute path, empty for a delete.
+    pub path2: String
+    /// The human-readable summary shown in the undo UI.
+    pub label: String
+    /// Unix seconds when the operation was recorded.
+    pub timestamp: i64
+    /// For `copy` and `duplicate` only: the size the destination had when this
+    /// entry was recorded.
+    ///
+    /// This is what stands between "undo" and silently destroying an edit
+    /// someone made after the copy. Absent on an older entry, and absent is
+    /// treated as safe — the behaviour before the check existed.
+    #[json(skip_if_none, with = "wrapping_size")]
+    pub size: Option<u64>
+    /// See [`UndoEntry::size`].
+    #[json(skip_if_none)]
+    pub modified: Option<i64>
+}
+
+impl UndoEntry {
+    fn read(value: &json::Value) -> Option<UndoEntry> {
+        let entry: UndoEntry = json::from_value(value).ok()?
+        if entry.id.is_empty() {
+            return None
+        }
+        Some(entry)
+    }
+}
+
+/// `size` as it was always read: an `i64` cast (a negative wraps), else absent.
+mod wrapping_size {
+    use std::json
+
+    pub fn to_json(value: &Option<u64>) -> json::Value {
+        value.to_json()
+    }
+
+    pub fn from_json(value: &json::Value) -> Result<Option<u64>, json::JsonError> {
+        Ok(value.as_i64().map(fn(number) { number as u64 }))
+    }
+}
+
+/// The ring, oldest first, loaded on first use.
+struct Log {
+    entries: Vec<UndoEntry>
+    loaded: bool
+}
+
+static UNDO_LOG: Mutex<Log> = Mutex::new(
+    Log {
+        entries: Vec::new(),
+        loaded: false,
+    },
+)
+
+/// The counter half of an id, so two entries in one nanosecond differ.
+static COUNTER: AtomicU64 = AtomicU64::new(0)
+
+/// Set when the log has an unwritten change.
+static DIRTY: AtomicBool = AtomicBool::new(false)
+
+/// Set once the flush is registered.
+static REGISTERED: Mutex<bool> = Mutex::new(false)
+
+/// A unique id: nanoseconds since the epoch, plus a counter, in hex.
+///
+/// The counter is what makes it unique within one process; the nanosecond
+/// clock is what makes it unique across a restart.
+pub fn generate_id() -> String {
+    let count = COUNTER.fetch_add(1)
+    format("{:x}_{count:x}", time::now_ns())
+}
+
+/// Reads the log off disk once.
+fn ensure_loaded(log: &mut Log) {
+    if log.loaded {
+        return
+    }
+    log.loaded = true
+    let path = paths::state_path(UNDO_LOG_FILE)
+    let value = persist::load_value("undo", &path)
+    let Some(found) = value.as_array() else {
+        return
+    }
+    let items = found.clone()
+    for item in &items {
+        if let Some(entry) = UndoEntry::read(item) {
+            log.entries.push(entry)
+        }
+    }
+    // A tampered file may hold more than the ring: keep the newest.
+    while log.entries.len() > UNDO_MAX_ENTRIES {
+        let _ = log.entries.remove(0)
+    }
+}
+
+/// Records a reversible operation.
+///
+/// One function rather than a seven-field literal at each call site: the id,
+/// the label and the timestamp would otherwise be independently derived seven
+/// times, and one of those is a detail that can be got wrong silently.
+pub fn record(op: &str, path1: &str, path2: &str) {
+    let identity = if op == "copy" || op == "duplicate" {
+        stat_identity(path2)
+    } else {
+        None
+    }
+    let entry = UndoEntry {
+        id: generate_id(),
+        op: op.to_string(),
+        path1: path1.to_string(),
+        path2: path2.to_string(),
+        label: make_label(op, path1, path2),
+        timestamp: time::now_unix(),
+        size: match identity {
+            Some(found) => Some(found.0)
+            None => None
+        },
+        modified: match identity {
+            Some(found) => Some(found.1)
+            None => None
+        },
+    }
+    push(entry)
+}
+
+/// The size and mtime of `path`, or `None` when it is gone.
+fn stat_identity(path: &str) -> Option<(u64, i64)> {
+    match pkg::sys::fs::stat(path) {
+        Ok(meta) => {
+            Some((meta.len(), pkg::sys::fs::mtime_secs(&meta)))
+        }
+        Err(_) => None
+    }
+}
+
+/// Appends an entry, evicting the oldest past the ring's size.
+pub fn push(entry: UndoEntry) {
+    {
+        let mut log = UNDO_LOG.lock()
+        ensure_loaded(&mut *log)
+        if log.entries.len() >= UNDO_MAX_ENTRIES {
+            let _ = log.entries.remove(0)
+        }
+        log.entries.push(entry)
+    }
+    mark_dirty()
+}
+
+/// Every entry, newest first.
+pub fn all() -> Vec<UndoEntry> {
+    let mut log = UNDO_LOG.lock()
+    ensure_loaded(&mut *log)
+    let mut out: Vec<UndoEntry> = Vec::new()
+    let entries = &log.entries
+    let mut index = entries.len()
+    while index > 0 {
+        index -= 1
+        out.push(entries[index].clone())
+    }
+    out
+}
+
+/// The entry with `id`, without removing it.
+///
+/// Peek-then-pop is not an optimisation: the scope check has to run against the
+/// entry *before* the log gives it up. Popping first and validating afterwards
+/// meant a refusal destroyed the entry it had just refused to act on, so a
+/// scoped account could wipe another's undo history by naming its id.
+pub fn peek(id: &str) -> Option<UndoEntry> {
+    let mut log = UNDO_LOG.lock()
+    ensure_loaded(&mut *log)
+    for entry in log.entries.iter() {
+        if entry.id == id {
+            return Some(entry.clone())
+        }
+    }
+    None
+}
+
+/// Removes and returns the entry with `id`.
+pub fn pop(id: &str) -> Option<UndoEntry> {
+    let found = {
+        let mut log = UNDO_LOG.lock()
+        ensure_loaded(&mut *log)
+        let mut at: Option<usize> = None
+        for (index, item) in log.entries.iter().enumerate() {
+            if item.id == id {
+                at = Some(index)
+                break
+            }
+        }
+        match at {
+            Some(position) => Some(log.entries.remove(position))
+            None => None
+        }
+    }
+    match found {
+        Some(entry) => {
+            mark_dirty()
+            Some(entry)
+        }
+        None => None
+    }
+}
+
+/// Puts a popped entry back, for an undo that turned out to be impossible.
+///
+/// A failed undo restores the entry it consumed: refusing to act is not the
+/// same as forgetting that it could have.
+pub fn reinstate(entry: UndoEntry) {
+    push(entry)
+}
+
+/// The label the undo UI shows for an operation.
+///
+/// The FILENAME, not the path, and an arrow between the two ends: the panel is a
+/// narrow column, and `/srv/files/photos/2024/notes.txt → …` truncates to
+/// nothing useful while `notes.txt → notes (1).txt` is the whole question.
+pub fn make_label(op: &str, path1: &str, path2: &str) -> String {
+    let name1 = pkg::fsops::naming::file_name_of(path1)
+    let name2 = pkg::fsops::naming::file_name_of(path2)
+    match op {
+        "move" => format("Move: {name1} → {name2}")
+        "rename" => format("Rename: {name1} → {name2}")
+        "delete" => {
+            // The trashed name, without the suffix the user never typed.
+            let display = match name1.strip_suffix(TRASH_SUFFIX) {
+                Some(found) => found.to_string()
+                None => name1
+            }
+            format("Delete: {display}")
+        }
+        "copy" => format("Copy: {name1} → {name2}")
+        "duplicate" => format("Duplicate: {name1}")
+        // `path1` is the `.deleted` name it was restored from, so the restored
+        // name — the one the user sees in the listing — is `path2`.
+        "undelete" => format("Undelete: {name2}")
+        _ => format("{op}: {name1}")
+    }
+}
+
+/// Records that the log wants a write on the flush cycle.
+fn mark_dirty() {
+    DIRTY.store(true)
+    let mut registered = REGISTERED.lock()
+    if !*registered {
+        *registered = true
+        persist::register(flush)
+    }
+}
+
+/// Writes the log when it changed.
+///
+/// `force` is the shutdown path. The ring always writes when it is dirty, so
+/// the flag changes nothing here — the signature is what lets every store share
+/// one flush cycle.
+pub fn flush(_force: bool) {
+    let dirty = DIRTY.swap(false)
+    if !dirty {
+        return
+    }
+    let value = {
+        let mut log = UNDO_LOG.lock()
+        ensure_loaded(&mut *log)
+        let mut items: Vec<json::Value> = Vec::new()
+        for entry in log.entries.iter() {
+            items.push(entry.to_json())
+        }
+        json::Value::array(items)
+    }
+    let path = paths::state_path(UNDO_LOG_FILE)
+    let payload = persist::encode(&value, true)
+    if let Err(why) = paths::write_atomic(&path, payload.as_bytes()) {
+        DIRTY.store(true)
+        log::write_line(&format("[undo] could not write {path}: {}", why.message()))
+    }
+}
+
+/// Forgets every loaded record. For a test that must not see another's state.
+pub fn reset_for_test() {
+    {
+        let mut log = UNDO_LOG.lock()
+        log.entries.clear()
+        log.loaded = true
+    }
+    DIRTY.store(false)
+}
+
+#[test]
+fn an_id_is_unique_across_two_calls_in_one_instant() {
+    let first = generate_id()
+    let second = generate_id()
+    assert(first != second, "the counter separates them")
+}
+
+#[test]
+fn the_ring_keeps_only_the_newest_twenty() {
+    reset_for_test()
+    for index in 0..25 {
+        let entry = UndoEntry {
+            id: format("id{index}"),
+            op: "delete",
+            path1: format("/f{index}"),
+            path2: String::new(),
+            label: "Delete",
+            timestamp: index as i64,
+            size: None,
+            modified: None,
+        }
+        push(entry)
+    }
+    let ring = all()
+    assert(ring.len() == UNDO_MAX_ENTRIES, "the ring is bounded")
+    assert(ring[0].id == "id24", "newest first")
+    assert(ring[ring.len() - 1].id == "id5", "the first five fell off")
+}
+
+#[test]
+fn peek_leaves_the_entry_for_a_refused_undo_to_find_again() {
+    reset_for_test()
+    let entry = UndoEntry {
+        id: "keep",
+        op: "delete",
+        path1: "/a.txt",
+        path2: String::new(),
+        label: "Delete /a.txt",
+        timestamp: 1,
+        size: None,
+        modified: None,
+    }
+    push(entry)
+    assert(peek("keep").is_some(), "peek finds it")
+    // The scope check runs between the peek and the pop; a refusal must not
+    // consume the entry it refused to act on.
+    assert(peek("keep").is_some(), "and still finds it")
+    assert(pop("keep").is_some(), "the pop takes it")
+    assert(peek("keep").is_none(), "and then it is gone")
+}
+
+#[test]
+fn a_popped_entry_can_be_reinstated() {
+    reset_for_test()
+    let entry = UndoEntry {
+        id: "back",
+        op: "move",
+        path1: "/a",
+        path2: "/b",
+        label: "Move /a to /b",
+        timestamp: 1,
+        size: None,
+        modified: None,
+    }
+    push(entry)
+    let taken = pop("back").unwrap()
+    assert(peek("back").is_none(), "popped")
+    reinstate(taken)
+    assert(peek("back").is_some(), "a failed undo restores the entry it consumed")
+}
+
+#[test]
+fn labels_read_as_the_undo_ui_shows_them() {
+    // The filename, not the path: the panel is a narrow column, and an absolute
+    // path truncates to nothing useful.
+    assert(
+        make_label("delete", "/a.txt.deleted", "") == "Delete: a.txt",
+        "delete strips the trash suffix the user never typed",
+    )
+    assert(
+        make_label("rename", "/dir/notes.txt", "/dir/memo.txt") == "Rename: notes.txt → memo.txt",
+        "rename shows both ends by name",
+    )
+    assert(make_label("copy", "/dir/a", "/dir/b") == "Copy: a → b", "copy shows both ends")
+    assert(
+        make_label("undelete", "/dir/x.txt.deleted", "/dir/x.txt") == "Undelete: x.txt",
+        "a restore names the name the user sees in the listing",
+    )
+    assert(
+        make_label("duplicate", "/dir/x.txt", "/dir/x (Copy).txt") == "Duplicate: x.txt",
+        "a duplicate names its source",
+    )
+}
+
+#[test]
+fn a_recorded_operation_keeps_its_identity_for_a_copy() {
+    reset_for_test()
+    // A path that does not exist: the entry is still recorded, without the
+    // identity fields, which is the safe read.
+    record("copy", "/missing/a", "/missing/b")
+    let ring = all()
+    assert(ring.len() == 1, "it was recorded")
+    assert(ring[0].op == "copy", "with its verb")
+    assert(ring[0].size.is_none(), "and no identity, because it is not there")
+}
+
+#[test]
+fn an_entry_round_trips_through_json_with_optional_identity() {
+    let entry = UndoEntry {
+        id: "x",
+        op: "copy",
+        path1: "/a",
+        path2: "/b",
+        label: "Copy /a to /b",
+        timestamp: 9,
+        size: Some(12),
+        modified: Some(34),
+    }
+    let back = UndoEntry::read(&entry.to_json()).unwrap()
+    assert(back.size == Some(12), "size")
+    assert(back.modified == Some(34), "modified")
+    let bare = UndoEntry {
+        id: "y",
+        op: "delete",
+        path1: "/a",
+        path2: String::new(),
+        label: "Delete /a",
+        timestamp: 9,
+        size: None,
+        modified: None,
+    }
+    let back = UndoEntry::read(&bare.to_json()).unwrap()
+    assert(back.size.is_none(), "an absent identity stays absent")
+}
+
+#[test]
+fn an_entry_with_no_id_is_unreadable() {
+    let object = json!({"op": "delete"})
+    assert(UndoEntry::read(&object).is_none(), "without an id it cannot be named")
+}
+
+#[test]
+fn a_mistyped_member_reads_as_empty() {
+    let odd = json!({
+        "id": "x",
+        "op": 1,
+        "path1": null,
+        "label": [],
+        "timestamp": "t",
+        "size": -1,
+        "modified": "m",
+    })
+    let entry = UndoEntry::read(&odd).unwrap()
+    assert(entry.op == "" && entry.path1 == "" && entry.path2 == "" && entry.label == "", "text")
+    assert(entry.timestamp == 0, "a mistyped timestamp")
+    assert(entry.size == Some(18446744073709551615), "a negative size wraps as it did")
+    assert(entry.modified == None, "a mistyped modified")
+    let more = json::from_str::<json::Value>(
+        "{\"id\":\"y\",\"size\":18446744073709551615,\"modified\":-2,\"timestamp\":3.0}",
+    ).unwrap()
+    let entry = UndoEntry::read(&more).unwrap()
+    assert(entry.size == None && entry.modified == Some(-2), "past i64 reads as absent")
+    assert(entry.timestamp == 0, "a float is not an integer")
+    let entry = UndoEntry::read(&json!({"id": "z", "size": null, "modified": null})).unwrap()
+    assert(entry.size == None && entry.modified == None, "null")
+    assert(UndoEntry::read(&json!({"id": 5})).is_none(), "a mistyped id")
+    assert(UndoEntry::read(&json!({"id": ""})).is_none(), "an empty id")
+    assert(UndoEntry::read(&json!("id")).is_none(), "not an object")
+}

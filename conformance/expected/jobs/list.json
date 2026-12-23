@@ -1,0 +1,14 @@
+[
+  {"status": 200},
+  {"json": {"jobs": []}, "status": 200},
+  {"status": 200},
+  {"json": {"jobs": [{"created": 0, "emitted": 3, "exitcode": 0, "filepaths": [], "id": "ID", "kind": "delete", "log": [], "state": "finished", "title": "Deleting 1 item", "updated": 0}]}, "status": 200},
+  {"json": {"dropped": 0, "job": {"created": 0, "emitted": 3, "exitcode": 0, "filepaths": [], "id": "ID", "kind": "delete", "log": ["{\"l\":\"[1/1] Deleting /a.txt…\",\"t\":\"i\"}", "{\"l\":\"✅ Deleted 1 file(s)\",\"t\":\"i\"}", "{\"c\":0,\"t\":\"d\"}"], "state": "finished", "title": "Deleting 1 item", "updated": 0}}, "status": 200},
+  {"json": {"code": "not-found", "errors": ["No such job"]}, "status": 404},
+  {"json": {"cancelled": false}, "status": 200},
+  {"json": {"code": "invalid-request", "errors": ["Unknown jobs action \"bogus\" — expected list, get, cancel or clear"]}, "status": 400},
+  {"json": {"jobs": [{"created": 0, "emitted": 3, "exitcode": 0, "filepaths": [], "id": "ID", "kind": "delete", "log": [], "state": "finished", "title": "Deleting 1 item", "updated": 0}]}, "status": 200},
+  {"status": 400},
+  {"json": {"removed": 1}, "status": 200},
+  {"json": {"jobs": []}, "status": 200}
+]

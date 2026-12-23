@@ -1,0 +1,181 @@
+//! The route table, as data: every `(method, path pattern)` this server serves.
+//!
+//! The order matters: the first match wins. It exists as its own module —
+//! rather than as the `add` calls that build the router — because a request
+//! that no route matched has to be answered from the table, not from the routes
+//! that happened to match: a path under `/_fileapi/` is a 404 even though the
+//! browse catch-all matches it, and `POST /_fileapi/version` must say `Allow:
+//! GET` without mentioning the catch-all that also matches the path.
+//!
+//! `api::router` registers handlers against this table, and a `#[test]` there
+//! asserts the two lists are the same list. `auth::policy` holds what each row
+//! requires; a test there asserts the two tables name the same routes.
+/// Every `(method, path pattern)` the router registers, in match order.
+pub const TABLE: [(&'static str, &'static str); 107] = [
+    ("GET", "/_static/index.css"),
+    ("HEAD", "/_static/index.css"),
+    ("GET", "/_static/index.js"),
+    ("HEAD", "/_static/index.js"),
+    ("GET", "/_static/lazy.js"),
+    ("HEAD", "/_static/lazy.js"),
+    ("GET", "/_static/qrcode.min.js"),
+    ("HEAD", "/_static/qrcode.min.js"),
+    ("GET", "/_static/codemirror.js"),
+    ("HEAD", "/_static/codemirror.js"),
+    ("GET", "/_static/manifest.webmanifest"),
+    ("HEAD", "/_static/manifest.webmanifest"),
+    ("GET", "/_static/icon.svg"),
+    ("HEAD", "/_static/icon.svg"),
+    ("GET", "/_static/sw.js"),
+    ("HEAD", "/_static/sw.js"),
+    ("GET", "/_fileapi/health"),
+    ("HEAD", "/_fileapi/health"),
+    ("GET", "/_fileapi/metrics"),
+    ("GET", "/_static/custom.css"),
+    ("HEAD", "/_static/custom.css"),
+    ("GET", "/_thumbnailer{tail:.*}"),
+    ("GET", "/_docpreview{tail:.*}"),
+    ("GET", "/_subtitle{tail:.*}"),
+    ("POST", "/_fileapi/csrftoken"),
+    ("POST", "/_fileapi/undolog"),
+    ("POST", "/_fileapi/undo"),
+    ("POST", "/_fileapi/auditlog"),
+    ("GET", "/_fileapi/quota"),
+    ("POST", "/_fileapi/delete"),
+    ("POST", "/_fileapi/undelete"),
+    ("POST", "/_fileapi/listtrash"),
+    ("POST", "/_fileapi/versions"),
+    ("GET", "/_fileapi/versiondownload"),
+    ("POST", "/_fileapi/search"),
+    ("POST", "/_fileapi/upload/{tail:.*}"),
+    ("HEAD", "/_fileapi/upload/{tail:.*}"),
+    ("POST", "/_fileapi/rename"),
+    ("POST", "/_fileapi/batchrename"),
+    ("POST", "/_fileapi/move"),
+    ("POST", "/_fileapi/duplicate"),
+    ("POST", "/_fileapi/resolve"),
+    ("POST", "/_fileapi/addfavoritefile"),
+    ("POST", "/_fileapi/favoritefolders"),
+    ("POST", "/_fileapi/savedsearches"),
+    ("POST", "/_fileapi/editimage"),
+    ("POST", "/_fileapi/transformimage"),
+    ("POST", "/_fileapi/bookinfo"),
+    ("GET", "/_fileapi/bookentry"),
+    ("POST", "/_fileapi/archivelist"),
+    ("GET", "/_fileapi/archiveentry"),
+    ("POST", "/_fileapi/open"),
+    ("POST", "/_fileapi/openwith"),
+    ("GET", "/_fileapi/appicon"),
+    ("POST", "/_fileapi/newfolder"),
+    ("POST", "/_fileapi/newfile"),
+    ("POST", "/_fileapi/urldownload"),
+    ("POST", "/_fileapi/savefile"),
+    ("POST", "/_fileapi/getfolders"),
+    ("GET", "/_fileapi/watch"),
+    ("POST", "/_fileapi/diskusage"),
+    ("POST", "/_fileapi/duplicates"),
+    ("POST", "/_fileapi/peerduplicates"),
+    ("POST", "/_fileapi/login"),
+    ("OPTIONS", "/_fileapi/login"),
+    ("GET", "/_fileapi/version"),
+    ("POST", "/_fileapi/nearbyservers"),
+    ("POST", "/_fileapi/send"),
+    ("POST", "/_fileapi/servertasks"),
+    ("POST", "/_fileapi/checksums"),
+    ("POST", "/_fileapi/jobs"),
+    ("POST", "/_fileapi/jobwatch"),
+    ("POST", "/_fileapi/setflags"),
+    ("POST", "/_fileapi/transcode"),
+    ("POST", "/_fileapi/convertimage"),
+    ("POST", "/_fileapi/combine"),
+    ("POST", "/_fileapi/photometa"),
+    ("POST", "/_fileapi/phototags"),
+    ("POST", "/_fileapi/settags"),
+    ("OPTIONS", "/_fileapi/rsync"),
+    ("POST", "/_fileapi/rsync"),
+    ("POST", "/_fileapi/zip"),
+    ("POST", "/_fileapi/compress"),
+    ("POST", "/_fileapi/decompress"),
+    ("POST", "/_fileapi/runshellcommand"),
+    ("POST", "/_fileapi/shutdown"),
+    ("POST", "/_fileapi/publicurl"),
+    ("POST", "/_fileapi/downloadlink"),
+    ("GET", "/_fileapi/getconfig"),
+    ("POST", "/_fileapi/saveconfig"),
+    ("POST", "/_fileapi/revokesessions"),
+    ("POST", "/_fileapi/setup"),
+    ("POST", "/_fileapi/passkey/registerbegin"),
+    ("POST", "/_fileapi/passkey/registerfinish"),
+    ("POST", "/_fileapi/passkey/loginbegin"),
+    ("POST", "/_fileapi/passkey/loginfinish"),
+    ("POST", "/_fileapi/passkeys"),
+    ("POST", "/_fileapi/shares"),
+    ("POST", "/s/{token}"),
+    ("GET", "/s/{token}"),
+    ("GET", "/s/{token}/zip"),
+    ("GET", "/s/{token}/{tail:.*}"),
+    ("POST", "/s/{token}/upload/{tail:.*}"),
+    ("*", "/dav"),
+    ("*", "/dav/{tail:.*}"),
+    ("HEAD", "/{tail:.*}"),
+    ("GET", "/{tail:.*}"),
+]
+
+/// The methods registered for `path`.
+///
+/// The browse catch-all is deliberately left out of the scan and re-added only
+/// for a path outside `/_fileapi/`, which is the only one that answers both
+/// `POST /_fileapi/nope` (404) and `POST /foo` (405 with `Allow: GET, HEAD`)
+/// correctly.
+pub fn allowed_methods(path: &str) -> Vec<&'static str> {
+    let mut methods: Vec<&'static str> = Vec::new()
+    for &(method, pattern) in &TABLE {
+        if pattern == "/{tail:.*}" {
+            continue
+        }
+        // A method-agnostic route (WebDAV's) answers its own 405, so it is not
+        // a row the router's `Allow` list can name.
+        if method == "*" {
+            continue
+        }
+        if pattern_matches(pattern, path) {
+            methods.push(method)
+        }
+    }
+    if !path.starts_with("/_fileapi/") {
+        methods.push("GET")
+        methods.push("HEAD")
+    }
+    methods.sort()
+    methods.dedup()
+    methods
+}
+
+/// Whether the registered pattern `pattern` matches `path`.
+///
+/// A `{tail:.*}` pattern matches its literal prefix and anything after it; any
+/// other `{name}` matches exactly one non-empty segment.
+pub fn pattern_matches(pattern: &str, path: &str) -> bool {
+    if let Some(at) = pattern.find("{tail:.*}") {
+        return path.starts_with(&pattern[..at])
+    }
+    let mut want = pattern.split('/')
+    let mut have = path.split('/')
+    loop {
+        let expected = want.next()
+        let actual = have.next()
+        match (expected, actual) {
+            (None, None) => return true
+            (Some(segment), Some(given)) => {
+                if segment.starts_with('{') && segment.ends_with('}') {
+                    if given.is_empty() {
+                        return false
+                    }
+                } else if segment != given {
+                    return false
+                }
+            }
+            _ => return false
+        }
+    }
+}

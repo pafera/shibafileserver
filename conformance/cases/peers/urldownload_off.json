@@ -1,0 +1,22 @@
+{
+  "fixture": "basic",
+  "config": {"writepassword": "w"},
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {"method": "POST", "path": "/_fileapi/urldownload",
+     "json": {"url": "http://127.0.0.1:9/x", "folder": "/"},
+     "compare": ["status", "json"]},
+    {"method": "POST", "path": "/_fileapi/urldownload",
+     "json": {"url": "", "folder": "/"},
+     "compare": ["status", "json"]},
+    {"method": "POST", "path": "/_fileapi/urldownload",
+     "json": {"url": "http://127.0.0.1:9/x", "folder": "/nope"},
+     "compare": ["status", "json"]},
+    {"method": "POST", "path": "/_fileapi/urldownload",
+     "json": {"url": "http://127.0.0.1:9/x", "folder": "/", "filename": "a/b"},
+     "compare": ["status", "json"]},
+    {"method": "POST", "path": "/_fileapi/urldownload",
+     "json": {"url": "http://127.0.0.1:9/x", "folder": "/", "other": 1},
+     "compare": ["status"], "expect": {"status": 403}}
+  ]
+}

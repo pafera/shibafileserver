@@ -1,0 +1,24 @@
+//! A toolchain check: the OS CSPRNG hands out fresh bytes.
+use std::random
+
+#[test]
+fn random_fill_fills_32_bytes() {
+    let mut first = [0u8; 32]
+    random::fill(&mut first)
+    let mut nonzero = 0
+    for byte in &first {
+        if *byte != 0 {
+            nonzero += 1
+        }
+    }
+    assert(nonzero > 0, "32 random bytes are not all zero")
+    let mut second = [0u8; 32]
+    random::fill(&mut second)
+    let mut differs = 0
+    for index in 0..32 {
+        if first[index] != second[index] {
+            differs += 1
+        }
+    }
+    assert(differs > 0, "two fills differ")
+}

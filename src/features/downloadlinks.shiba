@@ -1,0 +1,373 @@
+//! Short-lived signed download links — the `?dl=` query parameter.
+//!
+//! "Copy download link" used to copy `origin + path` and nothing else, which
+//! works only in the browser that copied it, because that browser holds the
+//! session cookie. What this adds is a credential the URL can carry: a token
+//! bound to one path, signed with the server's session key, expiring in three
+//! hours. It is not a share link — nothing is stored, nothing is revocable, and
+//! it grants exactly what the minting caller could already read.
+//!
+//! The root is signed but **not transmitted**: the verifier tries each root this
+//! server could have confined the minter to and keeps the one whose signature
+//! matches, so a link cannot address a tree its minter could not.
+use std::json
+
+use pkg::auth::tokens
+use pkg::auth::users
+use pkg::crypto
+use pkg::features::page
+use pkg::fsops::resolve
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::sys::fs
+use pkg::sys::time
+use pkg::util::hex
+use pkg::util::percent
+
+/// The query parameter a signed download link carries.
+pub const QUERY_PARAM: &str = "dl"
+
+/// How long a minted link stays valid.
+pub const TOKEN_TTL_SECONDS: i64 = 3 * 60 * 60
+
+/// How much of the HMAC tag travels in the URL: 128 bits.
+const SIGNATURE_BYTES: usize = 16
+
+/// Domain separator, so this MAC cannot be confused with any other value
+/// derived from the same session key.
+const DOMAIN: &[u8] = b"shibafileserver-download-link\0"
+
+/// The MAC over everything a token binds.
+///
+/// `\0`-separated because a path can contain almost anything else, and
+/// concatenating `root` and `path` without a separator would let one pair of
+/// values produce the same MAC as a different pair. The expiry and the epoch
+/// are decimal, and only the expiry's spelling in the token is hex.
+pub fn token_mac(key: &str, root: &str, path: &str, expires: i64, epoch: i64) -> [u8; 32] {
+    let mut message: Vec<u8> = Vec::with_capacity(64 + root.len() + path.len())
+    message.extend_from_slice(DOMAIN)
+    message.extend_from_slice(root.as_bytes())
+    message.push(0)
+    message.extend_from_slice(path.as_bytes())
+    message.push(0)
+    message.extend_from_slice(format("{expires}").as_bytes())
+    message.push(0)
+    message.extend_from_slice(format("{epoch}").as_bytes())
+    message.push(0)
+    crypto::hmac_sha256(key.as_bytes(), &message)
+}
+
+/// The `?dl=` value for one (root, path) pair.
+pub fn mint(key: &str, root: &str, path: &str, expires: i64, epoch: i64) -> String {
+    let tag = token_mac(key, root, path, expires, epoch)
+    format("{expires:x}.{}", hex::encode(&tag[..SIGNATURE_BYTES]))
+}
+
+/// The `dl` value from a query string, matched by key and not by substring, so
+/// `?notdl=…` cannot be mistaken for one.
+pub fn token_from_query(query: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue
+        }
+        let (key, value) = match pair.find('=') {
+            Some(at) => (&pair[..at], &pair[at + 1..])
+            None => (pair, "")
+        }
+        if key != QUERY_PARAM {
+            continue
+        }
+        let Ok(decoded) = percent::decode(value) else {
+            return None
+        }
+        if decoded.is_empty() {
+            return None
+        }
+        return Some(decoded)
+    }
+    None
+}
+
+/// Every root this server could have confined a minting caller to.
+fn candidate_roots(context: &Context) -> Vec<String> {
+    let config = context.config()
+    let mut roots: Vec<String> = Vec::new()
+    roots.push(config.serverroot.clone())
+    let accounts = users::load(&config.document, &config.serverroot)
+    for account in &accounts {
+        if !roots.contains(&account.root) {
+            roots.push(account.root.clone())
+        }
+    }
+    let api_tokens = tokens::load(&config.document, &config.serverroot)
+    for token in &api_tokens {
+        if !roots.contains(&token.root) {
+            roots.push(token.root.clone())
+        }
+    }
+    roots
+}
+
+/// The root a request's `?dl=` token authorizes for `path`, if it has a valid
+/// one.
+///
+/// Returns a **root**, not a boolean: a token says which tree this anonymous
+/// request may address, and answering only "yes" would leave the caller to
+/// resolve the path against whatever root it had already computed — the global
+/// one — which is how a scoped credential comes to address the whole server.
+pub fn authorized_root(context: &Context, request: &Request, path: &str) -> Option<String> {
+    let token = token_from_query(&request.query)?
+    let (expires_text, signature_text) = token.split_once('.')?
+    let expires = hex_i64(expires_text)?
+    let now = time::now_unix()
+    // Checked before the key is fetched and before a hash is computed: an
+    // expired token must be the cheapest refusal there is.
+    if expires <= now {
+        return None
+    }
+    // A ceiling as well as a floor, so a token claiming a longer life than this
+    // build mints is not honoured for as long as it says.
+    if expires > now + TOKEN_TTL_SECONDS {
+        return None
+    }
+    let Ok(signature) = hex::decode(signature_text) else {
+        return None
+    }
+    if signature.len() != SIGNATURE_BYTES {
+        return None
+    }
+    let config = context.config()
+    if config.sessionkey.is_empty() {
+        return None
+    }
+    let roots = candidate_roots(context)
+    for root in &roots {
+        let tag = token_mac(&config.sessionkey, root, path, expires, config.passwordepoch)
+        if crypto::ct_eq(&tag[..SIGNATURE_BYTES], &signature) {
+            return Some(root.clone())
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+/// A hex string as an integer, or `None` when it is not one.
+fn hex_i64(text: &str) -> Option<i64> {
+    if text.is_empty() || text.len() > 16 {
+        return None
+    }
+    let mut value: i64 = 0
+    for ch in text.chars() {
+        let digit = ch.to_digit(16)?
+        value = value * 16 + digit as i64
+    }
+    Some(value)
+}
+
+/// The request body: `filepath` under any of its aliases, and nothing else.
+///
+/// `csrf_token` is allowed in every body and ignored, as in every other request
+/// body.
+fn parse_request(value: &json::Value) -> Result<String, String> {
+    let Some(object) = value.as_object() else {
+        return Err("invalid type: expected a map")
+    }
+    for (key, _value) in object.iter() {
+        let known = key == "filepath" || key == "dirname" || key == "foldername" ||
+            key == "filename" ||
+            key == "path" ||
+            key == "csrf_token"
+        if !known {
+            return Err(
+                format(
+                    "unknown field `{key}`, expected one of `dirname`, `filename`, `filepath`, `foldername`, `path`",
+                ),
+            )
+        }
+    }
+    let names: [&'static str; 5] = ["filepath", "dirname", "foldername", "filename", "path"]
+    for &name in &names {
+        if let Some(found) = object.get(name) {
+            return match found.as_str() {
+                Some(text) => Ok(text.to_string())
+                None => {
+                    Err(format("invalid type: {}, expected a string", kind_of(found)))
+                }
+            }
+        }
+    }
+    Err("missing field `filepath`")
+}
+
+/// A value's type, as a refusal names it.
+fn kind_of(value: &json::Value) -> String {
+    if value.is_null() {
+        return "null"
+    }
+    if value.is_bool() {
+        return format("boolean `{}`", value.as_bool().unwrap())
+    }
+    if value.is_number() {
+        return format("integer `{}`", value.as_i64().unwrap_or(0))
+    }
+    if value.is_string() {
+        return "string"
+    }
+    if value.is_array() {
+        return "sequence"
+    }
+    "map"
+}
+
+/// `POST /_fileapi/downloadlink`: mint a signed, expiring URL for one file.
+///
+/// READ-tier: the link grants what the caller can already read, for one path,
+/// for three hours. Contrast `/_fileapi/shares`, which is WRITE-gated because a
+/// share is a stored, listable capability.
+pub fn downloadlink(context: &Context, request: &mut Request) -> Response {
+    let body = request.read_json_default()?
+    if !page::may_read(context, request) {
+        return Response::error("permission-denied", "Creating a download link requires login.")
+    }
+    let filepath = match parse_request(&body) {
+        Ok(found) => found
+        Err(message) => {
+            return Response::error("invalid-request", &format("Invalid request: {message}"))
+        }
+    }
+    let serverroot = page::served_root(context, request)
+    let config = context.config()
+    let audience = request.principal.audience()
+    // Resolved here for the same three reasons every other handler resolves:
+    // it proves the file exists, it applies `.paferolicy` and symlink
+    // containment, and it confines the path to this caller's own root.
+    let Some(resolved) = resolve::read_with_flags(
+        &serverroot,
+        &filepath,
+        config.flags,
+        audience,
+    ) else {
+        return Response::error("not-found", &format("{filepath} not found"))
+    }
+    let is_file = match fs::stat(&resolved) {
+        Ok(meta) => meta.is_file()
+        Err(_) => false
+    }
+    if !is_file {
+        return Response::error("unspecified", "A download link can only be made for a file.")
+    }
+    // `display_root`, not the configured root: the resolver returns the
+    // canonical path, so wherever the root is reached through a symlink
+    // stripping the configured spelling would sign a path the URL does not
+    // carry.
+    let relpath = resolve::display_path(&resolve::display_root(&serverroot), &resolved)
+    if config.sessionkey.is_empty() {
+        return Response::error(
+            "unspecified",
+            "This server has no session key yet, so it cannot sign a download link.",
+        )
+    }
+    let expires = time::now_unix() + TOKEN_TTL_SECONDS
+    let token = mint(&config.sessionkey, &serverroot, &relpath, expires, config.passwordepoch)
+    let host = match request.header("Host") {
+        Some(found) => found.to_string()
+        None => format("127.0.0.1:{}", context.port())
+    }
+    // The signature covers the path, so the path in the URL and the path that
+    // was signed have to agree exactly, percent-encoding and all. The server
+    // builds the whole URL for that reason.
+    let mut encoded = String::new()
+    let mut first = true
+    for segment in relpath.split('/') {
+        if !first {
+            encoded.push('/')
+        }
+        first = false
+        encoded.push_str(&percent::encode_component(segment))
+    }
+    let url = link_url(
+        pkg::tls_setup::scheme(&config),
+        &host,
+        &context.basepath(),
+        &encoded,
+        &token,
+    )
+    // Alphabetical, as in PaferaFileServer.
+    let answer = json!({"expires": expires, "path": &relpath, "url": &url})
+    Response::json(200, &answer)
+}
+
+/// The link as handed out; `scheme` follows TLS.
+fn link_url(scheme: &str, host: &str, basepath: &str, encoded: &str, token: &str) -> String {
+    format("{scheme}://{host}{basepath}{encoded}?{QUERY_PARAM}={token}")
+}
+
+#[test]
+fn the_link_carries_the_served_scheme() {
+    assert(link_url("https", "h:1", "/b", "/a.txt", "t") == "https://h:1/b/a.txt?dl=t", "https")
+    assert(link_url("http", "h:1", "", "/a.txt", "t") == "http://h:1/a.txt?dl=t", "http")
+}
+
+#[test]
+fn the_token_layout_is_the_reference_layout() {
+    // Computed independently: HMAC-SHA256 over the domain separator and four
+    // NUL-terminated fields, truncated to 16 bytes, with the expiry spelled in
+    // hex.
+    let token = mint("0123456789abcdef", "/srv", "/a/b.txt", 1700000000, 0)
+    assert(token == "6553f100.a61d0032d99578dbaa18c35dde388746", "the token layout moved")
+}
+
+#[test]
+fn a_token_verifies_only_against_what_it_was_signed_over() {
+    let key = "0123456789abcdef"
+    let expires = 1700000000i64
+    let signature = token_mac(key, "/srv", "/a/b.txt", expires, 0)
+    assert(
+        crypto::ct_eq(
+            &signature[..SIGNATURE_BYTES],
+            &token_mac(key, "/srv", "/a/b.txt", expires, 0)[..SIGNATURE_BYTES],
+        ),
+        "the same fields verify",
+    )
+    let wrong: [[&str; 4]; 4] = [
+        ["/other", "/a/b.txt", "1700000000", "0"],
+        ["/srv", "/a/c.txt", "1700000000", "0"],
+        ["/srv", "/a/b.txt", "1700000001", "0"],
+        ["/srv", "/a/b.txt", "1700000000", "1"],
+    ]
+    for &fields in &wrong {
+        let tag = token_mac(
+            key,
+            fields[0],
+            fields[1],
+            fields[2].parse::<i64>().unwrap(),
+            fields[3].parse::<i64>().unwrap(),
+        )
+        assert(
+            !crypto::ct_eq(&signature[..SIGNATURE_BYTES], &tag[..SIGNATURE_BYTES]),
+            "a different root, path, expiry or epoch must not verify",
+        )
+    }
+}
+
+#[test]
+fn field_boundaries_are_not_ambiguous() {
+    // The `\0` separators are why this holds: without them `("/a", "/bc")` and
+    // `("/ab", "/c")` would hash identically.
+    assert(
+        mint("k", "/a", "/bc", 1, 0) != mint("k", "/ab", "/c", 1, 0),
+        "two field splits are two tokens",
+    )
+}
+
+#[test]
+fn the_query_parameter_is_matched_by_key_not_by_substring() {
+    assert(token_from_query("dl=abc").unwrap() == "abc", "a bare token")
+    assert(token_from_query("x=1&dl=abc&y=2").unwrap() == "abc", "in the middle")
+    assert(token_from_query("notdl=abc").is_none(), "a longer key")
+    assert(token_from_query("dldl=abc").is_none(), "another longer key")
+    assert(token_from_query("dl=").is_none(), "an empty value")
+    assert(token_from_query("").is_none(), "no query")
+    assert(token_from_query("&&dl=abc&&").unwrap() == "abc", "empty segments")
+}

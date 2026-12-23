@@ -1,0 +1,32 @@
+{
+  "fixture": "listing",
+  "config": {"writepassword": "w"},
+  "normalize": [["\"source\":\"(index|scan)\"", "\"source\":\"walk\""]],
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/search",
+      "json": {"foldername": "/", "searchterm": "", "filters": {"extensions": ["txt"]}},
+      "compare": ["status", "json_sorted"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/search",
+      "json": {"foldername": "/", "searchterm": "", "filters": {"filetype": "image"}},
+      "compare": ["status", "json_sorted"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/search",
+      "json": {"foldername": "/", "searchterm": "", "filters": {"minsize": 5}},
+      "compare": ["status", "json_sorted"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/search",
+      "json": {"foldername": "/", "searchterm": "a", "filters": {"nameregex": "^z"}},
+      "compare": ["status", "json_sorted"]
+    }
+  ]
+}

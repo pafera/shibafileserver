@@ -1,0 +1,6 @@
+[
+  {"body": "WEBVTT\n\n1\n00:00:01.500 --> 00:00:04.250\nHello, world\n\n2\n00:00:05.000 --> 00:00:06.000\nBye\n", "header Content-Type": "text/vtt; charset=utf-8", "status": 200},
+  {"body": "WEBVTT\n\n1\n00:00:01.500 --> 00:00:04.250\nHello, world\n\n2\n00:00:05.000 --> 00:00:06.000\nBye\n", "status": 200},
+  {"body": "{\"error\":\"Could not find /photo.jpg\"}", "status": 404},
+  {"body": "{\"error\":\"Could not find /missing.srt\"}", "status": 404}
+]

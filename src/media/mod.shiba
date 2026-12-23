@@ -1,0 +1,20 @@
+//! Media: the optional external tools, what may be handed to them, and the
+//! caches their output lives in.
+//!
+//! Nothing here is reachable without a tool installed. The module exists so
+//! that "which tool is missing" is one fact the server holds rather than an
+//! event it logs and forgets, and so that the refusal rules (no SVG, no
+//! PostScript, no PDF body to ImageMagick) live in one place instead of beside
+//! each spawn.
+pub use pkg::media::classify
+pub use pkg::media::combine
+pub use pkg::media::discover
+pub use pkg::media::generate
+pub use pkg::media::inflight
+pub use pkg::media::office
+pub use pkg::media::officelinks
+pub use pkg::media::slots
+pub use pkg::media::thumbcache
+pub use pkg::media::tools
+pub use pkg::media::transcode
+pub use pkg::media::transform

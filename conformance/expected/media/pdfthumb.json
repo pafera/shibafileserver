@@ -1,0 +1,4 @@
+[
+  {"header Cache-Control": "private, max-age=3600", "header Content-Type": "image/jpeg", "status": 200},
+  {"header Content-Type": "image/jpeg", "status": 200}
+]

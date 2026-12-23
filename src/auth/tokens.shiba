@@ -1,0 +1,103 @@
+//! The API tokens a `tokens` array describes.
+//!
+//! A token is a bearer credential for scripts: it is never a session, it
+//! carries its own scope and level, and it can expire.
+use std::json
+
+use pkg::auth::scope::AccessLevel
+use pkg::auth::scope::resolve_configured_root
+use pkg::crypto::argon2
+
+/// One configured token.
+#[derive(Clone, Deserialize)]
+#[json(lenient)]
+pub struct ApiToken {
+    pub name: String
+    /// The stored secret: a PHC string, or plaintext not yet migrated.
+    pub token: String
+    pub root: String
+    /// One of the four, else the entry is dropped.
+    #[json(error = "level")]
+    pub level: AccessLevel
+    /// Unix seconds; zero never expires.
+    pub expires: i64
+}
+
+/// The tokens `document` names, in file order. One whose `expires` is not a
+/// whole number is left out.
+pub fn load(document: &json::Value, serverroot: &str) -> Vec<ApiToken> {
+    let mut out: Vec<ApiToken> = Vec::new()
+    let Some(value) = document.get("tokens") else {
+        return out
+    }
+    let Some(items) = value.as_array() else {
+        return out
+    }
+    for entry in items {
+        // A non-object entry or a level not one of the four fails the read.
+        let Ok(mut found) = json::from_value::<ApiToken>(entry) else {
+            continue
+        }
+        if found.name.is_empty() || found.token.is_empty() || truthy(entry.get("disabled")) {
+            continue
+        }
+        // A mistyped expiry must not become "never".
+        if !readable_expiry(entry) {
+            continue
+        }
+        let mut duplicate = false
+        for known in &out {
+            if known.name == found.name {
+                duplicate = true
+            }
+        }
+        if duplicate {
+            continue
+        }
+        found.root = resolve_configured_root(serverroot, &found.root)
+        out.push(found)
+    }
+    out
+}
+
+/// Whether the entry's `expires` is absent or a whole number.
+pub fn readable_expiry(entry: &json::Value) -> bool {
+    match entry.get("expires") {
+        Some(value) => value.as_i64().is_some()
+        None => true
+    }
+}
+
+/// The index of the token whose secret is `candidate` and which is live at
+/// `now`.
+///
+/// Every token is compared even after one matches, for the same reason the
+/// account table is: the time taken must not say which entry matched.
+pub fn identify(tokens: &[ApiToken], candidate: &str, now: i64) -> Option<usize> {
+    let mut found: Option<usize> = None
+    for (index, entry) in tokens.iter().enumerate() {
+        if entry.expires == 0 || now <= entry.expires {
+            if argon2::password_matches(&entry.token, candidate) {
+                found = Some(index)
+            }
+        }
+    }
+    found
+}
+
+fn truthy(value: Option<&json::Value>) -> bool {
+    let Some(found) = value else {
+        return false
+    }
+    if found.is_bool() {
+        return found.as_bool().unwrap_or(false)
+    }
+    if found.is_number() {
+        return found.as_i64().unwrap_or(0) != 0
+    }
+    let Some(text) = found.as_str() else {
+        return false
+    }
+    let lowered = text.to_lowercase()
+    lowered == "1" || lowered == "true" || lowered == "yes" || lowered == "on"
+}

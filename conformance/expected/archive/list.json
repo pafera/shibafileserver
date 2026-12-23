@@ -1,0 +1,10 @@
+[
+  {"status": 200},
+  {"body": "{\"entries\":[{\"dir\":false,\"name\":\"a.txt\",\"size\":6},{\"dir\":true,\"name\":\"dir/\",\"size\":0},{\"dir\":false,\"name\":\"dir/b.txt\",\"size\":6},{\"dir\":false,\"name\":\"pic.png\",\"size\":71}],\"format\":\"zip\"}", "status": 200},
+  {"body": "{\"entries\":[{\"dir\":false,\"name\":\"a.txt\",\"size\":6},{\"dir\":true,\"name\":\"dir/\",\"size\":0},{\"dir\":false,\"name\":\"dir/b.txt\",\"size\":6},{\"dir\":false,\"name\":\"pic.png\",\"size\":71}],\"format\":\"tar.gz\"}", "status": 200},
+  {"body": "{\"code\":\"unsupported\",\"errors\":[\"Unsupported: Archive entry \\\"../evil\\\" escapes the destination directory (contains '..').\"]}", "status": 422},
+  {"body": "{\"code\":\"unsupported\",\"errors\":[\"Unsupported: only .zip, .tar, .tar.gz and .tgz can be browsed\"]}", "status": 422},
+  {"body": "{\"code\":\"not-found\",\"errors\":[\"Not found\"]}", "status": 404},
+  {"body": "{\"code\":\"invalid-request\",\"errors\":[\"Invalid request: an archive path is required\"]}", "status": 400},
+  {"status": 400}
+]

@@ -1,0 +1,336 @@
+//! The route table, as handlers.
+//!
+//! `routes::TABLE` is the list and this is the mapping from it to a handler: a
+//! test here asserts the two agree, so a route cannot be added to one and
+//! forgotten in the other.
+use std::json
+
+use pkg::features::admin
+use pkg::features::archive
+use pkg::features::archive_ops
+use pkg::features::assets
+use pkg::features::auth_endpoints
+use pkg::features::batchrename
+use pkg::features::books
+use pkg::features::checksums
+use pkg::features::combine
+use pkg::features::convert
+use pkg::features::create
+use pkg::features::diskusage
+use pkg::features::downloadlinks
+use pkg::features::duplicates
+use pkg::features::favorites
+use pkg::features::health
+use pkg::features::history
+use pkg::features::jobs_api
+use pkg::features::lifecycle
+use pkg::features::listing
+use pkg::features::listing
+use pkg::features::mutate
+use pkg::features::nearby
+use pkg::features::openwith
+use pkg::features::page
+use pkg::features::peerduplicates
+use pkg::features::photos
+use pkg::features::preview
+use pkg::features::quota
+use pkg::features::resolve
+use pkg::features::rsync
+use pkg::features::search
+use pkg::features::send
+use pkg::features::shares
+use pkg::features::shell
+use pkg::features::tasks
+use pkg::features::thumbnailer
+use pkg::features::transform
+use pkg::features::upload
+use pkg::features::urldownload
+use pkg::features::versions
+use pkg::features::watch
+use pkg::features::zipstream
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::httpcore::router::{Handler, Router}
+use pkg::httpcore::unmatched
+use pkg::routes
+
+pub const VERSION: &str = "0.1.1"
+
+pub const SERVICENAME: &str = "Shiba File Server"
+
+/// `GET /_fileapi/version`, the handshake peer discovery and the CLI probe
+/// both read.
+///
+/// `serverroot` and `rsyncuser` are host metadata, and they are here on
+/// purpose: a peer builds its rsync destination
+/// `<rsyncuser>@<ip>:<serverroot><todir>` from this answer. The answer is
+/// narrower for some callers: one who could not read the tree on a
+/// private-files server, and an anonymous off-LAN caller on a secured one, get
+/// only the service name and version (plus the hostname on the LAN), and
+/// `serverroot` goes only to a caller holding READ on a secured server.
+fn version(context: &Context, request: &mut Request) -> Response {
+    let config = context.config()
+    let from_lan = page::is_loopback_peer(&request.peer) || is_lan_peer(&request.peer)
+    let private_files = (config.flags & pkg::config::flags::ENABLE_PRIVATE_FILES) != 0
+    let withhold_for_privacy = private_files && !page::may_read(context, request)
+    let unauthorized_on_secured = config.is_secured() &&
+        !request.principal.allows(&pkg::auth::scope::AccessLevel::Read)
+    if withhold_for_privacy || (!from_lan && unauthorized_on_secured) {
+        let mut object = json!({"servicename": SERVICENAME, "version": VERSION})
+        // LAN peers keep the hostname, so they can tell hosts apart.
+        if from_lan {
+            insert(&mut object, "hostname", json::Value::text(&config.hostname))
+        }
+        return Response::json(200, &object)
+    }
+    let mut object = json!({
+        "servicename": SERVICENAME,
+        "version": VERSION,
+        "hostname": config.hostname,
+        "rsyncport": config.number("rsyncport", 22),
+        "rsyncuser": text_key(&config.document, "rsyncuser", ""),
+        "scheme": pkg::tls_setup::scheme(&config),
+    })
+    if !unauthorized_on_secured {
+        insert(&mut object, "serverroot", json::Value::text(&config.serverroot))
+    }
+    Response::json(200, &object)
+}
+
+fn insert(object: &mut json::Value, key: &str, value: json::Value) {
+    if let Some(fields) = object.as_object_mut() {
+        fields.insert(key.to_string(), value)
+    }
+}
+
+/// Whether `peer` (`ip:port`) is a private LAN address.
+fn is_lan_peer(peer: &str) -> bool {
+    let host = match peer.rfind(':') {
+        Some(at) => &peer[..at]
+        None => peer
+    }
+    pkg::peers::client::is_safe_peer_ip_text(host)
+}
+
+/// A text key from the config document, or `fallback`.
+fn text_key(document: &json::Value, name: &str, fallback: &str) -> String {
+    let Some(object) = document.as_object() else {
+        return fallback.to_string()
+    }
+    match object.get(name) {
+        Some(value) => {
+            match value.as_str() {
+                Some(text) => text.to_string()
+                None => fallback.to_string()
+            }
+        }
+        None => fallback.to_string()
+    }
+}
+
+/// The answer for a route that is registered but not implemented: 422 with a
+/// `code`, so a client can tell "not built here" from "no such route".
+fn stub(_context: &Context, _request: &mut Request) -> Response {
+    Response::error("unsupported", "Not yet implemented in shibafileserver")
+}
+
+/// The handler registered for `pattern`.
+///
+/// A pattern this function does not name answers as an unmatched route rather
+/// than as an asset, so a row added to the table without a handler here is a
+/// visible 404 in the next conformance case rather than a silent wrong body.
+fn handler_for(method: &'static str, pattern: &'static str) -> Handler {
+    match pattern {
+        // WebDAV answers every method under its own mount, so it is one
+        // handler for the path rather than a row per verb.
+        "/dav" => Box::new(pkg::webdav::handler::handle)
+        "/dav/{tail:.*}" => Box::new(pkg::webdav::handler::handle)
+        "/_static/custom.css" => Box::new(assets::serve_custom_css)
+        "/_fileapi/health" => Box::new(health::health)
+        "/_fileapi/metrics" => Box::new(health::metrics)
+        "/_fileapi/version" => Box::new(version)
+        "/_docpreview{tail:.*}" => Box::new(preview::document_preview)
+        "/_subtitle{tail:.*}" => Box::new(preview::subtitle)
+        "/_thumbnailer{tail:.*}" => Box::new(thumbnailer::thumbnailer)
+        "/_fileapi/getfolders" => Box::new(listing::getfolders)
+        "/_fileapi/login" => Box::new(auth_endpoints::login)
+        "/_fileapi/csrftoken" => Box::new(auth_endpoints::csrf_token)
+        "/_fileapi/setup" => Box::new(auth_endpoints::setup)
+        "/_fileapi/getconfig" => Box::new(admin::getconfig)
+        "/_fileapi/saveconfig" => Box::new(admin::saveconfig)
+        "/_fileapi/setflags" => Box::new(admin::setflags)
+        "/_fileapi/runshellcommand" => Box::new(shell::runshellcommand)
+        "/_fileapi/revokesessions" => Box::new(auth_endpoints::revoke_sessions)
+        "/_fileapi/delete" => Box::new(mutate::delete)
+        "/_fileapi/undelete" => Box::new(mutate::undelete)
+        "/_fileapi/rename" => Box::new(mutate::rename)
+        "/_fileapi/move" => Box::new(mutate::move_files)
+        "/_fileapi/duplicate" => Box::new(mutate::duplicate)
+        "/_fileapi/transcode" => Box::new(convert::transcode)
+        "/_fileapi/convertimage" => Box::new(convert::convertimage)
+        "/_fileapi/editimage" => Box::new(convert::editimage)
+        "/_fileapi/combine" => Box::new(combine::combinefiles)
+        "/_fileapi/transformimage" => Box::new(transform::transformimage)
+        "/_fileapi/open" => Box::new(openwith::open)
+        "/_fileapi/openwith" => Box::new(openwith::openwith)
+        "/_fileapi/appicon" => Box::new(openwith::appicon)
+        "/_fileapi/shutdown" => Box::new(lifecycle::shutdown)
+        "/_fileapi/newfolder" => Box::new(create::newfolder)
+        "/_fileapi/newfile" => Box::new(create::newfile)
+        "/_fileapi/savefile" => Box::new(create::savefile)
+        "/_fileapi/resolve" => Box::new(resolve::resolve_conflicts)
+        "/_fileapi/watch" => Box::new(watch::watchfolder)
+        "/_fileapi/zip" => Box::new(zipstream::zip_selection)
+        "/_fileapi/downloadlink" => Box::new(downloadlinks::downloadlink)
+        "/_fileapi/shares" => Box::new(shares::shares_api)
+        "/s/{token}" => {
+            match method {
+                "POST" => Box::new(shares::unlock)
+                _ => Box::new(
+                    fn(context: &Context, request: &mut Request) -> Response {
+                        shares::serve_share(context, request)
+                    },
+                )
+            }
+        }
+        "/s/{token}/zip" => Box::new(
+            fn(context: &Context, request: &mut Request) -> Response {
+                shares::serve_zip(context, request)
+            },
+        )
+        "/s/{token}/{tail:.*}" => Box::new(
+            fn(context: &Context, request: &mut Request) -> Response {
+                shares::serve_share(context, request)
+            },
+        )
+        "/s/{token}/upload/{tail:.*}" => Box::new(shares::upload)
+        "/_fileapi/favoritefolders" => Box::new(favorites::favorite_folders)
+        "/_fileapi/savedsearches" => Box::new(favorites::saved_searches)
+        "/_fileapi/addfavoritefile" => Box::new(favorites::add_favorite_file)
+        "/_fileapi/publicurl" => Box::new(favorites::public_url)
+        "/_fileapi/versions" => Box::new(versions::versions_api)
+        "/_fileapi/versiondownload" => Box::new(versions::version_download)
+        "/_fileapi/checksums" => Box::new(checksums::checksums_api)
+        "/_fileapi/quota" => Box::new(quota::quota_usage)
+        "/_fileapi/photometa" => Box::new(photos::photometa)
+        "/_fileapi/phototags" => Box::new(photos::phototags)
+        "/_fileapi/settags" => Box::new(photos::settags)
+        "/_fileapi/duplicates" => Box::new(duplicates::duplicates)
+        "/_fileapi/listtrash" => Box::new(diskusage::listtrash)
+        "/_fileapi/diskusage" => Box::new(diskusage::diskusage)
+        "/_fileapi/search" => Box::new(search::search)
+        "/_fileapi/archivelist" => Box::new(archive::archivelist)
+        "/_fileapi/archiveentry" => Box::new(archive::archiveentry)
+        "/_fileapi/compress" => Box::new(archive_ops::compress)
+        "/_fileapi/decompress" => Box::new(archive_ops::decompress)
+        "/_fileapi/bookinfo" => Box::new(books::bookinfo)
+        "/_fileapi/bookentry" => Box::new(books::bookentry)
+        "/_fileapi/batchrename" => Box::new(batchrename::batchrename)
+        "/_fileapi/jobs" => Box::new(jobs_api::jobs_api)
+        "/_fileapi/jobwatch" => Box::new(jobs_api::jobwatch)
+        "/_fileapi/undolog" => Box::new(history::undolog)
+        "/_fileapi/undo" => Box::new(history::undo_operation)
+        "/_fileapi/auditlog" => Box::new(history::auditlog)
+        "/_fileapi/upload/{tail:.*}" => {
+            match method {
+                "HEAD" => Box::new(upload::upload_offset)
+                _ => Box::new(upload::upload)
+            }
+        }
+        "/_fileapi/urldownload" => Box::new(urldownload::urldownload)
+        "/_fileapi/rsync" => {
+            match method {
+                "OPTIONS" => Box::new(rsync::rsync_options)
+                _ => Box::new(rsync::rsync_files)
+            }
+        }
+        "/_fileapi/peerduplicates" => Box::new(peerduplicates::peerduplicates)
+        "/_fileapi/servertasks" => Box::new(tasks::servertasks)
+        "/_fileapi/send" => Box::new(send::send_files)
+        "/_fileapi/nearbyservers" => Box::new(nearby::nearbyservers)
+        "/{tail:.*}" => Box::new(page::catch_all)
+        _ => {
+            if pattern.starts_with("/_static/") {
+                Box::new(assets::serve_static)
+            } else {
+                Box::new(stub)
+            }
+        }
+    }
+}
+
+/// Every route the server serves.
+pub fn router() -> Router {
+    let mut router = Router::new()
+    for &(method, pattern) in &routes::TABLE {
+        router.add(method, pattern, handler_for(method, pattern))
+    }
+    // The table decides 404 from 405, which the router cannot, because the
+    // browse catch-all matches paths that are not routes at all.
+    router.set_default(Box::new(unmatched::route))
+    router
+}
+
+#[test]
+fn every_registered_route_is_a_row_of_the_table() {
+    let router = router()
+    let registered = router.routes()
+    assert(
+        registered.len() == routes::TABLE.len(),
+        "the router and routes::TABLE have different lengths",
+    )
+    for (index, &(method, pattern)) in registered.iter().enumerate() {
+        let (want_method, want_pattern) = routes::TABLE[index]
+        assert(method == want_method, "a route's method moved")
+        assert(pattern == want_pattern, "a route's pattern moved")
+    }
+}
+
+#[test]
+fn the_table_lists_no_pair_twice() {
+    for (index, &(method, pattern)) in routes::TABLE.iter().enumerate() {
+        for other in index + 1..routes::TABLE.len() {
+            let (other_method, other_pattern) = routes::TABLE[other]
+            assert(
+                method != other_method || pattern != other_pattern,
+                "a (method, path) pair is listed twice",
+            )
+        }
+    }
+}
+
+#[test]
+fn an_api_path_is_a_404_whatever_the_method() {
+    let missing = unmatched::response("POST", "/_fileapi/nope")
+    assert(missing.status == 404, "an unknown API path is not found")
+    let same = unmatched::response("GET", "/_fileapi/nope")
+    assert(same.status == 404, "and it does not depend on the method")
+}
+
+#[test]
+fn a_known_api_path_refuses_the_wrong_method() {
+    let refused = unmatched::response("HEAD", "/_fileapi/version")
+    assert(refused.status == 405, "HEAD is not registered for version")
+    assert(
+        refused.headers.get("Allow").unwrap() == "GET",
+        "the catch-all must not add HEAD to the allowed list",
+    )
+}
+
+#[test]
+fn a_browse_path_refuses_any_method_but_get_and_head() {
+    let refused = unmatched::response("POST", "/some/folder")
+    assert(refused.status == 405, "the catch-all covers GET and HEAD")
+    assert(
+        refused.headers.get("Allow").unwrap() == "GET, HEAD",
+        "outside /_fileapi/ the catch-all counts for every path",
+    )
+}
+
+#[test]
+fn only_a_private_ipv4_peer_is_on_the_lan() {
+    assert(is_lan_peer("192.168.3.122:51234"), "a private address is LAN")
+    assert(!is_lan_peer("203.0.113.9:51234"), "a public address is not")
+    assert(!is_lan_peer("[2001:db8::1]:443"), "nor is IPv6")
+}

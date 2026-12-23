@@ -1,0 +1,22 @@
+//! Base32, RFC 4648 §6, from `std::encoding`. TOTP secrets are base32.
+/// `bytes` as padded base32.
+pub fn encode(bytes: &[u8]) -> String {
+    std::encoding::base32::encode(bytes)
+}
+
+/// Read base32 of either case; padding is optional.
+pub fn decode(text: &str) -> Result<Vec<u8>, std::encoding::DecodeError> {
+    std::encoding::base32::decode(text)
+}
+
+/// Read a secret as an operator pastes it: authenticator apps show it in
+/// groups of four with spaces between them.
+pub fn decode_secret(text: &str) -> Result<Vec<u8>, std::encoding::DecodeError> {
+    let mut cleaned = String::with_capacity(text.len())
+    for character in text.chars() {
+        if character != ' ' && character != '-' {
+            cleaned.push(character)
+        }
+    }
+    std::encoding::base32::decode(&cleaned)
+}

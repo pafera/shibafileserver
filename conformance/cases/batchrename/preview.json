@@ -1,0 +1,139 @@
+{
+  "fixture": "rename",
+  "config": {"writepassword": "w"},
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/batchrename",
+      "json": {
+        "folder": "/",
+        "files": ["a.txt", "b.txt", "c.txt"],
+        "mode": "template",
+        "replace": "{name}-{n}",
+        "padding": 2,
+        "preview": 1
+      },
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/batchrename",
+      "json": {
+        "folder": "/",
+        "files": ["a.txt", "b.txt", "c.txt"],
+        "mode": "replace",
+        "find": ".txt",
+        "replace": ".md",
+        "preview": 1
+      },
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/batchrename",
+      "json": {
+        "folder": "/",
+        "files": ["a.txt", "b.txt"],
+        "mode": "regex",
+        "find": "([a-z])\\.txt",
+        "replace": "$1.dat",
+        "preview": 1
+      },
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/batchrename",
+      "json": {
+        "folder": "/",
+        "files": ["a.txt", "b.txt", "c.txt"],
+        "mode": "template",
+        "replace": "{n}",
+        "start": 5,
+        "preview": 1
+      },
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/batchrename",
+      "json": {
+        "folder": "/",
+        "files": ["a.txt", "b.txt"],
+        "mode": "template",
+        "replace": "same",
+        "preview": 1
+      },
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/batchrename",
+      "json": {
+        "folder": "/",
+        "files": ["a.txt"],
+        "mode": "template",
+        "replace": "b",
+        "preview": 1
+      },
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/batchrename",
+      "json": {
+        "folder": "/",
+        "files": ["a.txt"],
+        "mode": "replace",
+        "find": "a",
+        "replace": "",
+        "preview": 1
+      },
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/batchrename",
+      "json": {
+        "folder": "/",
+        "files": ["a.txt", "a.txt"],
+        "mode": "replace",
+        "find": "a",
+        "replace": "z",
+        "preview": 1
+      },
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/batchrename",
+      "json": {
+        "folder": "/",
+        "files": ["a.txt", "b.txt"],
+        "mode": "template",
+        "replace": "{name}",
+        "scope": "extension",
+        "preview": 1
+      },
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/batchrename",
+      "json": {
+        "folder": "/",
+        "files": ["a.txt", "b.txt", "c.txt"],
+        "mode": "template",
+        "replace": "{name}-{n}",
+        "padding": 2,
+        "start": 5
+      },
+      "compare": ["status"]
+    },
+    {"fs": "/", "compare": ["listing"]},
+    {"fs": "/a-05.txt", "compare": ["content"]},
+    {"fs": "/b-06.txt", "compare": ["content"]},
+    {"fs": "/c-07.txt", "compare": ["content"]}
+  ]
+}

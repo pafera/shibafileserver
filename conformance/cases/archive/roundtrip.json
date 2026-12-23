@@ -1,0 +1,50 @@
+{
+  "fixture": "archive",
+  "config": {"writepassword": "w"},
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/compress",
+      "json": {"folder": "/", "archivefile": "out.zip", "files": ["/a.txt"]},
+      "compare": ["status"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/archivelist",
+      "json": {"filepath": "/out.zip"},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/newfolder",
+      "json": {"foldername": "/unz"},
+      "compare": ["status"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/decompress",
+      "json": {"folder": "/unz", "archivefiles": ["/out.zip"]},
+      "compare": ["status"]
+    },
+    {"fs": "/unz/out/a.txt", "compare": ["exists", "content"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/decompress",
+      "json": {"folder": "/", "archivefiles": ["/bundle.tar.gz"]},
+      "compare": ["status"]
+    },
+    {"fs": "/bundle", "compare": ["listing"]},
+    {"fs": "/bundle/a.txt", "compare": ["content"]},
+    {"fs": "/bundle/dir/b.txt", "compare": ["content"]},
+    {"fs": "/bundle/pic.png", "compare": ["content"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/decompress",
+      "json": {"folder": "/", "archivefiles": ["/evil.zip"]},
+      "compare": ["status"]
+    },
+    {"fs": "/evil", "compare": ["exists"]},
+    {"fs": "/ok.txt", "compare": ["exists"]}
+  ]
+}

@@ -1,0 +1,778 @@
+//! `POST /_fileapi/compress` and `POST /_fileapi/decompress`.
+//!
+//! Archives are packed and unpacked in process with the `flate` package. No
+//! `zip`, `tar` or `unzip` is run.
+use std::fs::File
+use std::io::Write
+use std::json
+use std::path::Path
+
+use pkg::compress::archive
+use pkg::compress::zipwrite
+use pkg::config::paths
+use pkg::features::page
+use pkg::fsops::names
+use pkg::fsops::naming
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::fsops::upload
+use pkg::httpcore::app::Context
+use pkg::httpcore::ndjson
+use pkg::httpcore::ndjson::Emitter
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::sys::fs
+use pkg::util::error::SfsError
+use pkg::util::percent
+
+/// What an extracted file and directory are created with.
+const FILE_MODE: u32 = 420
+
+const DIR_MODE: u32 = 493
+
+const STAGING_MODE: u32 = 448
+
+/// `DEFAULT_MAX_EXTRACT_BYTES`: what a server that sets no cap allows.
+const DEFAULT_MAX_EXTRACT_BYTES: i64 = 10737418240
+
+/// The compression level a new tar.gz uses.
+const LEVEL: u8 = 6
+
+/// Every key a compress body may carry.
+const COMPRESS_KEYS: [&'static str; 4] = ["folder", "archivefile", "files", "background"]
+
+/// Every key a decompress body may carry.
+const DECOMPRESS_KEYS: [&'static str; 4] = ["folder", "archivefile", "archivefiles", "background"]
+
+/// `POST /_fileapi/compress`.
+pub fn compress(context: &Context, request: &mut Request) -> Response {
+    let body = json_body(request, &COMPRESS_KEYS).map_err(
+        fn(why) { ndjson::stream_refusal(context, &why.message) },
+    )?
+    let folder = text_field(&body, "folder")
+    let archivefile = safe_archive_name(&text_field(&body, "archivefile"))
+    let files = string_list(&body, "files")
+    let background = int_field(&body, "background")
+    if folder.is_empty() || files.is_empty() || archivefile.is_empty() ||
+        has_control(&archivefile) {
+        return ndjson::stream_refusal(context, "Missing params")
+    }
+    let Some(kind) = archive::format_of(&archivefile) else {
+        return ndjson::stream_refusal(context, "Only .zip and .tar.gz archives are supported.")
+    }
+    let serverroot = page::served_root(context, request)
+    let flags = context.config().flags
+    let audience = request.principal.audience()
+    let jobscope = serverroot.clone()
+    let title = format("Compressing {} items", files.len())
+    let work = Box::new(
+        move fn(emitter: Emitter) {
+            let code = compress_one(
+                &emitter,
+                &serverroot,
+                flags,
+                audience,
+                &folder,
+                &archivefile,
+                &kind,
+                &files,
+            )
+            emitter.done(code as i64)
+        },
+    )
+    if background != 0 {
+        return ndjson::job_response(context, "compress", &title, Vec::new(), &jobscope, work)
+    }
+    ndjson::streaming_response(context, work)
+}
+
+/// `POST /_fileapi/decompress`.
+pub fn decompress(context: &Context, request: &mut Request) -> Response {
+    let body = json_body(request, &DECOMPRESS_KEYS).map_err(
+        fn(why) { ndjson::stream_refusal(context, &why.message) },
+    )?
+    let folder = text_field(&body, "folder")
+    let mut archives = string_list(&body, "archivefiles")
+    if archives.is_empty() {
+        let single = text_field(&body, "archivefile")
+        if !single.is_empty() {
+            archives.push(single)
+        }
+    }
+    let background = int_field(&body, "background")
+    if folder.is_empty() || archives.is_empty() {
+        return ndjson::stream_refusal(context, "Missing params")
+    }
+    let config = context.config()
+    let serverroot = page::served_root(context, request)
+    let flags = config.flags
+    let audience = request.principal.audience()
+    let maxbytes = config.number("maxextractbytes", DEFAULT_MAX_EXTRACT_BYTES)
+    let disallowed = string_list(&config.document, "disallowuploadtypes")
+    let jobscope = serverroot.clone()
+    let title = if archives.len() == 1 {
+        format("Extracting {}", archives[0])
+    } else {
+        format("Extracting {} archives", archives.len())
+    }
+    let work = Box::new(
+        move fn(emitter: Emitter) {
+            let mut codes: Vec<i32> = Vec::new()
+            for (index, archive) in archives.iter().enumerate() {
+                if emitter.is_closed() {
+                    emitter.info("⛔ Cancelled — remaining archives skipped")
+                    emitter.done(-2)
+                    return
+                }
+                let raw = archive.clone()
+                emitter.file_start(index, &raw)
+                let code = extract_one(
+                    &emitter,
+                    &serverroot,
+                    flags,
+                    audience,
+                    &folder,
+                    &raw,
+                    maxbytes,
+                    &disallowed,
+                )
+                emitter.file_done(index, &raw, code as i64)
+                codes.push(code)
+            }
+            emitter.done(multi_item_exit_code(&codes) as i64)
+        },
+    )
+    if background != 0 {
+        return ndjson::job_response(context, "decompress", &title, Vec::new(), &jobscope, work)
+    }
+    ndjson::streaming_response(context, work)
+}
+
+/// The exit code of a run over several archives: one code verbatim, all zero as
+/// zero, anything else as "some failed".
+fn multi_item_exit_code(codes: &[i32]) -> i32 {
+    if codes.is_empty() {
+        return -1
+    }
+    if codes.len() == 1 {
+        return codes[0]
+    }
+    for &code in codes {
+        if code != 0 {
+            return 1
+        }
+    }
+    0
+}
+
+/// Packs the selection into one archive, answering its exit code.
+fn compress_one(
+    emitter: &Emitter,
+    serverroot: &str,
+    flags: i64,
+    audience: Audience,
+    rawfolder: &str,
+    archivefile: &str,
+    kind: &archive::Format,
+    files: &[String],
+) -> i32 {
+    let Ok(folder) = percent::decode(rawfolder) else {
+        emitter.err(&format("Invalid path encoding for {rawfolder}"))
+        return -1
+    }
+    let trimmed = folder.trim_end_matches('/').to_string()
+    let folderpath = match resolve::for_write(serverroot, &trimmed, flags, audience) {
+        Ok(found) => found
+        Err(why) => {
+            emitter.err(&format("Could not write to {trimmed}: {}", why.message))
+            return -1
+        }
+    }
+    let relative = if trimmed.is_empty() {
+        archivefile.to_string()
+    } else {
+        format("{trimmed}/{archivefile}")
+    }
+    let target = match resolve::new_for_write(serverroot, &relative, audience) {
+        Ok(found) => found
+        Err(why) => {
+            emitter.err(&format("Could not write to {trimmed}: {}", why.message))
+            return -1
+        }
+    }
+    let sources = collect_sources(serverroot, &trimmed, files, flags, audience)
+    if sources.is_empty() {
+        emitter.err("Nothing to compress.")
+        return -1
+    }
+    if !matches_zip(kind) {
+        for source in &sources {
+            let entry = source.entry.as_str()
+            if entry.contains('*') || entry.contains('?') {
+                emitter.err(
+                    &format(
+                        "{entry}: names containing * or ? cannot be passed to this archiver; use .zip or .tar.gz",
+                    ),
+                )
+                return -1
+            }
+        }
+    }
+    let staging = naming::temp_sibling(&target, "compress")
+    let packed = if matches_zip(kind) {
+        write_zip(&sources, &staging)
+    } else {
+        write_tar_gz(&sources, &staging)
+    }
+    let packed = match packed {
+        Ok(found) => found
+        Err(why) => {
+            let _ = fs::unlink(&staging)
+            emitter.err(&format("Could not write {archivefile}: {why}"))
+            return -1
+        }
+    }
+    if let Err(why) = upload::publish_replacing(&staging, &target, serverroot) {
+        let _ = fs::unlink(&staging)
+        emitter.err(&why.message)
+        return -1
+    }
+    emitter.info(&format("✅ Compressed {packed} file(s)"))
+    0
+}
+
+/// Whether `kind` is the ZIP writer's.
+fn matches_zip(kind: &archive::Format) -> bool {
+    match kind {
+        archive::Format::Zip => true
+        _ => false
+    }
+}
+
+/// The archive's sources, with each entry named relative to the folder.
+///
+/// A selection entry names a root-relative path, and `folder` is an independent
+/// field, so an entry outside the folder is dropped rather than packed under a
+/// name the client did not choose.
+fn collect_sources(
+    serverroot: &str,
+    folder: &str,
+    files: &[String],
+    flags: i64,
+    audience: Audience,
+) -> Vec<zipwrite::Source> {
+    let mut sources: Vec<zipwrite::Source> = Vec::new()
+    for raw in files {
+        let Ok(decoded) = percent::decode(raw) else {
+            continue
+        }
+        let relative = if folder.is_empty() {
+            decoded.trim_start_matches('/').to_string()
+        } else {
+            let Some(rest) = decoded.strip_prefix(folder) else {
+                continue
+            }
+            let Some(inner) = rest.strip_prefix('/') else {
+                continue
+            }
+            inner.to_string()
+        }
+        if relative.is_empty() {
+            continue
+        }
+        let combined = if folder.is_empty() {
+            relative.clone()
+        } else {
+            format("{folder}/{relative}")
+        }
+        let Some(disk) = resolve::read_with_flags(serverroot, &combined, flags, audience) else {
+            continue
+        }
+        sources.push(
+            zipwrite::Source {
+                disk,
+                entry: relative,
+            },
+        )
+    }
+    sources
+}
+
+/// A sink that writes archive bytes to a file.
+struct FileSink { file: File }
+
+impl zipwrite::ChunkSink for FileSink {
+    fn push(&mut self, bytes: &[u8]) -> bool {
+        match self.file.write_all(bytes) {
+            Ok(_) => true
+            Err(_) => false
+        }
+    }
+}
+
+/// Writes `sources` as a ZIP at `path`.
+fn write_zip(sources: &[zipwrite::Source], path: &str) -> Result<usize, String> {
+    let file = fs::create_new(path, FILE_MODE).map_err(fn(why) { why.to_string() })?
+    let mut sink = FileSink { file }
+    if !zipwrite::write_archive(sources, &mut sink) {
+        return Err("could not write the archive")
+    }
+    Ok(sources.len())
+}
+
+/// Writes `sources` as a tar.gz at `path`, answering how many entries landed.
+fn write_tar_gz(sources: &[zipwrite::Source], path: &str) -> Result<usize, String> {
+    let mut builder = flate::tar::Builder::new()
+    let mut count = 0
+    for source in sources {
+        count += append_tree(&mut builder, &source.disk, &source.entry)
+    }
+    let tar = builder.finish()
+    let gz = flate::gzip::compress(tar.as_slice(), LEVEL)
+    match fs::write_file(path, gz.as_slice(), FILE_MODE) {
+        Ok(_) => Ok(count)
+        Err(why) => Err(why.to_string())
+    }
+}
+
+/// Appends `disk` under `entry`, recursing into directories.
+fn append_tree(builder: &mut flate::tar::Builder, disk: &str, entry: &str) -> usize {
+    let Ok(meta) = fs::lstat(disk) else {
+        return 0
+    }
+    let mtime = fs::mtime_secs(&meta)
+    if meta.is_dir() {
+        builder.append_dir(entry, DIR_MODE, u64::saturating_from(mtime))
+        let Ok(found) = fs::read_dir(disk) else {
+            return 1
+        }
+        let mut count = 1
+        for item in &found {
+            let Ok(name) = String::from_utf8(item.name.clone()) else {
+                continue
+            }
+            count += append_tree(builder, &format("{disk}/{name}"), &format("{entry}/{name}"))
+        }
+        return count
+    }
+    if meta.is_symlink() {
+        return match fs::read_link(disk) {
+            Ok(target) => {
+                builder.append_symlink(entry, target.as_str(), u64::saturating_from(mtime))
+                1
+            }
+            Err(_) => 0
+        }
+    }
+    let Ok(data) = fs::read_file(disk) else {
+        return 0
+    }
+    builder.append_file(entry, data.as_slice(), FILE_MODE, u64::saturating_from(mtime))
+    1
+}
+
+/// Extracts one archive into `folder/<stem>`, answering its exit code.
+fn extract_one(
+    emitter: &Emitter,
+    serverroot: &str,
+    flags: i64,
+    audience: Audience,
+    rawfolder: &str,
+    rawarchive: &str,
+    maxbytes: i64,
+    disallowed: &[String],
+) -> i32 {
+    let Ok(folder) = percent::decode(rawfolder) else {
+        emitter.err(&format("Invalid path encoding for {rawfolder}"))
+        return -1
+    }
+    let Ok(archivepath) = percent::decode(rawarchive) else {
+        emitter.err(&format("Invalid path encoding for {rawarchive}"))
+        return -1
+    }
+    let Some(fullpath) = resolve::read_with_flags(
+        serverroot,
+        &archivepath,
+        flags,
+        Audience::Served,
+    ) else {
+        emitter.err(&format("Could not find {rawarchive}"))
+        return -1
+    }
+    let Some(kind) = archive::format_of(&fullpath) else {
+        emitter.err("Only .zip, .tar, .tar.gz and .tgz archives are supported.")
+        return -1
+    }
+    if File::open(fullpath.as_str()).is_err() {
+        emitter.err(&format("Could not read {rawarchive}"))
+        return -1
+    }
+    emitter.info("🔍 Checking archive contents…")
+    let reader = match archive::Reader::open_path(&kind, &fullpath) {
+        Ok(found) => found
+        Err(why) => {
+            emitter.err(&why.message)
+            return -1
+        }
+    }
+    if let Some(problem) = archive::inspect(&reader) {
+        emitter.err(&problem)
+        return -1
+    }
+    emitter.info(&format("✓ {} entries checked, all paths safe", reader.len()))
+    let name = naming::file_name_of(&archivepath)
+    let mut stem = archive_stem(&name)
+    if !single_component(&stem) || names::is_reserved_name(&stem) {
+        stem = "extracted"
+    }
+    let mut declared: u64 = 0
+    let mut index = 0
+    while index < reader.len() {
+        let entry = reader.entry(index)
+        index += 1
+        if archive::is_regular(&entry.kind) {
+            declared += entry.size
+        }
+    }
+    if maxbytes > 0 && declared > u64::saturating_from(maxbytes) {
+        emitter.err(
+            &format(
+                "Aborted: the archive declares {declared} bytes, more than this server extracts at once",
+            ),
+        )
+        return -5
+    }
+    let trimmed = folder.trim_end_matches('/').to_string()
+    let relative = if trimmed.is_empty() {
+        stem.clone()
+    } else {
+        format("{trimmed}/{stem}")
+    }
+    let Ok(destination) = resolve::new_for_write(serverroot, &relative, audience) else {
+        emitter.err("Could not verify the extraction destination.")
+        return -1
+    }
+    let existing = fs::lstat(&destination)
+    if let Ok(meta) = &existing {
+        if !meta.is_dir() {
+            emitter.err(&format("Cannot extract into {stem}/: a file or link of that name exists."))
+            return -1
+        }
+        if holds_policy(&destination) {
+            emitter.err(
+                &format(
+                    "Cannot extract into {stem}/: it contains .shibapolicy rules. Extract somewhere else.",
+                ),
+            )
+            return -1
+        }
+    }
+    let parent = match Path::new(&destination).parent() {
+        Some(found) => found.as_str().to_string()
+        None => serverroot.to_string()
+    }
+    let staging = naming::temp_sibling(&destination, "extract")
+    if let Err(why) = fs::mkdir(&staging, STAGING_MODE) {
+        emitter.err(&format("Could not create a staging folder: {}", why.message()))
+        return -1
+    }
+    let Ok(written) = write_entries(emitter, &reader, &staging, disallowed) else {
+        let _ = fs::remove_tree(&staging)
+        emitter.err("Nothing was extracted: the partial output was discarded.")
+        return -1
+    }
+    let published = match existing {
+        Ok(_) => publish_tree(emitter, &staging, &destination, serverroot)
+        Err(_) => {
+            match fs::rename(&staging, &destination) {
+                Ok(_) => Ok(())
+                Err(why) => Err(why.message())
+            }
+        }
+    }
+    if let Err(why) = published {
+        let _ = fs::remove_tree(&staging)
+        emitter.err(&format("Could not move the extracted files into {stem}/: {why}"))
+        return -1
+    }
+    let _ = fs::remove_tree(&staging)
+    let _ = parent
+    emitter.info(&format("✅ Extracted {written} file(s)"))
+    0
+}
+
+/// Writes every entry of `reader` under `staging`, answering how many landed.
+fn write_entries(
+    emitter: &Emitter,
+    reader: &archive::Reader,
+    staging: &str,
+    disallowed: &[String],
+) -> Result<usize, String> {
+    let mut written = 0
+    let mut skipped = 0
+    let mut index = 0
+    while index < reader.len() {
+        let entry = reader.entry(index)
+        let at = index
+        index += 1
+        let trimmed = entry.name.trim_end_matches('/').to_string()
+        if trimmed.is_empty() || reserved_component(&trimmed) {
+            skipped += 1
+            continue
+        }
+        let leaf = naming::file_name_of(&trimmed)
+        if let Some(_) = names::disallowed_type_error(&leaf, disallowed) {
+            skipped += 1
+            continue
+        }
+        let target = format("{staging}/{trimmed}")
+        if entry.dir {
+            if let Err(why) = fs::mkdir_all(&target) {
+                return Err(why.message())
+            }
+            written += 1
+            continue
+        }
+        if let Some(parent) = Path::new(&target).parent() {
+            let _ = fs::mkdir_all(parent.as_str())
+        }
+        // Straight from the archive to the file: an entry is never held
+        // whole, and one that inflates past its declared size is refused.
+        let mut file = fs::create_truncated(&target, FILE_MODE).map_err(fn(why) { why.message() })?
+        if let Err(why) = reader.extract(at, entry.size, &mut file) {
+            emitter.err(&format("Could not read {trimmed}: {why}"))
+            return Err(why)
+        }
+        if let Err(why) = file.sync_all() {
+            return Err(why.message())
+        }
+        written += 1
+    }
+    if skipped > 0 {
+        let word = if skipped == 1 {
+            "entry"
+        } else {
+            "entries"
+        }
+        emitter.info(
+            &format(
+                "Skipped {skipped} {word} this server will not keep (a reserved name, or a refused file type)",
+            ),
+        )
+    }
+    Ok(written)
+}
+
+/// Merges `staging` into `dest`, trashing whatever it displaces.
+fn publish_tree(emitter: &Emitter, staging: &str, dest: &str, root: &str) -> Result<(), String> {
+    let found = fs::read_dir(staging).map_err(fn(why) { why.message() })?
+    for item in &found {
+        let Ok(name) = String::from_utf8(item.name.clone()) else {
+            continue
+        }
+        let staged = format("{staging}/{name}")
+        let target = format("{dest}/{name}")
+        let mut merged = false
+        if let Ok(meta) = fs::lstat(&target) {
+            let staged_meta = fs::lstat(&staged)
+            let both_dirs = match &staged_meta {
+                Ok(stagedmeta) => meta.is_dir() && stagedmeta.is_dir()
+                Err(_) => false
+            }
+            if both_dirs {
+                publish_tree(emitter, &staged, &target, root)?
+                let _ = fs::rmdir(&staged)
+                merged = true
+            } else {
+                if let Err(why) = upload::soft_delete_for_overwrite(&target, root) {
+                    return Err(why.message())
+                }
+            }
+        }
+        if merged {
+            continue
+        }
+        if let Err(why) = fs::rename_noreplace(&staged, &target) {
+            return Err(why.message())
+        }
+    }
+    Ok(())
+}
+
+/// Whether any component of `name` is a name this server reserves.
+fn reserved_component(name: &str) -> bool {
+    for part in paths::segments(name) {
+        if names::is_reserved_name(&part) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a folder that already exists holds `.shibapolicy` rules anywhere.
+///
+/// Fail closed: an unreadable subtree answers true, because extracting into a
+/// folder whose policy cannot be read would bypass it.
+fn holds_policy(dir: &str) -> bool {
+    let mut pending: Vec<String> = Vec::new()
+    pending.push(dir.to_string())
+    let mut seen = 0
+    while !pending.is_empty() {
+        let Some(current) = pending.pop() else {
+            break
+        }
+        let Ok(found) = fs::read_dir(&current) else {
+            return true
+        }
+        let mut index = 0
+        while index < found.len() {
+            let Ok(name) = String::from_utf8(found[index].name.clone()) else {
+                index += 1
+                continue
+            }
+            index += 1
+            seen += 1
+            if seen > 200000 {
+                return true
+            }
+            if name.to_lowercase() == ".shibapolicy" {
+                return true
+            }
+            if found[index - 1].kind == 2 {
+                pending.push(format("{current}/{name}"))
+            }
+        }
+    }
+    false
+}
+
+/// `name` with a trailing `.tar` removed after its last extension.
+fn archive_stem(name: &str) -> String {
+    let (stem, _ext) = naming::split_extension(name)
+    if stem.to_lowercase().ends_with(".tar") {
+        return String::from(&stem[..stem.len() - 4])
+    }
+    stem
+}
+
+/// Whether `name` is one ordinary path component.
+fn single_component(name: &str) -> bool {
+    if name.is_empty() || name.starts_with('-') || name.contains('/') || name.contains('\\') ||
+        name.contains('\0') {
+        return false
+    }
+    if name == "." || name == ".." {
+        return false
+    }
+    true
+}
+
+/// `requested` reduced to a file name this server may create.
+fn safe_archive_name(requested: &str) -> String {
+    let decoded = percent::decode(requested).unwrap_or_else(fn(_) { requested.to_string() })
+    decoded.replace('/', "")
+}
+
+/// Whether `text` holds a control character.
+fn has_control(text: &str) -> bool {
+    for ch in text.chars() {
+        let code = ch as u32
+        if code < 0x20 || code == 0x7f {
+            return true
+        }
+    }
+    false
+}
+
+/// The JSON body, refusing a key the route does not take.
+fn json_body(request: &mut Request, known: &[&str]) -> Result<json::Value, SfsError> {
+    let body = request.read_json_default()?
+    let Some(object) = body.as_object() else {
+        return Err(
+            SfsError::new("invalid-request", "the request body was empty, too large, or unreadable"),
+        )
+    }
+    for (key, _value) in object.iter() {
+        if key == "csrf_token" {
+            continue
+        }
+        let mut named = false
+        for &item in known {
+            if item == key {
+                named = true
+            }
+        }
+        if !named {
+            return Err(SfsError::new("invalid-request", format("unknown field `{key}`")))
+        }
+    }
+    Ok(body)
+}
+
+/// A string field of `body`, or the empty string when it is absent.
+fn text_field(body: &json::Value, name: &str) -> String {
+    match body.get(name) {
+        Some(found) => {
+            match found.as_str() {
+                Some(text) => text.to_string()
+                None => String::new()
+            }
+        }
+        None => String::new()
+    }
+}
+
+/// An integer field of `body`, or 0.
+fn int_field(body: &json::Value, name: &str) -> i64 {
+    match body.get(name) {
+        Some(found) => {
+            found.as_i64().unwrap_or(0)
+        }
+        None => 0
+    }
+}
+
+/// A list-of-strings field of `body`, skipping entries that are not strings.
+fn string_list(body: &json::Value, name: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    let Some(found) = body.get(name) else {
+        return out
+    }
+    let Some(items) = found.as_array() else {
+        return out
+    }
+    for item in items {
+        if let Some(text) = item.as_str() {
+            if !text.is_empty() {
+                out.push(text.to_string())
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn a_stem_drops_the_tar_of_a_double_extension() {
+    assert(archive_stem("a.tar.gz") == "a", "a.tar.gz extracts into a/")
+    assert(archive_stem("a.tgz") == "a", "a.tgz extracts into a/")
+    assert(archive_stem("photos.zip") == "photos", "a plain extension")
+    assert(archive_stem("archive.tar") == "archive", "a tar")
+}
+
+#[test]
+fn only_one_plain_component_names_a_folder() {
+    assert(single_component("a"), "one name")
+    assert(!single_component(""), "empty is not a name")
+    assert(!single_component("a/b"), "a path is not a name")
+    assert(!single_component(".."), "the parent is not a name")
+    assert(!single_component("-x"), "a dash-prefixed name is not used")
+}
+
+#[test]
+fn a_run_over_several_archives_summarises() {
+    assert(multi_item_exit_code(&[]) == -1, "nothing ran")
+    assert(multi_item_exit_code(&[0]) == 0, "one success")
+    assert(multi_item_exit_code(&[3]) == 3, "one code verbatim")
+    assert(multi_item_exit_code(&[0, 0]) == 0, "all succeeded")
+    assert(multi_item_exit_code(&[0, 2]) == 1, "some failed")
+}

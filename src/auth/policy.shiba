@@ -1,0 +1,336 @@
+//! The single declarative statement of what each route requires.
+//!
+//! It is data, not code, because code that enforces policy has to be read to be
+//! understood and a table can be checked: a `#[test]` here asserts the router
+//! registers exactly these routes.
+//!
+//! A row is `(method, path, access, csrf required, flag, flag disables)`. The
+//! catch-all rows are last: this table is scanned with first-match-wins.
+//!
+//! The browse catch-all is `PUBLIC` and the tier is enforced inside the
+//! handler, only for the file-body branch: the page shell has to render for a
+//! visitor who cannot read yet, because that is the page they log in on.
+//! `page::catch_all` gates the file body with the same `may_read` every other
+//! read uses.
+use pkg::auth::access
+use pkg::auth::scope::AccessLevel
+use pkg::config::flags
+use pkg::crypto
+use pkg::features::health
+use pkg::features::page
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::routes
+
+/// No credential needed.
+pub const PUBLIC: u8 = 0
+
+/// Readable when the server is unsecured; READ once it is not.
+pub const READ: u8 = 1
+
+/// A WRITE-tier credential.
+pub const WRITE: u8 = 2
+
+/// An ADMIN-tier credential.
+pub const ADMIN: u8 = 3
+
+/// A SHELL-tier credential.
+pub const SHELL: u8 = 4
+
+/// The routes that waive CSRF for a verified header credential.
+///
+/// What a peer calls with no session: `send` posts to a peer's `upload` and
+/// creates the destination folder first. Safe because the waiver needs a
+/// verified credential no third-party page can supply, and the header cannot
+/// be set cross-origin without a preflight this server does not grant.
+pub const HEADER_SKIPS_CSRF: [&'static str; 2] = [
+    "/_fileapi/upload/{tail:.*}",
+    "/_fileapi/newfolder",
+]
+
+/// Every route's policy.
+pub const TABLE: [(&'static str, &'static str, u8, bool, i64, bool); 105] = [
+    ("GET", "/_static/index.css", PUBLIC, false, 0, false),
+    ("HEAD", "/_static/index.css", PUBLIC, false, 0, false),
+    ("GET", "/_static/index.js", PUBLIC, false, 0, false),
+    ("HEAD", "/_static/index.js", PUBLIC, false, 0, false),
+    ("GET", "/_static/lazy.js", PUBLIC, false, 0, false),
+    ("HEAD", "/_static/lazy.js", PUBLIC, false, 0, false),
+    ("GET", "/_static/qrcode.min.js", PUBLIC, false, 0, false),
+    ("HEAD", "/_static/qrcode.min.js", PUBLIC, false, 0, false),
+    ("GET", "/_static/codemirror.js", PUBLIC, false, 0, false),
+    ("HEAD", "/_static/codemirror.js", PUBLIC, false, 0, false),
+    ("GET", "/_static/manifest.webmanifest", PUBLIC, false, 0, false),
+    ("HEAD", "/_static/manifest.webmanifest", PUBLIC, false, 0, false),
+    ("GET", "/_static/icon.svg", PUBLIC, false, 0, false),
+    ("HEAD", "/_static/icon.svg", PUBLIC, false, 0, false),
+    ("GET", "/_static/sw.js", PUBLIC, false, 0, false),
+    ("HEAD", "/_static/sw.js", PUBLIC, false, 0, false),
+    ("GET", "/_static/custom.css", PUBLIC, false, 0, false),
+    ("HEAD", "/_static/custom.css", PUBLIC, false, 0, false),
+    ("GET", "/_fileapi/health", PUBLIC, false, 0, false),
+    ("HEAD", "/_fileapi/health", PUBLIC, false, 0, false),
+    ("GET", "/_fileapi/metrics", READ, false, 0, false),
+    ("POST", "/_fileapi/csrftoken", PUBLIC, false, 0, false),
+    ("GET", "/_thumbnailer{tail:.*}", READ, false, 0, false),
+    ("GET", "/_docpreview{tail:.*}", READ, false, 0, false),
+    ("GET", "/_subtitle{tail:.*}", READ, false, 0, false),
+    ("POST", "/_fileapi/getfolders", READ, false, 0, false),
+    ("GET", "/_fileapi/watch", READ, false, 0, false),
+    ("POST", "/_fileapi/diskusage", READ, false, 0, false),
+    ("POST", "/_fileapi/duplicates", READ, false, 0, false),
+    ("POST", "/_fileapi/peerduplicates", READ, true, 0, false),
+    ("POST", "/_fileapi/search", READ, false, 0, false),
+    ("POST", "/_fileapi/listtrash", WRITE, false, flags::DISABLE_DELETE, true),
+    ("POST", "/_fileapi/undolog", WRITE, false, 0, false),
+    ("POST", "/_fileapi/auditlog", WRITE, false, 0, false),
+    ("GET", "/_fileapi/quota", READ, false, 0, false),
+    ("POST", "/_fileapi/delete", WRITE, true, flags::DISABLE_DELETE, true),
+    ("POST", "/_fileapi/undelete", WRITE, true, flags::DISABLE_DELETE, true),
+    ("POST", "/_fileapi/versions", WRITE, true, flags::DISABLE_DELETE, true),
+    ("GET", "/_fileapi/versiondownload", WRITE, false, flags::DISABLE_DELETE, true),
+    ("POST", "/_fileapi/rename", WRITE, true, flags::DISABLE_RENAME, true),
+    ("POST", "/_fileapi/batchrename", WRITE, true, flags::DISABLE_RENAME, true),
+    ("POST", "/_fileapi/move", WRITE, true, flags::DISABLE_MOVE, true),
+    ("POST", "/_fileapi/duplicate", WRITE, true, flags::DISABLE_DUPLICATE, true),
+    ("POST", "/_fileapi/resolve", WRITE, true, flags::DISABLE_MOVE, true),
+    ("POST", "/_fileapi/undo", WRITE, true, 0, false),
+    ("POST", "/_fileapi/newfolder", WRITE, true, flags::DISABLE_NEW_FOLDER, true),
+    ("POST", "/_fileapi/newfile", WRITE, true, flags::DISABLE_NEW_FILE, true),
+    ("POST", "/_fileapi/savefile", WRITE, true, flags::DISABLE_EDIT, true),
+    ("POST", "/_fileapi/upload/{tail:.*}", WRITE, true, flags::DISABLE_UPLOAD, true),
+    ("POST", "/_fileapi/urldownload", WRITE, true, flags::ENABLE_URL_DOWNLOAD, false),
+    ("HEAD", "/_fileapi/upload/{tail:.*}", WRITE, false, flags::DISABLE_UPLOAD, true),
+    ("POST", "/_fileapi/zip", READ, true, 0, false),
+    ("POST", "/_fileapi/compress", WRITE, true, flags::DISABLE_COMPRESS, true),
+    ("POST", "/_fileapi/decompress", WRITE, true, flags::DISABLE_DECOMPRESS, true),
+    ("POST", "/_fileapi/transcode", WRITE, true, flags::DISABLE_TRANSCODE, true),
+    ("POST", "/_fileapi/convertimage", WRITE, true, flags::DISABLE_TRANSCODE, true),
+    ("POST", "/_fileapi/combine", WRITE, true, flags::DISABLE_TRANSCODE, true),
+    ("POST", "/_fileapi/photometa", READ, false, 0, false),
+    ("POST", "/_fileapi/phototags", READ, false, 0, false),
+    ("POST", "/_fileapi/settags", WRITE, true, 0, false),
+    ("POST", "/_fileapi/editimage", WRITE, true, flags::DISABLE_EDIT, true),
+    ("POST", "/_fileapi/bookinfo", READ, false, 0, false),
+    ("GET", "/_fileapi/bookentry", READ, false, 0, false),
+    ("POST", "/_fileapi/archivelist", READ, false, 0, false),
+    ("GET", "/_fileapi/archiveentry", READ, false, 0, false),
+    ("POST", "/_fileapi/transformimage", WRITE, true, flags::DISABLE_EDIT, true),
+    ("POST", "/_fileapi/addfavoritefile", WRITE, true, flags::DISABLE_MOVE, true),
+    ("POST", "/_fileapi/favoritefolders", READ, true, 0, false),
+    ("POST", "/_fileapi/savedsearches", READ, true, 0, false),
+    ("POST", "/_fileapi/open", SHELL, true, 0, false),
+    ("POST", "/_fileapi/openwith", SHELL, true, 0, false),
+    ("GET", "/_fileapi/appicon", SHELL, true, flags::DISABLE_MOVE, true),
+    ("GET", "/_fileapi/version", PUBLIC, false, 0, false),
+    ("POST", "/_fileapi/nearbyservers", READ, true, 0, false),
+    ("POST", "/_fileapi/send", WRITE, true, 0, false),
+    ("POST", "/_fileapi/rsync", ADMIN, true, 0, false),
+    ("POST", "/_fileapi/login", PUBLIC, false, 0, false),
+    ("POST", "/_fileapi/passkey/registerbegin", READ, true, 0, false),
+    ("POST", "/_fileapi/passkey/registerfinish", READ, true, 0, false),
+    ("POST", "/_fileapi/passkey/loginbegin", PUBLIC, true, 0, false),
+    ("POST", "/_fileapi/passkey/loginfinish", PUBLIC, true, 0, false),
+    ("POST", "/_fileapi/passkeys", READ, true, 0, false),
+    ("POST", "/_fileapi/servertasks", WRITE, true, 0, false),
+    ("POST", "/_fileapi/checksums", WRITE, true, 0, false),
+    ("POST", "/_fileapi/jobs", WRITE, true, 0, false),
+    ("POST", "/_fileapi/jobwatch", WRITE, true, 0, false),
+    ("POST", "/_fileapi/setflags", SHELL, true, 0, false),
+    ("POST", "/_fileapi/runshellcommand", SHELL, true, flags::ENABLE_SHELL_COMMAND, false),
+    ("POST", "/_fileapi/shutdown", SHELL, true, flags::DISABLE_SHUTDOWN, true),
+    ("POST", "/_fileapi/publicurl", READ, false, 0, false),
+    ("POST", "/_fileapi/downloadlink", READ, true, 0, false),
+    ("GET", "/_fileapi/getconfig", ADMIN, false, 0, false),
+    ("POST", "/_fileapi/saveconfig", ADMIN, true, 0, false),
+    ("POST", "/_fileapi/setup", PUBLIC, true, 0, false),
+    ("POST", "/_fileapi/revokesessions", ADMIN, true, 0, false),
+    ("POST", "/_fileapi/shares", WRITE, true, 0, false),
+    ("POST", "/s/{token}", PUBLIC, false, 0, false),
+    ("GET", "/s/{token}", PUBLIC, false, 0, false),
+    ("GET", "/s/{token}/zip", PUBLIC, false, 0, false),
+    ("GET", "/s/{token}/{tail:.*}", PUBLIC, false, 0, false),
+    ("POST", "/s/{token}/upload/{tail:.*}", PUBLIC, false, flags::DISABLE_UPLOAD, true),
+    // WebDAV. Its own Basic-auth gate decides what each verb needs, and the
+    // `enablewebdav` flag makes the whole endpoint a 404 rather than a 403, so
+    // a disabled feature does not show.
+    ("*", "/dav", PUBLIC, false, 0, false),
+    ("*", "/dav/{tail:.*}", PUBLIC, false, 0, false),
+    ("GET", "/{tail:.*}", PUBLIC, false, 0, false),
+    ("HEAD", "/{tail:.*}", PUBLIC, false, 0, false),
+]
+
+/// The policy row for a concrete `(method, path)`, first match wins.
+pub fn row_for(method: &str, path: &str) -> Option<(
+    &'static str,
+    &'static str,
+    u8,
+    bool,
+    i64,
+    bool,
+)> {
+    for &row in &TABLE {
+        if row.0 != method && row.0 != "*" {
+            continue
+        }
+        if routes::pattern_matches(row.1, path) {
+            return Some(row)
+        }
+    }
+    None
+}
+
+/// The refusal the policy table produces for this request, or `None` when the
+/// handler may run.
+///
+/// The order is tier, then feature flag, then CSRF. A route the table does not
+/// name is left to the router, which answers 404 or 405.
+pub fn check(context: &Context, request: &mut Request) -> Option<Response> {
+    let row = row_for(&request.method, &request.path)?
+    let (method, path, access, csrf, flag, flag_disables) = row
+    let _ = method
+    let principal = &request.principal
+    if !allowed(access, principal, context) && !admits_local_operator(path, context, request) {
+        // The tier gate is one of the two places a refusal is decided, so it is
+        // one of the two places the denial tally is kept. Counting from the
+        // response status instead would miss every streaming refusal, which
+        // answers 200 by design.
+        health::note_denial()
+        return Some(Response::error("permission-denied", denial_message(access)))
+    }
+    if flag != 0 {
+        let config = context.config()
+        let set = (config.flags & flag) != 0
+        let refuses = if flag_disables {
+            set
+        } else {
+            !set
+        }
+        if refuses {
+            return Some(Response::error("feature-disabled", flag_message(flag)))
+        }
+    }
+    if csrf && !header_waives(path, request) {
+        if !csrf_ok(context, request) {
+            return Some(Response::error("csrf-invalid", "Invalid or missing CSRF token"))
+        }
+    }
+    None
+}
+
+/// Whether the route is one the settings dialog uses and the caller is the
+/// operator at the console of a server with no credential yet. The handlers
+/// (`admin::getconfig`, `admin::saveconfig`) decide what that caller may do.
+fn admits_local_operator(path: &str, context: &Context, request: &Request) -> bool {
+    if path != "/_fileapi/getconfig" && path != "/_fileapi/saveconfig" {
+        return false
+    }
+    page::is_local_first_run(context, request)
+}
+
+/// Whether `principal` reaches `access` on this server.
+fn allowed(access: u8, principal: &pkg::auth::scope::Principal, context: &Context) -> bool {
+    match access {
+        PUBLIC => true
+        READ => principal.can_read(context.reads_require_auth())
+        WRITE => principal.allows(&AccessLevel::Write)
+        ADMIN => principal.allows(&AccessLevel::Admin)
+        _ => principal.allows(&AccessLevel::Shell)
+    }
+}
+
+/// Whether a verified header credential waives CSRF on this path.
+fn header_waives(path: &str, request: &Request) -> bool {
+    if request.header("X-Shiba-Password").is_none() {
+        return false
+    }
+    if !request.principal.level.is_some() {
+        return false
+    }
+    for candidate in HEADER_SKIPS_CSRF {
+        if candidate == path {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the request carries the session's CSRF token, in the header or the
+/// body.
+fn csrf_ok(context: &Context, request: &mut Request) -> bool {
+    let Some(session) = access::cookie_session(context, request) else {
+        return false
+    }
+    if session.csrf_token.is_empty() {
+        return false
+    }
+    let mut given = String::new()
+    if let Some(found) = request.header("X-CSRF-Token") {
+        given = found.to_string()
+    }
+    if given.is_empty() && request.body.remaining() > 0 {
+        // A form POST cannot set a header, so its token arrives in the body —
+        // and the body is a form, not JSON. The ZIP download is such a form.
+        let mut is_form = false
+        if let Some(kind) = request.header("Content-Type") {
+            if kind.trim_start().starts_with("application/x-www-form-urlencoded") {
+                is_form = true
+            }
+        }
+        if is_form {
+            let Ok(fields) = request.read_form(pkg::httpcore::request::DEFAULT_JSON_LIMIT) else {
+                return false
+            }
+            if let Some(found) = fields.get(&"csrf_token".to_string()) {
+                given = found.clone()
+            }
+        } else {
+            let Ok(value) = request.read_json_default() else {
+                return false
+            }
+            if let Some(found) = value.get("csrf_token") {
+                if let Some(text) = found.as_str() {
+                    given = text.to_string()
+                }
+            }
+        }
+    }
+    if given.is_empty() || given.len() != session.csrf_token.len() {
+        return false
+    }
+    crypto::ct_eq(given.as_bytes(), session.csrf_token.as_bytes())
+}
+
+/// What a caller short of `access` is told.
+///
+/// A client acts on the status and the `code`, not on this text.
+fn denial_message(access: u8) -> &'static str {
+    match access {
+        READ => "Listing files requires login. Please log in first."
+        WRITE => "This action requires a password that can modify files. Please log in first."
+        ADMIN => "This action requires the admin password."
+        _ => "This action requires the shell password."
+    }
+}
+
+/// What a caller is told when a flag turns the route off.
+fn flag_message(flag: i64) -> &'static str {
+    match flag {
+        flags::DISABLE_DELETE => "Deleting files is disabled on this server."
+        flags::DISABLE_RENAME => "Renaming files is disabled on this server."
+        flags::DISABLE_MOVE => "Moving files is disabled on this server."
+        flags::DISABLE_DUPLICATE => "Duplicating files is disabled on this server."
+        flags::DISABLE_NEW_FOLDER => "Creating folders is disabled on this server."
+        flags::DISABLE_NEW_FILE => "Creating files is disabled on this server."
+        flags::DISABLE_EDIT => "Editing files is disabled on this server."
+        flags::DISABLE_UPLOAD => "Uploading files is disabled on this server."
+        flags::DISABLE_COMPRESS => "Compressing files is disabled on this server."
+        flags::DISABLE_DECOMPRESS => "Decompressing files is disabled on this server."
+        flags::DISABLE_TRANSCODE => "Media conversion is disabled on this server."
+        flags::DISABLE_SHUTDOWN => "Shutting down is disabled on this server."
+        flags::ENABLE_SHELL_COMMAND => "Running shell commands is disabled on this server."
+        flags::ENABLE_URL_DOWNLOAD => "Downloading from a URL is off on this server (enableurldownload)."
+        _ => "This feature is disabled on this server."
+    }
+}

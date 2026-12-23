@@ -1,0 +1,58 @@
+//! Tests for the password store: a hash that PaferaFileServer wrote, a round
+//! trip, and RFC 9106's Argon2id test vector.
+use pkg::crypto
+
+/// `shibafileserver setpassword write` wrote this for `correct horse battery`.
+const STORED_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$ghsXVkImz9pLKsIXtwrg7A$FnvPQsJI8O+kPyOY6W3o240H0pzfhhr3QsOu6NwDMWM"
+
+#[test]
+fn a_shibafileserver_hash_verifies() {
+    assert(
+        crypto::argon2::password_matches(STORED_HASH, "correct horse battery"),
+        "the password the hash was made from",
+    )
+    assert(!crypto::argon2::password_matches(STORED_HASH, "correct horse batter"), "a near miss")
+    assert(!crypto::argon2::password_matches(STORED_HASH, ""), "an empty candidate")
+}
+
+#[test]
+fn hash_password_round_trips() {
+    let stored = crypto::argon2::hash_password("hunter2").unwrap()
+    assert(crypto::argon2::is_hashed(&stored), "a PHC string")
+    assert(stored.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"), "the defaults")
+    assert(crypto::argon2::password_matches(&stored, "hunter2"), "the right password")
+    assert(!crypto::argon2::password_matches(&stored, "hunter3"), "the wrong password")
+    let again = crypto::argon2::hash_password("hunter2").unwrap()
+    assert(again != stored, "a fresh salt every time")
+    assert(crypto::argon2::password_matches(&again, "hunter2"), "and it verifies too")
+}
+
+#[test]
+fn an_empty_password_is_not_a_credential() {
+    assert(crypto::argon2::hash_password("").is_none(), "no hash for nothing")
+    let stored = crypto::argon2::hash_password("x").unwrap()
+    assert(!crypto::argon2::password_matches("", "x"), "an empty stored value")
+    assert(!crypto::argon2::password_matches(&stored, ""), "an empty candidate")
+}
+
+#[test]
+fn a_plaintext_value_is_compared_not_hashed() {
+    assert(!crypto::argon2::is_hashed("hunter2"), "plaintext")
+    assert(crypto::argon2::password_matches("hunter2", "hunter2"), "the same bytes")
+    assert(!crypto::argon2::password_matches("hunter2", "hunter3"), "different bytes")
+    assert(!crypto::argon2::password_matches("hunter2", "hunter22"), "a longer candidate")
+}
+
+#[test]
+fn argon2id_matches_rfc9106() {
+    let password = vec![1u8; 32]
+    let salt = vec![2u8; 16]
+    let mut params = argon2::Params::new(32, 3, 4, 32)
+    params.secret = vec![3u8; 8]
+    params.ad = vec![4u8; 12]
+    let tag = argon2::hash_raw(argon2::Variant::Id, password.as_slice(), salt.as_slice(), &params)
+    assert(
+        crypto::to_hex(&tag) == "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659",
+        "the RFC 9106 Argon2id vector",
+    )
+}

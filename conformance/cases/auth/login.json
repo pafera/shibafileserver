@@ -1,0 +1,12 @@
+{
+  "fixture": "basic",
+  "config": {"writepassword": "w", "readpassword": "r"},
+  "steps": [
+    {"login": "w", "compare": ["status", "json"]},
+    {"method": "POST", "path": "/_fileapi/getfolders", "json": {"dirname": "/"},
+     "compare": ["status", "json"], "ignore": ["/freespace"]},
+    {"logout": true, "compare": ["status", "json"]},
+    {"method": "POST", "path": "/_fileapi/getfolders", "json": {"dirname": "/"},
+     "compare": ["status"]}
+  ]
+}

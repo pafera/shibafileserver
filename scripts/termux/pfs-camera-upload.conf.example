@@ -1,0 +1,16 @@
+# Copy to ~/.config/pfs-camera-upload.conf (chmod 600 — it holds a
+# credential) and fill in at least PFS_SERVER and PFS_TOKEN.
+# See docs/camera-upload.md and camera-upload.sh's own header
+# comment for every variable this file can set.
+
+export PFS_SERVER="https://192.168.1.20:9999"
+export PFS_TOKEN="paste-the-value-shibafileserver-newtoken-printed"
+
+# Required for https://: the fingerprint from the server's startup log,
+# its QR panel, or `shibafileserver doctor`.
+#export PFS_PIN="AA:BB:...:FF"
+
+#export CAMERA_DIRS="$HOME/storage/dcim/Camera:$HOME/storage/dcim/Screenshots"
+#export REMOTE_BASE="/Camera"
+#export DEVICE_NAME="pixel-7"
+#export DELETE_AFTER_UPLOAD="0"

@@ -1,0 +1,48 @@
+{
+  "fixture": "archive",
+  "steps": [
+    {"page": true, "path": "/", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/archivelist",
+      "json": {"filepath": "/bundle.zip"},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/archivelist",
+      "json": {"filepath": "/bundle.tar.gz"},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/archivelist",
+      "json": {"filepath": "/evil.zip"},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/archivelist",
+      "json": {"filepath": "/notes.txt"},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/archivelist",
+      "json": {"filepath": "/missing.zip"},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/archivelist",
+      "json": {},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/archivelist",
+      "json": {"bogus": 1},
+      "compare": ["status"]
+    }
+  ]
+}

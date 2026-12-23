@@ -1,0 +1,253 @@
+//! Running external tools.
+//!
+//! `std::process` builds the command and starts it; what it does not have is
+//! the policy the server needs — a deadline that kills the whole process
+//! group, and a cap on how much output is kept. A shutdown signals each
+//! group with `process::kill_group`.
+use std::io
+use std::io::Read
+use std::process
+use std::process::{Child, Command, Stdio}
+use std::sync::Mutex
+use std::thread
+use std::thread::Scope
+use std::time::Duration
+use std::time::Instant
+
+/// Process ids of children still running, so a shutdown can stop them.
+static CHILDREN: Mutex<Vec<u32>> = Mutex::new(Vec::new())
+
+/// Remembers a child's process id, so [`terminate_children`] can reach it.
+///
+/// A tool is started in its own process group (`Command::process_group(0)`), so
+/// the id is also the group id and a wrapper script's children go with it.
+pub fn track_child(pid: u32) {
+    let mut list = CHILDREN.lock()
+    list.push(pid)
+}
+
+/// Forgets a child that has been waited for.
+pub fn untrack_child(pid: u32) {
+    let mut list = CHILDREN.lock()
+    let all = &mut *list
+    let mut index = 0
+    while index < all.len() {
+        if all[index] == pid {
+            let _ = all.remove(index)
+            return
+        }
+        index += 1
+    }
+}
+
+/// Sends `signal` to `pid`'s whole process group.
+fn signal_group(pid: u32, signal: i32) -> bool {
+    process::kill_group(pid, signal).is_ok()
+}
+
+/// Whether any member of `pid`'s process group is still alive.
+fn group_alive(pid: u32) -> bool {
+    signal_group(pid, 0)
+}
+
+/// Stops every tracked child: `SIGTERM`, then `SIGKILL` after `grace`.
+///
+/// Answers how many process groups were signalled. A tool that is writing a
+/// file gets the grace to finish the write; one that ignores `SIGTERM` does not
+/// outlive the server that started it.
+pub fn terminate_children(grace: Duration) -> usize {
+    let pids = {
+        let list = CHILDREN.lock()
+        list.clone()
+    }
+    if pids.is_empty() {
+        return 0
+    }
+    for pid in &pids {
+        let _ = signal_group(*pid, 15)
+    }
+    let started = Instant::now()
+    loop {
+        let mut alive = false
+        for pid in &pids {
+            if group_alive(*pid) {
+                alive = true
+            }
+        }
+        if !alive {
+            break
+        }
+        if started.elapsed() >= grace {
+            for pid in &pids {
+                let _ = signal_group(*pid, 9)
+            }
+            break
+        }
+        thread::sleep(Duration::from_millis(50))
+    }
+    {
+        let mut list = CHILDREN.lock()
+        list.clear()
+    }
+    pids.len()
+}
+
+/// What a finished command wrote and how it ended.
+pub struct Output {
+    /// The exit code, or -1 when a signal ended the child.
+    pub code: i32
+    /// Everything the child wrote to standard output, up to the cap.
+    pub stdout: Vec<u8>
+    /// Everything the child wrote to standard error, up to the cap.
+    pub stderr: Vec<u8>
+    /// Whether the deadline passed and the child had to be killed.
+    pub timed_out: bool
+}
+
+/// Run `command` with both output streams piped, keeping at most `max_bytes`
+/// of each. On `timeout` the child's whole process group gets `SIGKILL`, so a
+/// tool that forked cannot outlive the deadline.
+pub fn run_capture(command: &mut Command, timeout: Duration, max_bytes: usize) -> Result<
+    Output,
+    io::Error,
+> {
+    command.stdin(Stdio::null())
+    command.stdout(Stdio::piped())
+    command.stderr(Stdio::piped())
+    let mut child = command.spawn()?
+    let mut output_pipe = child.stdout.take()
+    let mut error_pipe = child.stderr.take()
+    let mut output: Vec<u8> = Vec::new()
+    let mut errors: Vec<u8> = Vec::new()
+    let mut into_output = &mut output
+    let mut into_errors = &mut errors
+    let mut code: i32 = -1
+    let mut timed_out = false
+    thread::scope(
+        fn(scope) {
+            scope.spawn(
+                fn() {
+                    if let Some(mut pipe) = error_pipe.take() {
+                        let _read = read_capped(&mut pipe, &mut *into_errors, max_bytes)
+                    }
+                },
+            )
+            scope.spawn(
+                fn() {
+                    if let Some(mut pipe) = output_pipe.take() {
+                        let _read = read_capped(&mut pipe, &mut *into_output, max_bytes)
+                    }
+                },
+            )
+            match child.wait_timeout(timeout) {
+                Ok(Some(found)) => {
+                    code = found.code().unwrap_or(-1)
+                }
+                Ok(None) => {
+                    timed_out = true
+                    let _group = child.signal_group(9)
+                    let _killed = child.kill()
+                    if let Ok(found) = child.wait() {
+                        code = found.code().unwrap_or(-1)
+                    }
+                }
+                Err(_) => {}
+            }
+        },
+    )
+    Ok(
+        Output {
+            code,
+            stdout: output,
+            stderr: errors,
+            timed_out,
+        },
+    )
+}
+
+/// Runs `program` with `input` on its standard input, keeping at most
+/// `max_bytes` of its standard output.
+///
+/// The write runs on its own thread, because a renderer that writes output while
+/// it is still reading input deadlocks against a caller that writes the whole
+/// input before reading anything: the pipe buffer is 64 KiB and both sides can
+/// fill it. `None` means the deadline passed and the child's whole group was
+/// killed.
+pub fn run_piped(
+    program: &str,
+    args: &[&str],
+    input: Vec<u8>,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, io::Error> {
+    let mut command = Command::new(program)
+    command.args(args)
+    command.stdin(Stdio::piped())
+    command.stdout(Stdio::piped())
+    command.stderr(Stdio::null())
+    command.process_group(0)
+    let mut child = command.spawn()?
+    let mut output_pipe = child.stdout.take()
+    let mut feed = child.stdin.take()
+    let mut output: Vec<u8> = Vec::new()
+    let mut timed_out = false
+    thread::scope(
+        fn(scope) {
+            scope.spawn(
+                fn() {
+                    if let Some(mut sink) = feed.take() {
+                        let _wrote = sink.write_all(&input)
+                    }
+                },
+            )
+            scope.spawn(
+                fn() {
+                    if let Some(mut pipe) = output_pipe.take() {
+                        let _read = read_capped(&mut pipe, &mut output, max_bytes)
+                    }
+                },
+            )
+            match child.wait_timeout(timeout) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    timed_out = true
+                    let _group = child.signal_group(9)
+                    let _killed = child.kill()
+                    let _reaped = child.wait()
+                }
+                Err(_) => {}
+            }
+        },
+    )
+    if timed_out {
+        return Ok(None)
+    }
+    Ok(Some(output))
+}
+
+/// Read `pipe` to the end, keeping the first `max_bytes` of it.
+fn read_capped<R>(pipe: &mut R, into: &mut Vec<u8>, max_bytes: usize) -> Result<
+    (),
+    io::Error,
+> where R: Read {
+    let mut buffer = [0u8; 8192]
+    loop {
+        let got = pipe.read(&mut buffer)?
+        if got == 0 {
+            return Ok(())
+        }
+        let room = if into.len() >= max_bytes {
+            0
+        } else {
+            max_bytes - into.len()
+        }
+        let keep = if got < room {
+            got
+        } else {
+            room
+        }
+        if keep > 0 {
+            into.extend_from_slice(&buffer[..keep])
+        }
+    }
+}

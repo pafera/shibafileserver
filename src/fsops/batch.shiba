@@ -1,0 +1,330 @@
+//! The per-item loop every batch mutation runs on.
+//!
+//! One loop rather than one per endpoint, because the parts that matter — when
+//! a progress line is written, when to stop, what the exit code is — must not
+//! be decided eleven times.
+//!
+//! The loop is also where the audit happens, after the work: an item that was
+//! refused must not be recorded as done, and a batch that was cancelled must
+//! still account for the items it completed.
+use std::sync::Arc
+use std::sync::Receiver
+use std::sync::atomic::AtomicBool
+use std::sync::sync_channel
+
+use pkg::httpcore::ndjson::Emitter
+use pkg::httpcore::ndjson::NdjsonStream
+
+/// The title a background job shows: what it is doing and how many items.
+///
+/// "1 item", not "1 items": the title is read by a person in a task list.
+pub fn batch_job_title(verb: &str, count: usize) -> String {
+    if count == 1 {
+        return format("{verb} 1 item")
+    }
+    format("{verb} {count} items")
+}
+
+/// What one item of a batch did.
+pub enum ItemOutcome {
+    /// Processed successfully.
+    Done
+    /// Done, and the tree changed. `path` is what is audited; `also` is a
+    /// destination that is only invalidated in the scan cache.
+    Changed(String, Option<String>)
+    /// Deliberately not processed, and not an error: a no-op entry, or an item
+    /// the caller reported through the conflict list instead.
+    Skipped
+    /// Failed, and the failure should be reported to the client.
+    Failed(BatchFailure)
+}
+
+/// One item's failure, as the `x` line carries it.
+pub struct BatchFailure {
+    /// The path the client named, so the UI can map the error onto a row.
+    pub path: String
+    /// The error slug clients branch on.
+    pub kind: &'static str
+    /// The human-readable reason.
+    pub message: String
+}
+
+impl ItemOutcome {
+    /// [`ItemOutcome::Changed`] for an entry changed in place.
+    pub fn changed(path: String) -> ItemOutcome {
+        ItemOutcome::Changed(path, None)
+    }
+    /// [`ItemOutcome::Changed`] for an entry that now also exists at `to`.
+    pub fn moved(from: String, to: String) -> ItemOutcome {
+        ItemOutcome::Changed(from, Some(to))
+    }
+    /// A failure with its classification and reason.
+    pub fn failed(kind: &'static str, path: &str, message: String) -> ItemOutcome {
+        ItemOutcome::Failed(
+            BatchFailure {
+                path: path.to_string(),
+                kind,
+                message,
+            },
+        )
+    }
+}
+
+/// Anything a batch can iterate that can name itself for a progress line.
+pub trait BatchLabelled {
+    fn batch_label(&self) -> String
+}
+
+impl BatchLabelled for String {
+    fn batch_label(&self) -> String {
+        self.clone()
+    }
+}
+
+/// What a whole batch did.
+pub struct BatchReport {
+    /// How many items the loop was handed.
+    pub total: usize
+    /// How many finished successfully.
+    pub succeeded: usize
+    /// How many were deliberately skipped.
+    pub skipped: usize
+    /// Every failure, in the order encountered.
+    pub failures: Vec<BatchFailure>
+    /// True when the client went away mid-batch.
+    pub cancelled: bool
+    /// The entries that changed, for the audit.
+    pub changed: Vec<String>
+    /// Destinations that changed, invalidated but not audited.
+    pub touched: Vec<String>
+}
+
+impl BatchReport {
+    fn empty(total: usize) -> BatchReport {
+        BatchReport {
+            total,
+            succeeded: 0,
+            skipped: 0,
+            failures: Vec::new(),
+            cancelled: false,
+            changed: Vec::new(),
+            touched: Vec::new(),
+        }
+    }
+    /// True when at least one item failed.
+    pub fn has_failures(&self) -> bool {
+        !self.failures.is_empty()
+    }
+    /// Emits the standard completion protocol: every failure as its own `x`
+    /// line followed by exit 1, or a summary and exit 0.
+    ///
+    /// A cancelled batch gets neither — nobody is listening, and `done` on a
+    /// closed channel is dropped anyway.
+    pub fn emit(&self, emitter: &Emitter, past: &str) {
+        if self.cancelled {
+            emitter.done(-2)
+            return
+        }
+        if self.has_failures() {
+            for failure in &self.failures {
+                emitter.item_err(&failure.path, failure.kind, &failure.message)
+            }
+            emitter.done(1)
+            return
+        }
+        // What actually happened, not what was requested: an item that
+        // resolved to nothing is not a deleted file.
+        emitter.info(&format("✅ {past} {} file(s)", self.succeeded))
+        emitter.done(0)
+    }
+}
+
+/// Runs `op` over every item, narrating as it goes.
+///
+/// A progress line is written for the first item, the last, and roughly every
+/// hundredth in between — one line per item would make a ten-thousand-file
+/// operation cost ten thousand JSON objects, and the client cannot read them
+/// that fast anyway.
+///
+/// The loop does NOT write the completion protocol: that is the caller's, and
+/// the caller needs the report first. `move` and `undelete` have a third
+/// terminal state — conflicts, exit `-3` — that must be reported INSTEAD of the
+/// summary, and a loop that emitted the summary itself left them sending both.
+pub fn run_batch<T, F>(
+    mut items: Vec<T>,
+    verb: &str,
+    _past: &str,
+    emitter: &Emitter,
+    mut op: F,
+) -> BatchReport where T: BatchLabelled, F: FnMut(usize, usize, T) -> ItemOutcome {
+    let total = items.len()
+    let mut report = BatchReport::empty(total)
+    if total == 0 {
+        return report
+    }
+    let interval = if total / 100 == 0 {
+        1
+    } else {
+        total / 100
+    }
+    // Reversed so each item can be popped off the end and taken by value: the
+    // alternative is indexing, which only borrows, and the loop has to hand
+    // each item to `op` outright.
+    items.reverse()
+    for index in 0..total {
+        // Stop the moment the client goes away. Without this a cancelled
+        // ten-thousand-file operation runs to completion against a dead
+        // socket.
+        if emitter.is_closed() {
+            report.cancelled = true
+            return report
+        }
+        let Some(item) = items.pop() else {
+            break
+        }
+        if index == 0 || index == total - 1 || index % interval == interval - 1 {
+            emitter.info(&format("[{}/{total}] {verb} {}…", index + 1, item.batch_label()))
+        }
+        match op(index, total, item) {
+            ItemOutcome::Done => report.succeeded += 1
+            ItemOutcome::Changed(path, also) => {
+                report.succeeded += 1
+                report.changed.push(path)
+                if let Some(destination) = also {
+                    report.touched.push(destination)
+                }
+            }
+            ItemOutcome::Skipped => report.skipped += 1
+            ItemOutcome::Failed(failure) => report.failures.push(failure)
+        }
+    }
+    report
+}
+
+#[test]
+fn a_batch_that_was_cancelled_stops_early_and_says_so() {
+    let (tx, rx) = sync_channel::<Vec<u8>>(1024)
+    let closed = Arc::new(AtomicBool::new(false))
+    let emitter = Emitter::new(tx, closed.clone())
+    // The client hanging up drops the response body, which is the only thing
+    // that raises the flag; dropping the raw receiver would not.
+    drop(NdjsonStream::new(rx, closed))
+    let mut items: Vec<String> = Vec::new()
+    items.push("a")
+    items.push("b")
+    items.push("c")
+    let report = run_batch(
+        items,
+        "Deleting",
+        "Deleted",
+        &emitter,
+        fn(_i, _n, _p) { ItemOutcome::Done },
+    )
+    assert(report.succeeded == 0, "not one item runs once the client is gone")
+    assert(report.cancelled, "the report says cancelled")
+}
+
+/// Every line the emitter has queued so far.
+fn drain(rx: &Receiver<Vec<u8>>) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::new()
+    while let Ok(line) = rx.try_recv() {
+        seen.push(String::from_utf8(line).unwrap())
+    }
+    seen
+}
+
+#[test]
+fn a_progress_line_is_written_for_the_first_and_the_last_item() {
+    let (tx, rx) = sync_channel::<Vec<u8>>(1024)
+    let closed = Arc::new(AtomicBool::new(false))
+    let emitter = Emitter::new(tx, closed)
+    let mut items: Vec<String> = Vec::new()
+    items.push("one")
+    items.push("two")
+    items.push("three")
+    let report = run_batch(
+        items,
+        "Deleting",
+        "Deleted",
+        &emitter,
+        fn(_i, _n, _p) { ItemOutcome::Done },
+    )
+    assert(report.succeeded == 3, "all three")
+    let seen = drain(&rx)
+    // The loop narrates but does not conclude: `emit` is the caller's, because a
+    // batch with conflicts has to report those INSTEAD of the summary.
+    assert(seen.len() == 3, "three progress lines, and no completion protocol")
+    assert(seen[0] == "{\"l\":\"[1/3] Deleting one…\",\"t\":\"i\"}\n", "the first item is narrated")
+    assert(
+        seen[2] == "{\"l\":\"[3/3] Deleting three…\",\"t\":\"i\"}\n",
+        "the last item is narrated",
+    )
+}
+
+#[test]
+fn failures_are_one_x_line_each_and_exit_one() {
+    let (tx, rx) = sync_channel::<Vec<u8>>(1024)
+    let closed = Arc::new(AtomicBool::new(false))
+    let emitter = Emitter::new(tx, closed)
+    let mut items: Vec<String> = Vec::new()
+    items.push("bad")
+    let report = run_batch(
+        items,
+        "Deleting",
+        "Deleted",
+        &emitter,
+        fn(_i, _n, path) { ItemOutcome::failed("not-found", &path, "Not found") },
+    )
+    assert(report.has_failures(), "the report has it")
+    report.emit(&emitter, "Deleted")
+    let seen = drain(&rx)
+    let last = seen.len() - 1
+    assert(seen[last] == "{\"c\":1,\"t\":\"d\"}\n", "a failed batch exits 1")
+    assert(
+        seen[last - 1] == "{\"k\":\"not-found\",\"l\":\"Not found\",\"p\":\"bad\",\"t\":\"x\"}\n",
+        "the failure is its own line, before the exit code",
+    )
+}
+
+#[test]
+fn a_moved_item_reports_both_ends() {
+    let (tx, _rx) = sync_channel::<Vec<u8>>(64)
+    let closed = Arc::new(AtomicBool::new(false))
+    let emitter = Emitter::new(tx, closed)
+    let mut items: Vec<String> = Vec::new()
+    items.push("from")
+    let report = run_batch(
+        items,
+        "Moving",
+        "Moved",
+        &emitter,
+        fn(_i, _n, path) { ItemOutcome::moved(path, "to") },
+    )
+    assert(report.changed.len() == 1, "the source is audited")
+    assert(report.touched.len() == 1, "the destination is invalidated")
+    assert(report.touched[0] == "to", "the destination")
+}
+
+#[test]
+fn an_empty_batch_still_completes() {
+    let (tx, rx) = sync_channel::<Vec<u8>>(64)
+    let closed = Arc::new(AtomicBool::new(false))
+    let emitter = Emitter::new(tx, closed)
+    let items: Vec<String> = Vec::new()
+    let report = run_batch(
+        items,
+        "Deleting",
+        "Deleted",
+        &emitter,
+        fn(_i, _n, _p) { ItemOutcome::Done },
+    )
+    assert(!report.cancelled, "nothing was cancelled")
+    assert(!report.has_failures(), "nothing failed")
+    // An empty batch writes no progress lines at all; the caller's `emit` is
+    // what concludes it.
+    assert(drain(&rx).is_empty(), "no progress lines for an empty batch")
+    report.emit(&emitter, "Deleted")
+    let seen = drain(&rx)
+    assert(seen.len() == 2, "a summary and an exit code")
+    assert(seen[0] == "{\"l\":\"✅ Deleted 0 file(s)\",\"t\":\"i\"}\n", "the summary")
+}

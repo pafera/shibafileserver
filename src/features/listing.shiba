@@ -1,0 +1,937 @@
+//! `POST /_fileapi/getfolders`: the directory listing the browser UI reads.
+//!
+//! The frontend and other clients read the field names, the dirs-then-files
+//! window and the `ETag`, so they are a contract.
+//!
+//! A one-second memo sits in front of the directory scan. It exists for the
+//! burst a page load produces — `index.js` lists the folder, then re-lists after
+//! every mutation and on every watcher event — and a caller that arrives while
+//! the same directory is already being scanned waits for that scan rather than
+//! starting a second one.
+use std::json
+use std::sync::Arc
+use std::sync::Condvar
+use std::sync::Mutex
+use std::thread
+use std::time::Duration
+use std::time::Instant
+
+use pkg::config::flags
+use pkg::features::page
+use pkg::fsops::folderpolicy::ListingPolicy
+use pkg::fsops::reserved
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::httpcore::server::Running
+use pkg::media::thumbcache
+use pkg::sys::fs
+use pkg::util::fnv
+use pkg::util::percent
+
+/// The staging suffix of an upload still in flight: internal to a transfer,
+/// not user content, so it is never listed.
+const PART_SUFFIX: &str = ".shiba-part"
+
+/// How long a memoized scan answers a repeat request with no filesystem work
+/// beyond the one freshness `stat`.
+const MEMO_TTL_SECS: u64 = 1
+
+/// How many scans the memo holds before it is emptied.
+const MEMO_MAX: usize = 1024
+
+/// How long a waiter trusts an in-flight marker before scanning itself, which
+/// is what keeps a scanner that died mid-scan from wedging the key.
+const INFLIGHT_TRUST_SECS: u64 = 5
+
+/// Every key a `getfolders` body may carry, including the aliases and the
+/// `csrf_token` envelope field every route accepts.
+const KNOWN_KEYS: [&'static str; 9] = [
+    "dirname",
+    "foldername",
+    "filename",
+    "path",
+    "filepath",
+    "includefiles",
+    "offset",
+    "limit",
+    "csrf_token",
+]
+
+/// The `dirname` spellings, in the order they are tried.
+const DIRNAME_KEYS: [&'static str; 5] = ["dirname", "foldername", "filename", "path", "filepath"]
+
+/// One row of a listing: the shape `index.js` reads for every entry.
+#[derive(Clone)]
+pub struct FileEntry {
+    pub filename: String
+    pub size: u64
+    pub modified: i64
+    pub flags: i64
+}
+
+impl FileEntry {
+    /// A directory.
+    pub const IS_DIR: i64 = 1
+    /// A regular file.
+    pub const IS_FILE: i64 = 2
+    /// A symbolic link, which only an out-of-scope target is stat'd through.
+    pub const IS_SYMLINK: i64 = 4
+}
+
+/// One directory, scanned.
+pub struct Listing {
+    pub dirs: Vec<String>
+    pub dirinfos: Vec<FileEntry>
+    pub files: Vec<FileEntry>
+    /// Bytes available on the filesystem holding the served root, or 0.
+    pub freespace: u64
+}
+
+/// One memoized scan, or the marker that says one is running.
+struct MemoEntry {
+    key: String
+    dirmtime: i64
+    dirsize: u64
+    computed: Instant
+    result: Option<Arc<Listing>>
+}
+
+static MEMO: Mutex<Vec<MemoEntry>> = Mutex::new(Vec::new())
+
+static MEMO_READY: Condvar = Condvar::new()
+
+/// The request body, after aliases and defaults.
+#[derive(Deserialize)]
+struct ListingRequest {
+    /// Replaced by the first `DIRNAME_KEYS` spelling, read by hand: its error
+    /// names the key.
+    #[json(lenient)]
+    dirname: String
+    /// A JSON `true` where an integer belongs used to read as 0, silently
+    /// disabling whatever guard consumed it; it is a 400 here.
+    #[json(default, error = "invalid type for `includefiles`: expected an integer")]
+    includefiles: i64
+    #[json(default, error = "invalid type for `offset`: expected an integer")]
+    offset: i64
+    #[json(default, error = "invalid type for `limit`: expected an integer")]
+    limit: i64
+}
+
+// ---------------------------------------------------------------------------
+/// `POST /_fileapi/getfolders`.
+pub fn getfolders(context: &Context, request: &mut Request) -> Response {
+    // The body is parsed before the access gate: a malformed request is a 400
+    // even on a server that would have refused it.
+    let body = request.read_json_default()?
+    let parsed = parse_listing_request(&body).or_code("invalid-request")?
+    if !page::may_read(context, request) {
+        return Response::error(
+            "permission-denied",
+            "Listing files requires login. Please log in first.",
+        )
+    }
+    let includefiles = parsed.includefiles != 0
+    let offset = clamp_usize(parsed.offset)
+    let limit = clamp_usize(parsed.limit)
+    let Ok(dirpath) = percent::decode(&parsed.dirname) else {
+        return Response::error("unspecified", "Invalid path encoding for dirname")
+    }
+    let serverroot = page::served_root(context, request)
+    let siteflags = context.config().flags
+    let audience = Audience::Served
+    let Some(fullpath) = resolve::read_with_flags(&serverroot, &dirpath, siteflags, audience) else {
+        // The message quotes the request's own spelling.
+        return Response::error("not-found", &format("Could not find {}", parsed.dirname))
+    }
+    let key = format("{fullpath}\n{serverroot}\n{includefiles}")
+    let listing = match scan_folder(
+        &key,
+        &fullpath,
+        includefiles,
+        &parsed.dirname,
+        audience,
+        &serverroot,
+        siteflags,
+    ) {
+        Ok(found) => found
+        Err(failure) => {
+            let (message, code) = failure
+            return Response::error(code, &message)
+        }
+    }
+    // Lazy thumbnail cleanup: prune orphaned thumbnails (and orphaned immediate
+    // subdirs) for the directory the user just opened. Gated on a per-directory
+    // suppression window, because this is the hottest path in the application and
+    // the sweep almost always finds nothing; the slot is claimed before the sweep
+    // runs, so a burst of concurrent listings dispatches one.
+    let config = context.config()
+    if !config.thumbdir.is_empty() {
+        if let Some(rel) = thumbcache::cache_relpath(&config.serverroot, &fullpath) {
+            let reldir = format("/{rel}")
+            if thumbcache::should_sweep_thumbnails(&reldir) {
+                let thumbdir = config.thumbdir.clone()
+                let sourceroot = resolve::display_root(&config.serverroot)
+                let _swept = thread::spawn(
+                    move fn() {
+                        thumbcache::clean_thumbnails_for_dir(&sourceroot, &thumbdir, &reldir)
+                    },
+                )
+            }
+        }
+    }
+    // Totals are reported before the window is applied, so a paging client can
+    // tell how far it still has to go.
+    let totaldirs = listing.dirs.len()
+    let totalfiles = listing.files.len()
+    let total = totaldirs + totalfiles
+    let bounds = window_bounds(totaldirs, total, offset, limit)
+    let (dirstart, dirend, filestart, fileend, truncated) = bounds
+    let dirs: &[String] = &listing.dirs[dirstart..dirend]
+    // This passes an empty slice rather than indexing the parallel vector when
+    // `includefiles` was off for the memoized scan.
+    let dirinfos: &[FileEntry] = if listing.dirinfos.is_empty() {
+        &listing.dirinfos[0..0]
+    } else {
+        &listing.dirinfos[dirstart..dirend]
+    }
+    let files: &[FileEntry] = &listing.files[filestart..fileend]
+    // Hashing and writing 2,000 entries is the request's computing.
+    let _run = Running::enter()
+    let etag = listing_etag(
+        dirs,
+        dirinfos,
+        files,
+        totaldirs,
+        totalfiles,
+        offset,
+        limit,
+        includefiles,
+        truncated,
+    )
+    if if_none_match_hits(request.header("If-None-Match"), &etag) {
+        let mut response = Response::new(304)
+        response.set_header("ETag", &etag)
+        response.set_header("Cache-Control", "private, no-cache")
+        return response
+    }
+    let value = listing_body(
+        dirs,
+        dirinfos,
+        files,
+        includefiles,
+        listing.freespace,
+        totaldirs,
+        totalfiles,
+        offset,
+        truncated,
+    )
+    let mut response = Response::bytes(200, value.into_bytes())
+    response.set_header("Content-Type", "application/json")
+    response.set_header("ETag", &etag)
+    // `no-cache`, not `no-store`: the client is expected to keep the body and
+    // revalidate it, which is what the ETag is for. `private` because a listing
+    // may be scoped to one account.
+    response.set_header("Cache-Control", "private, no-cache")
+    response
+}
+
+/// The request body, refusing an unknown key and a wrong type.
+fn parse_listing_request(body: &json::Value) -> Result<ListingRequest, String> {
+    let Some(object) = body.as_object() else {
+        return Err("the request body was empty, too large, or unreadable")
+    }
+    if names_an_unknown_key(object) {
+        return Err("the request body names a field this endpoint does not take")
+    }
+    let mut dirname = "/".to_string()
+    for &name in &DIRNAME_KEYS {
+        if let Some(value) = object.get(name) {
+            let Some(text) = value.as_str() else {
+                return Err(format("invalid type for `{name}`: expected a string"))
+            }
+            dirname = text.to_string()
+            break
+        }
+    }
+    let mut parsed: ListingRequest = json::from_value(body).map_err(
+        fn(why) { why.message().to_string() },
+    )?
+    parsed.dirname = dirname
+    Ok(parsed)
+}
+
+/// Whether the body carries a key no row of [`KNOWN_KEYS`] names.
+fn names_an_unknown_key(object: &json::Object) -> bool {
+    let mut known = 0
+    for &known_key in &KNOWN_KEYS {
+        if object.contains_key(known_key) {
+            known += 1
+        }
+    }
+    object.len() > known
+}
+
+/// A negative or absurd offset clamps rather than wrapping when cast.
+fn clamp_usize(value: i64) -> usize {
+    if value < 0 {
+        return 0
+    }
+    usize::saturating_from(value)
+}
+
+// ---------------------------------------------------------------------------
+/// The dirs/files split for one `offset`/`limit` window over a dirs-then-files
+/// sequence.
+///
+/// `limit == 0` means "no limit", which is what the browser sends: it
+/// virtualizes rows client-side rather than paging. The parameters exist for a
+/// scripted client (`pfs`) pointed at a directory with tens of thousands of
+/// entries.
+fn window_bounds(dircount: usize, total: usize, offset: usize, limit: usize) -> (
+    usize,
+    usize,
+    usize,
+    usize,
+    bool,
+) {
+    if limit == 0 && offset == 0 {
+        return (0, dircount, 0, total - dircount, false)
+    }
+    // An offset past the end yields an empty window rather than an error:
+    // paging clients walk off the end by design.
+    let start = offset.min(total)
+    let end = if limit == 0 {
+        total
+    } else {
+        start.saturating_add(limit).min(total)
+    }
+    let dirstart = start.min(dircount)
+    let dirend = end.min(dircount)
+    let filestart = start.saturating_sub(dircount)
+    let fileend = end.saturating_sub(dircount)
+    (dirstart, dirend, filestart, fileend, end - start < total)
+}
+
+/// The `ETag` for one listing response.
+///
+/// Computed from the listing that was already built, so an unchanged re-list
+/// costs a 304 and nothing else. `freespace` is deliberately excluded: it moves
+/// whenever anything on the filesystem writes — including this server's own log
+/// — so folding it in would make almost every tag a miss.
+fn listing_etag(
+    dirs: &[String],
+    dirinfos: &[FileEntry],
+    files: &[FileEntry],
+    totaldirs: usize,
+    totalfiles: usize,
+    offset: usize,
+    limit: usize,
+    includefiles: bool,
+    truncated: bool,
+) -> String {
+    // Fed to the hash as it goes: a buffer of every name would be a large
+    // allocation per request, and those contend across connections.
+    let mut hash = fnv::Hasher::new()
+    hash.write_u64(totaldirs as u64)
+    hash.write_u64(totalfiles as u64)
+    hash.write_u64(offset as u64)
+    hash.write_u64(limit as u64)
+    push_flag(&mut hash, includefiles)
+    push_flag(&mut hash, truncated)
+    for name in dirs {
+        push_text(&mut hash, name)
+    }
+    for entry in dirinfos {
+        push_entry(&mut hash, entry)
+    }
+    for entry in files {
+        push_entry(&mut hash, entry)
+    }
+    format("\"{}\"", fnv::hex64(hash.value()))
+}
+
+fn push_flag(out: &mut fnv::Hasher, value: bool) {
+    if value {
+        out.write(&[1])
+    } else {
+        out.write(&[0])
+    }
+}
+
+fn push_text(out: &mut fnv::Hasher, text: &str) {
+    out.write_u64(text.len() as u64)
+    out.write(text.as_bytes())
+}
+
+fn push_entry(out: &mut fnv::Hasher, entry: &FileEntry) {
+    push_text(out, &entry.filename)
+    out.write_u64(entry.size)
+    out.write_u64(entry.modified as u64)
+    out.write_u64(entry.flags as u64)
+}
+
+/// Whether the caller already holds this exact listing.
+///
+/// `If-None-Match` is compared by exact string, plus the `W/` weak prefix a
+/// proxy may add. `*` is honoured because it means "any current
+/// representation" and this route always has one.
+fn if_none_match_hits(header: Option<&str>, etag: &str) -> bool {
+    let Some(text) = header else {
+        return false
+    }
+    for candidate in text.split(',') {
+        let trimmed = candidate.trim()
+        if trimmed == "*" || trimmed == etag {
+            return true
+        }
+        if let Some(rest) = trimmed.strip_prefix("W/") {
+            if rest == etag {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The response body as JSON text, in a fixed field order.
+///
+/// Written straight into one string sized for it: a `json::Value` tree and
+/// a string grown from nothing cost several large allocations per request,
+/// which is where a 2,000-entry listing under load spent its time.
+fn listing_body(
+    dirs: &[String],
+    dirinfos: &[FileEntry],
+    files: &[FileEntry],
+    includefiles: bool,
+    freespace: u64,
+    totaldirs: usize,
+    totalfiles: usize,
+    offset: usize,
+    truncated: bool,
+) -> String {
+    let mut room = 160
+    for name in dirs {
+        room += name.len() + 4
+    }
+    if includefiles {
+        room += entries_room(dirinfos) + entries_room(files)
+    }
+    let mut out = json::Writer::with_capacity(room)
+    out.begin_object()
+    out.key("dirs")
+    out.begin_array()
+    for name in dirs {
+        out.string(name)
+    }
+    out.end_array()
+    if includefiles {
+        out.key("dirinfos")
+        write_entries(&mut out, dirinfos)
+        out.key("files")
+        write_entries(&mut out, files)
+    }
+    // Always empty; kept for a stale cached `index.js` that reads it.
+    out.key("lastuseddirs")
+    out.begin_array()
+    out.end_array()
+    out.key("freespace")
+    out.value(&freespace)
+    out.key("totaldirs")
+    out.value(&(totaldirs as u64))
+    if includefiles {
+        out.key("totalfiles")
+        out.value(&(totalfiles as u64))
+    }
+    out.key("offset")
+    out.value(&(offset as u64))
+    out.key("truncated")
+    out.value(&truncated)
+    out.end_object()
+    out.into_string()
+}
+
+/// About how many bytes `entries` take as JSON; a name that needs escaping
+/// takes more, and the string grows for it.
+fn entries_room(entries: &[FileEntry]) -> usize {
+    let mut room = 0
+    for entry in entries {
+        room += entry.filename.len() + 80
+    }
+    room
+}
+
+fn write_entries(out: &mut json::Writer, entries: &[FileEntry]) {
+    out.begin_array()
+    for entry in entries {
+        out.begin_object()
+        out.key("filename")
+        out.string(&entry.filename)
+        out.key("size")
+        out.value(&entry.size)
+        out.key("modified")
+        out.value(&entry.modified)
+        out.key("flags")
+        out.value(&entry.flags)
+        out.end_object()
+    }
+    out.end_array()
+}
+
+// ---------------------------------------------------------------------------
+/// The listing for `fullpath`, from the memo when it is fresh.
+fn scan_folder(
+    key: &str,
+    fullpath: &str,
+    includefiles: bool,
+    dirname: &str,
+    audience: Audience,
+    serverroot: &str,
+    siteflags: i64,
+) -> Result<Arc<Listing>, (String, &'static str)> {
+    let (dirmtime, dirsize) = dir_stamp(fullpath)
+    // Fresh, claimed or busy is decided under one lock: a caller that saw
+    // the memo stale and claimed it later would throw away the scan another
+    // had just stored, and everyone would wait for the same scan again.
+    let mut waited = 0
+    loop {
+        match memo_enter(key, dirmtime, dirsize, waited >= 2) {
+            Entered::Fresh(found) => return Ok(found)
+            Entered::Claimed => break
+            Entered::Busy => {
+                wait_for_scan(key)
+                waited += 1
+            }
+        }
+    }
+    let outcome = scan_once(fullpath, includefiles, dirname, audience, serverroot, siteflags)
+    match outcome {
+        Ok(listing) => {
+            let shared = Arc::new(listing)
+            memo_store(key, dirmtime, dirsize, Arc::clone(&shared))
+            Ok(shared)
+        }
+        Err(failure) => {
+            memo_release(key)
+            Err(failure)
+        }
+    }
+}
+
+/// One directory's modification stamp, which is the cheap freshness signal a
+/// memo hit answers from without reading the directory at all.
+fn dir_stamp(fullpath: &str) -> (i64, u64) {
+    match fs::stat(fullpath) {
+        Ok(meta) => (fs::mtime_secs(&meta), meta.len())
+        Err(_) => (0, 0)
+    }
+}
+
+/// What a caller finds in the memo for its key.
+enum Entered {
+    /// A scan that still answers.
+    Fresh(Arc<Listing>)
+    /// Nothing usable, and this caller now owns the scan.
+    Claimed
+    /// Another caller is scanning.
+    Busy
+}
+
+/// The memoized scan of `key` when it is fresh; otherwise the claim to scan
+/// it, unless another caller holds one it can still be trusted to finish.
+/// `force` takes the claim from such a caller, for one that has waited.
+fn memo_enter(key: &str, dirmtime: i64, dirsize: u64, force: bool) -> Entered {
+    let mut guard = MEMO.lock()
+    let entries = &mut *guard
+    let mut index = 0
+    while index < entries.len() {
+        if entries[index].key != key {
+            index += 1
+            continue
+        }
+        let entry = &entries[index]
+        match &entry.result {
+            Some(found) => {
+                if entry.dirmtime == dirmtime && entry.dirsize == dirsize &&
+                    entry.computed.elapsed() < Duration::from_secs(MEMO_TTL_SECS) {
+                    return Entered::Fresh(Arc::clone(found))
+                }
+            }
+            None => {
+                if !force && entry.computed.elapsed() < Duration::from_secs(INFLIGHT_TRUST_SECS) {
+                    return Entered::Busy
+                }
+            }
+        }
+        let _dropped = entries.swap_remove(index)
+    }
+    if entries.len() >= MEMO_MAX {
+        entries.clear()
+    }
+    entries.push(
+        MemoEntry {
+            key: key.to_string(),
+            dirmtime: 0,
+            dirsize: 0,
+            computed: Instant::now(),
+            result: None,
+        },
+    )
+    Entered::Claimed
+}
+
+/// Waits, bounded, for whoever claimed `key` to finish.
+fn wait_for_scan(key: &str) {
+    let mut guard = MEMO.lock()
+    for rounds in 0..40 {
+        let mut busy = false
+        let entries = &*guard
+        for entry in entries {
+            if entry.key == key &&
+                entry.computed.elapsed() < Duration::from_secs(INFLIGHT_TRUST_SECS) {
+                if let None = &entry.result {
+                    busy = true
+                }
+            }
+        }
+        if !busy {
+            return
+        }
+        let _ = MEMO_READY.wait_timeout(&mut guard, Duration::from_millis(50))
+    }
+}
+
+/// Records a finished scan and wakes everyone waiting on it.
+fn memo_store(key: &str, dirmtime: i64, dirsize: u64, listing: Arc<Listing>) {
+    let mut guard = MEMO.lock()
+    let entries = &mut *guard
+    for index in 0..entries.len() {
+        if entries[index].key == key {
+            entries[index].result = Some(listing)
+            entries[index].dirmtime = dirmtime
+            entries[index].dirsize = dirsize
+            entries[index].computed = Instant::now()
+            MEMO_READY.notify_all()
+            return
+        }
+    }
+    entries.push(
+        MemoEntry {
+            key: key.to_string(),
+            dirmtime,
+            dirsize,
+            computed: Instant::now(),
+            result: Some(listing),
+        },
+    )
+    MEMO_READY.notify_all()
+}
+
+/// Drops every memoized scan of `path` or a directory beneath it.
+///
+/// Called by `auth::scope::audit` after a mutation. The memo answers a repeat
+/// request for up to a second without touching the filesystem, which is right
+/// for a page load's burst of listings and wrong the instant a file is renamed:
+/// the browser re-lists immediately after a mutation, and without this it would
+/// be handed the pre-mutation answer. A directory's own scan goes stale when an
+/// entry inside it changes, so the parents are dropped too — which is why the
+/// comparison is on the prefix and not on equality.
+pub fn invalidate(path: &str) {
+    let mut guard = MEMO.lock()
+    let entries = &mut *guard
+    let mut index = 0
+    while index < entries.len() {
+        // The key is `fullpath\nserverroot\nincludefiles`, so the directory is
+        // everything before the first newline.
+        let key = entries[index].key.clone()
+        let directory = match key.split_once('\n') {
+            Some(found) => found.0.to_string()
+            None => key.clone()
+        }
+        // `path` itself, a directory under it, or a parent of it: all three can
+        // have a stale listing after a change at `path`.
+        if directory == path || resolve::under(&directory, path) ||
+            resolve::under(path, &directory) {
+            let _dropped = entries.swap_remove(index)
+        } else {
+            index += 1
+        }
+    }
+    MEMO_READY.notify_all()
+}
+
+/// Drops a failed scan's marker so the next caller retries instead of waiting.
+fn memo_release(key: &str) {
+    let mut guard = MEMO.lock()
+    let entries = &mut *guard
+    let mut index = 0
+    while index < entries.len() {
+        if entries[index].key == key {
+            let _dropped = entries.swap_remove(index)
+        } else {
+            index += 1
+        }
+    }
+    MEMO_READY.notify_all()
+}
+
+// ---------------------------------------------------------------------------
+/// Reads one directory into a [`Listing`].
+fn scan_once(
+    fullpath: &str,
+    includefiles: bool,
+    dirname: &str,
+    audience: Audience,
+    serverroot: &str,
+    siteflags: i64,
+) -> Result<Listing, (String, &'static str)> {
+    let entries = fs::read_dir(fullpath).map_err(
+        fn(why) { (format("Could not read {dirname}: {}", why.message()), "io-failed") },
+    )?
+    // Built once for the whole directory: every child shares the same ancestor
+    // chain, so the expensive part of the hidden check is paid once here rather
+    // than once per child.
+    let canonical_scope = resolve::realpath_text(serverroot)
+    let policy = ListingPolicy::for_listed_dir(serverroot, fullpath, audience)
+    // With containment on, an out-of-scope symlink target's size and mtime are
+    // not ours to show, so such an entry is stat'd through the link.
+    let contained = (siteflags & flags::ALLOW_SYMLINK_TARGETS_OUTSIDE_ROOT) == 0 ||
+        (siteflags & flags::RESTRICT_SYMLINK_TARGETS) != 0
+    let mut dirs: Vec<String> = Vec::with_capacity(entries.len())
+    let mut dirinfos: Vec<FileEntry> = Vec::new()
+    let mut files: Vec<FileEntry> = Vec::new()
+    for entry in &entries {
+        // A name that is not UTF-8 cannot be put in a JSON body;
+        // PaferaFileServer skips it rather than lossily replacing it.
+        let Ok(name) = String::from_utf8(entry.name.clone()) else {
+            continue
+        }
+        let child = format("{fullpath}/{name}")
+        let is_symlink = entry.kind == 4
+        let metadata = if contained && is_symlink &&
+            !symlink_target_in_scope(&child, &canonical_scope) {
+            fs::lstat(&child)
+        } else {
+            fs::stat(&child)
+        }
+        let is_dir = match &metadata {
+            Ok(found) => found.is_dir()
+            Err(_) => false
+        }
+        if is_dir {
+            // Trash (`*.deleted`) IS listed, in the folder it was deleted from,
+            // so it can be selected and undeleted in place.
+            if policy.hidden_with(&child, is_symlink) {
+                continue
+            }
+            if includefiles {
+                dirinfos.push(
+                    match &metadata {
+                        Ok(found) => entry_of(&name, found)
+                        Err(_) => missing_entry(&name)
+                    },
+                )
+            }
+            dirs.push(name)
+        } else if includefiles {
+            if name.ends_with(PART_SUFFIX) || reserved::is_reserved(&child, audience) {
+                continue
+            }
+            files.push(
+                match &metadata {
+                    Ok(found) => entry_of(&name, found)
+                    Err(_) => missing_entry(&name)
+                },
+            )
+        }
+    }
+    dirs.sort_by(by_dir_name)
+    if includefiles {
+        dirinfos.sort_by(by_entry_name)
+        files.sort_by(by_entry_name)
+    }
+    // A platform with no `statvfs`, or a root that vanished, reports 0 so the
+    // frontend silently omits the free-space figure.
+    let freespace = match fs::space(serverroot) {
+        Ok((available, _total)) => available
+        Err(_) => 0
+    }
+    Ok(
+        Listing {
+            dirs,
+            dirinfos,
+            files,
+            freespace,
+        },
+    )
+}
+
+/// Whether a symlink's target is inside the served root.
+fn symlink_target_in_scope(link: &str, scope: &Option<String>) -> bool {
+    let Some(base) = scope else {
+        return true
+    }
+    match resolve::realpath_text(link) {
+        Some(canonical) => resolve::under(&canonical, base)
+        None => false
+    }
+}
+
+/// A [`FileEntry`] from metadata that was already fetched.
+fn entry_of(filename: &str, metadata: &std::fs::Metadata) -> FileEntry {
+    let mut entry_flags = 0
+    if metadata.is_dir() {
+        entry_flags |= FileEntry::IS_DIR
+    } else if metadata.is_file() {
+        entry_flags |= FileEntry::IS_FILE
+    }
+    if metadata.is_symlink() {
+        entry_flags |= FileEntry::IS_SYMLINK
+    }
+    FileEntry {
+        filename: filename.to_string(),
+        size: metadata.len(),
+        modified: fs::mtime_secs(metadata),
+        flags: entry_flags,
+    }
+}
+
+/// The row for an entry whose metadata could not be read: `{name,0,0,0}`.
+fn missing_entry(filename: &str) -> FileEntry {
+    FileEntry {
+        filename: filename.to_string(),
+        size: 0,
+        modified: 0,
+        flags: 0,
+    }
+}
+
+fn by_dir_name(a: &String, b: &String) -> std::cmp::Ordering {
+    natsort::compare(a, b)
+}
+
+fn by_entry_name(a: &FileEntry, b: &FileEntry) -> std::cmp::Ordering {
+    natsort::compare(&a.filename, &b.filename)
+}
+
+#[test]
+fn the_window_splits_at_the_dirs_files_boundary() {
+    let whole = window_bounds(3, 10, 0, 0)
+    assert(whole.0 == 0 && whole.1 == 3 && whole.2 == 0 && whole.3 == 7, "no window")
+    assert(!whole.4, "and nothing is truncated")
+    let middle = window_bounds(3, 10, 2, 4)
+    assert(middle.0 == 2 && middle.1 == 3, "the window starts in the dirs")
+    assert(middle.2 == 0 && middle.3 == 3, "and spills into the files")
+    assert(middle.4, "with entries left over")
+    let past = window_bounds(3, 10, 20, 5)
+    assert(past.0 == 3 && past.1 == 3 && past.2 == 7 && past.3 == 7, "past the end is empty")
+}
+
+#[test]
+fn an_if_none_match_hit_is_exact_or_star() {
+    assert(if_none_match_hits(Some("\"abc\""), "\"abc\""), "the same tag")
+    assert(if_none_match_hits(Some("*"), "\"abc\""), "star matches any")
+    assert(if_none_match_hits(Some("W/\"abc\""), "\"abc\""), "a weak tag matches")
+    assert(if_none_match_hits(Some("\"x\", \"abc\""), "\"abc\""), "a list is walked")
+    assert(!if_none_match_hits(Some("\"xyz\""), "\"abc\""), "a different tag misses")
+    assert(!if_none_match_hits(None, "\"abc\""), "no header misses")
+}
+
+#[test]
+fn the_etag_moves_when_the_listing_does() {
+    let mut dirs: Vec<String> = Vec::new()
+    dirs.push("a")
+    let mut dirinfos: Vec<FileEntry> = Vec::new()
+    dirinfos.push(
+        FileEntry {
+            filename: "a",
+            size: 1,
+            modified: 2,
+            flags: FileEntry::IS_DIR,
+        },
+    )
+    let files: Vec<FileEntry> = Vec::new()
+    let first = listing_etag(&dirs, &dirinfos, &files, 1, 0, 0, 0, true, false)
+    let again = listing_etag(&dirs, &dirinfos, &files, 1, 0, 0, 0, true, false)
+    assert(first == again, "the same listing is the same tag")
+    let windowed = listing_etag(&dirs, &dirinfos, &files, 1, 0, 0, 10, true, false)
+    assert(first != windowed, "a different window is a different tag")
+    let nofiles = listing_etag(&dirs, &dirinfos, &files, 1, 0, 0, 0, false, false)
+    assert(first != nofiles, "and so is a different shape")
+    assert(first.starts_with("\"") && first.ends_with("\""), "a quoted tag")
+    assert(first.len() == 18, "16 hex digits in quotes")
+}
+
+#[test]
+fn a_negative_offset_clamps_to_zero() {
+    assert(clamp_usize(-5) == 0, "a negative offset is not a wrap")
+    assert(clamp_usize(7) == 7, "and a positive one is itself")
+}
+
+#[test]
+fn one_caller_claims_a_stale_scan_and_the_rest_wait() {
+    let key = "test\none_caller_claims"
+    match memo_enter(key, 1, 2, false) {
+        Entered::Claimed => {}
+        _ => panic("the first caller claims")
+    }
+    match memo_enter(key, 1, 2, false) {
+        Entered::Busy => {}
+        _ => panic("the second waits")
+    }
+    let listing = Listing {
+        dirs: Vec::new(),
+        dirinfos: Vec::new(),
+        files: Vec::new(),
+        freespace: 7,
+    }
+    memo_store(key, 1, 2, Arc::new(listing))
+    // A caller that looked before the scan was stored finds it, not a claim.
+    match memo_enter(key, 1, 2, false) {
+        Entered::Fresh(found) => assert_eq(found.freespace, 7)
+        _ => panic("the stored scan answers")
+    }
+    // A changed directory is scanned again, by one caller.
+    match memo_enter(key, 3, 2, false) {
+        Entered::Claimed => {}
+        _ => panic("a changed stamp claims")
+    }
+    match memo_enter(key, 3, 2, true) {
+        Entered::Claimed => {}
+        _ => panic("a caller that waited takes the claim")
+    }
+    memo_release(key)
+}
+
+#[test]
+fn each_key_is_read_or_refused() {
+    let cases: [(&str, &str); 8] = [
+        ("{}", "/|0|0|0"),
+        ("{\"foldername\":\"/d\",\"includefiles\":1,\"offset\":-5,\"limit\":2}", "/d|1|-5|2"),
+        ("{\"limit\":2.0}", "invalid type for `limit`: expected an integer"),
+        ("{\"path\":1,\"includefiles\":true}", "invalid type for `path`: expected a string"),
+        (
+            "{\"includefiles\":true,\"offset\":\"x\"}",
+            "invalid type for `includefiles`: expected an integer",
+        ),
+        ("{\"offset\":null}", "invalid type for `offset`: expected an integer"),
+        ("{\"limit\":1.5}", "invalid type for `limit`: expected an integer"),
+        ("[]", "the request body was empty, too large, or unreadable"),
+    ]
+    for case in &cases {
+        let body = json::from_str::<json::Value>(case.0).unwrap()
+        let got = match parse_listing_request(&body) {
+            Ok(found) => format(
+                "{}|{}|{}|{}",
+                found.dirname,
+                found.includefiles,
+                found.offset,
+                found.limit,
+            )
+            Err(why) => why
+        }
+        assert_eq(got.as_str(), case.1)
+    }
+}

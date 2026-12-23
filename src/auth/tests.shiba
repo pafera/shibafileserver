@@ -1,0 +1,545 @@
+//! Tests for the session cookie, the credential stores, the limiter's schedule,
+//! the policy table and the scope arithmetic. The TOTP vectors are here too.
+use std::json
+use std::thread
+use std::time::Duration
+use std::time::Instant
+
+use pkg::auth::access
+use pkg::auth::policy
+use pkg::auth::ratelimit
+use pkg::auth::scope
+use pkg::auth::scope::AccessLevel
+use pkg::auth::session
+use pkg::auth::tokens
+use pkg::auth::totp
+use pkg::auth::users
+use pkg::config::load::StaticConfig
+use pkg::routes
+
+/// The RFC 6238 SHA-1 secret: the ASCII digits 1 to 0 twice.
+const RFC_SECRET: &[u8] = b"12345678901234567890"
+
+#[test]
+fn totp_rfc6238_sha1_vectors() {
+    let cases: [(i64, &str); 6] = [
+        (59, "287082"),
+        (1111111109, "081804"),
+        (1111111111, "050471"),
+        (1234567890, "005924"),
+        (2000000000, "279037"),
+        (20000000000, "353130"),
+    ]
+    for case in &cases {
+        let at = case.0
+        let expected = case.1
+        assert(totp::code_text(RFC_SECRET, at) == expected, "a RFC 6238 vector")
+    }
+}
+
+#[test]
+fn a_code_is_accepted_one_step_either_side() {
+    let secret: &[u8] = b"skew-test-secret-1234"
+    let at: i64 = 1700000000
+    let earlier = totp::code_text(secret, at - 30)
+    assert(totp::matching_step(secret, &earlier, at) != None, "one step back")
+    let later = totp::code_text(secret, at + 30)
+    assert(totp::matching_step(secret, &later, at) != None, "one step forward")
+    let far = totp::code_text(secret, at + 120)
+    assert(totp::matching_step(secret, &far, at) == None, "two steps forward")
+    assert(totp::matching_step(secret, "12345", at) == None, "five digits")
+    assert(totp::matching_step(secret, "abcdef", at) == None, "not digits")
+}
+
+#[test]
+fn a_code_cannot_be_replayed() {
+    let secret: &[u8] = b"replay-guard-secret!"
+    let at: i64 = 1700000000
+    let code = totp::code_text(secret, at)
+    assert(totp::verify(secret, &code, at), "the first use")
+    assert(!totp::verify(secret, &code, at), "the replay")
+    let next = totp::code_text(secret, at + 30)
+    assert(totp::verify(secret, &next, at + 30), "the next step")
+    assert(!totp::verify(secret, &code, at), "the old code stays spent")
+}
+
+#[test]
+fn a_secret_is_pasted_with_spaces_and_dashes() {
+    let plain = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+    let spaced = "jbsw y3dp ehpk 3pxp jbsw y3dp ehpk 3pxp"
+    let dashed = "JBSW-Y3DP-EHPK-3PXP-JBSW-Y3DP-EHPK-3PXP"
+    let expected = totp::decode_secret(plain).unwrap()
+    assert(expected.len() == 20, "twenty bytes")
+    assert(totp::decode_secret(spaced).unwrap().len() == 20, "spaces and lower case")
+    assert(totp::decode_secret(dashed).unwrap().len() == 20, "dashes")
+    assert(totp::decode_secret("MZXW6YTB").unwrap().len() == 5, "a short secret decodes")
+}
+
+#[test]
+fn a_short_or_broken_secret_is_refused() {
+    assert(totp::usable_secret("").is_none(), "empty")
+    assert(totp::usable_secret("MY======").is_none(), "one byte is too short")
+    assert(totp::usable_secret("not base32").is_none(), "not base32")
+    assert(
+        totp::usable_secret("JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP").is_some(),
+        "twenty bytes is enough",
+    )
+}
+
+#[test]
+fn a_new_secret_is_twenty_bytes_of_base32() {
+    let secret = totp::new_secret()
+    assert(secret.len() == 32, "32 characters")
+    assert(totp::decode_secret(&secret).unwrap().len() == 20, "twenty bytes")
+    assert(totp::new_secret() != secret, "two draws differ")
+}
+
+#[test]
+fn the_otpauth_uri_is_what_an_app_reads() {
+    let uri = totp::otpauth_uri("box", "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP")
+    assert(
+        uri == "otpauth://totp/box?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=ShibaFileServer&digits=6&period=30",
+        "the URI",
+    )
+}
+
+// --------------------------------------------------------------------------
+// scopes
+#[test]
+fn a_scope_is_normalized_with_a_floor_at_the_root() {
+    let cases: [(&str, &str); 8] = [
+        ("", "/"),
+        ("/", "/"),
+        ("/a", "/a"),
+        ("a", "/a"),
+        ("/a/b", "/a/b"),
+        ("/a/../b", "/b"),
+        ("/../../etc", "/etc"),
+        ("/a//b/./c/", "/a/b/c"),
+    ]
+    for case in &cases {
+        assert(scope::normalize_scope(case.0) == case.1, "a scope normalizes to its remainder")
+    }
+}
+
+#[test]
+fn a_principal_without_a_level_can_read_only_an_open_server() {
+    let anonymous = scope::Principal::anonymous("/tmp")
+    assert(anonymous.can_read(false), "an open server is readable")
+    assert(!anonymous.can_read(true), "a private one is not")
+    assert(!anonymous.allows(&AccessLevel::Read), "and it holds no tier")
+}
+
+#[test]
+fn a_tier_reaches_its_own_level_and_below() {
+    assert(AccessLevel::Write.allows(&AccessLevel::Read), "write reaches read")
+    assert(AccessLevel::Write.allows(&AccessLevel::Write), "write reaches write")
+    assert(!AccessLevel::Write.allows(&AccessLevel::Admin), "write does not reach admin")
+    assert(AccessLevel::Shell.allows(&AccessLevel::Admin), "shell reaches admin")
+    assert(AccessLevel::Shell.capped() == AccessLevel::Write, "shell caps to write")
+    assert(AccessLevel::Write.capped() == AccessLevel::Read, "write caps to read")
+    assert(AccessLevel::Read.capped() == AccessLevel::Read, "read caps to itself")
+}
+
+// --------------------------------------------------------------------------
+// the session cookie
+#[test]
+fn a_session_round_trips_through_the_cookie() {
+    let key = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0"
+    let at: i64 = 1700000000
+    let mut original = session::Session::signed_in(
+        AccessLevel::Write,
+        "alice",
+        "/photos",
+        "stamp",
+        at,
+        7,
+    )
+    original.csrf_token = "c0ffee"
+    let value = session::encode(&original, key)
+    let Some(decoded) = session::decode(&value, key) else {
+        assert(false, "a session decodes")
+        return
+    }
+    assert(decoded.access_level == Some(AccessLevel::Write), "the tier survives")
+    assert(decoded.user_name == "alice", "the name survives")
+    assert(decoded.user_root == "/photos", "the scope survives")
+    assert(decoded.issued_at_epoch == 7, "the epoch survives")
+    assert(decoded.csrf_token == "c0ffee", "the token survives")
+}
+
+#[test]
+fn a_tampered_or_foreign_cookie_is_refused() {
+    let key = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0"
+    let other = "1111111111111111111111111111111111111111111111111111111111111111"
+    let value = session::encode(&session::Session::visitor(1700000000, 0), key)
+    assert(session::decode(&value, other).is_none(), "another key does not verify")
+    let mut bytes = value.into_bytes()
+    bytes[3] = if bytes[3] == b'A' {
+        66
+    } else {
+        65
+    }
+    let Ok(tampered) = String::from_utf8(bytes) else {
+        assert(false, "the value stays UTF-8")
+        return
+    }
+    assert(session::decode(&tampered, key).is_none(), "an edited payload does not")
+    assert(session::decode("nonsense", key).is_none(), "a value with no dot is refused")
+}
+
+#[test]
+fn a_cookie_name_carries_the_port() {
+    assert(session::cookie_name(9999) == "shiba_9999", "one server per port")
+}
+
+// --------------------------------------------------------------------------
+// the credential stores
+const USERS: &str = "{\"users\":[{\"name\":\"alice\",\"password\":\"plaintext\",\"level\":\"write\",\"root\":\"/photos\"},{\"name\":\"\",\"password\":\"x\"},{\"name\":\"bob\",\"password\":\"\",\"level\":\"read\"},{\"name\":\"carol\",\"password\":\"y\",\"level\":\"root\"},{\"name\":\"alice\",\"password\":\"dup\",\"level\":\"read\"},{\"name\":\"dave\",\"password\":\"z\",\"disabled\":true},{\"name\":\"erin\",\"password\":\"w\",\"level\":\"admin\",\"disabled\":\"no\"}]}"
+
+#[test]
+fn the_account_table_drops_what_cannot_be_a_credential() {
+    let document = json::parse(USERS).unwrap()
+    let accounts = users::load(&document, "/srv")
+    assert(accounts.len() == 2, "only the two usable accounts survive")
+    assert(accounts[0].name == "alice", "the first entry is kept")
+    assert(accounts[0].level == AccessLevel::Write, "its level is read")
+    assert(accounts[0].root == "/photos", "its scope is read")
+    assert(accounts[1].name == "erin", "the second entry is kept")
+    assert(accounts[1].level == AccessLevel::Admin, "a non-truthy disabled keeps it")
+}
+
+#[test]
+fn a_plaintext_account_password_identifies_its_account() {
+    let document = json::parse(USERS).unwrap()
+    let accounts = users::load(&document, "/srv")
+    match users::identify(&accounts, "plaintext") {
+        Some(index) => assert(index == 0, "the right account")
+        None => assert(false, "a plaintext password identifies its account")
+    }
+    assert(users::identify(&accounts, "wrong").is_none(), "a wrong password identifies nothing")
+    assert(users::identify(&accounts, "").is_none(), "an empty candidate matches nothing")
+}
+
+#[test]
+fn an_account_stamp_is_32_hex_and_changes_with_the_account() {
+    let document = json::parse(USERS).unwrap()
+    let accounts = users::load(&document, "/srv")
+    let stamp = users::stamp(&accounts[0])
+    assert(stamp.len() == 32, "16 bytes of hex")
+    assert(users::stamp(&accounts[0]) == stamp, "it is stable")
+    let mut changed = accounts[0].clone()
+    changed.password = "another"
+    assert(users::stamp(&changed) != stamp, "a password change moves it")
+    let mut releveled = accounts[0].clone()
+    releveled.level = AccessLevel::Admin
+    assert(users::stamp(&releveled) != stamp, "a level change moves it")
+}
+
+#[test]
+fn an_expired_token_identifies_nobody() {
+    let document = json::parse(
+        "{\"tokens\":[{\"name\":\"script\",\"token\":\"secret-token\",\"level\":\"read\",\"expires\":2000000000}]}",
+    ).unwrap()
+    let table = tokens::load(&document, "/srv")
+    assert(table.len() == 1, "one token")
+    assert(tokens::identify(&table, "secret-token", 1700000000).is_some(), "it works before expiry")
+    assert(tokens::identify(&table, "secret-token", 2000000001).is_none(), "and not after")
+    assert(tokens::identify(&table, "wrong", 1700000000).is_none(), "a wrong token matches nothing")
+}
+
+// --------------------------------------------------------------------------
+// the limiter
+#[test]
+fn five_failures_in_a_window_refuse_the_bucket() {
+    let bucket = "ratelimit-test-window"
+    let start: i64 = 1700000000
+    for index in 0..5 {
+        assert(
+            ratelimit::reserve(bucket, Some("guess"), start + index),
+            "the first five attempts are allowed",
+        )
+    }
+    match ratelimit::check(bucket, Some("guess"), start + 10) {
+        Err(wait) => assert(wait > 0, "the bucket is refused with a wait")
+        Ok(_) => assert(false, "the sixth attempt is refused")
+    }
+    if let Err(_) = ratelimit::check(bucket, Some("guess"), start + 61) {
+        assert(false, "the window rolls over")
+    }
+}
+
+#[test]
+fn a_success_refunds_its_slot_and_trusts_the_credential() {
+    let bucket = "ratelimit-test-refund"
+    let start: i64 = 1700000100
+    assert(ratelimit::reserve(bucket, Some("right"), start), "the attempt is allowed")
+    ratelimit::refund(bucket)
+    ratelimit::note_success(bucket, "right", start)
+    if let Err(_) = ratelimit::check(bucket, Some("right"), start + 5) {
+        assert(false, "a trusted credential bypasses the limiter")
+    }
+}
+
+#[test]
+fn ten_failures_lock_the_bucket_out_for_fifteen_minutes() {
+    let bucket = "ratelimit-test-lockout"
+    let start: i64 = 1700000200
+    for index in 0..10 {
+        let _ = ratelimit::reserve(bucket, Some("guess"), start + index * 61)
+    }
+    match ratelimit::check(bucket, Some("guess"), start + 700) {
+        Err(wait) => assert(wait > 0, "a lockout refuses with a wait")
+        Ok(_) => assert(false, "ten cumulative failures lock the bucket")
+    }
+}
+
+#[test]
+fn the_bucket_of_an_address_is_its_ip() {
+    assert(ratelimit::bucket_for("127.0.0.1:5000") == "127.0.0.1", "a v4 peer")
+    assert(ratelimit::bucket_for("[::1]:5000") == "::1/64", "a v6 peer folds to its /64")
+    assert(ratelimit::bucket_for("[::ffff:10.0.0.1]:80") == "10.0.0.1", "a mapped v4 peer")
+}
+
+// --------------------------------------------------------------------------
+// the policy table
+fn policy_has(method: &str, pattern: &str) -> bool {
+    for &row in &policy::TABLE {
+        if row.0 == method && row.1 == pattern {
+            return true
+        }
+    }
+    false
+}
+
+#[test]
+fn the_policy_table_names_exactly_the_registered_routes() {
+    for &(method, pattern) in &routes::TABLE {
+        // OPTIONS is not in the table: a preflight is not a route a caller can
+        // use, it is a CORS answer.
+        if method == "OPTIONS" {
+            continue
+        }
+        assert(policy_has(method, pattern), "a registered route has no policy row")
+    }
+    for &item in &policy::TABLE {
+        let (method, pattern) = (item.0, item.1)
+        let mut found = false
+        for &(other_method, other_pattern) in &routes::TABLE {
+            if other_method == method && other_pattern == pattern {
+                found = true
+            }
+        }
+        assert(found, "a policy row names a route nothing registers")
+    }
+}
+
+#[test]
+fn the_policy_table_lists_no_pair_twice() {
+    for (index, &item) in policy::TABLE.iter().enumerate() {
+        let (method, pattern) = (item.0, item.1)
+        for other in index + 1..policy::TABLE.len() {
+            assert(
+                method != policy::TABLE[other].0 || pattern != policy::TABLE[other].1,
+                "a policy row is listed twice",
+            )
+        }
+    }
+}
+
+#[test]
+fn the_catch_all_is_the_last_row() {
+    let last = policy::TABLE[policy::TABLE.len() - 1]
+    assert(last.1 == "/{tail:.*}", "the browse catch-all is scanned last")
+}
+
+#[test]
+fn a_route_resolves_to_its_own_policy() {
+    match policy::row_for("POST", "/_fileapi/delete") {
+        Some(row) => {
+            assert(row.2 == policy::WRITE, "delete is a WRITE route")
+            assert(row.3, "and it needs a CSRF token")
+            assert(row.4 == pkg::config::flags::DISABLE_DELETE, "gated on disable_delete")
+            assert(row.5, "which turns it off")
+        }
+        None => assert(false, "delete has a row")
+    }
+    match policy::row_for("GET", "/_fileapi/version") {
+        Some(row) => assert(row.2 == policy::PUBLIC, "version is public")
+        None => assert(false, "version has a row")
+    }
+    match policy::row_for("GET", "/some/folder") {
+        Some(row) => assert(row.2 == policy::PUBLIC, "the page shell renders for anyone")
+        None => assert(false, "the catch-all covers a browse path")
+    }
+}
+
+// --------------------------------------------------------------------------
+// session validity
+fn config_with(epoch: i64, max_age_hours: i64) -> StaticConfig {
+    let mut config = StaticConfig::bare("/tmp")
+    config.passwordepoch = epoch
+    config.sessionmaxagehours = max_age_hours
+    config
+}
+
+#[test]
+fn a_session_is_valid_only_inside_its_window() {
+    let config = config_with(3, 24)
+    let now: i64 = 1700000000
+    let session = session::Session::signed_in(AccessLevel::Read, "", "", "", now, 3)
+    assert(access::session_level(&session, &config, now) == Some(AccessLevel::Read), "fresh")
+    let mut stale_epoch = session.clone()
+    stale_epoch.issued_at_epoch = 2
+    assert(access::session_level(&stale_epoch, &config, now).is_none(), "an older epoch")
+    let mut from_the_future = session.clone()
+    from_the_future.issued_at = now + 301
+    assert(access::session_level(&from_the_future, &config, now).is_none(), "301 s ahead")
+    let mut slightly_ahead = session.clone()
+    slightly_ahead.issued_at = now + 299
+    assert(
+        access::session_level(&slightly_ahead, &config, now) == Some(AccessLevel::Read),
+        "299 s ahead is clock skew, not a forgery",
+    )
+    let mut expired = session.clone()
+    expired.issued_at = now - 24 * 3600
+    assert(access::session_level(&expired, &config, now).is_none(), "a day old")
+    let mut anonymous = session.clone()
+    anonymous.access_level = None
+    assert(access::session_level(&anonymous, &config, now).is_none(), "no tier is not a login")
+}
+
+#[test]
+fn a_session_that_names_an_account_must_match_its_stamp() {
+    let mut config = config_with(0, 24)
+    let now: i64 = 1700000000
+    config.document = json::parse(USERS).unwrap()
+    let accounts = users::load(&config.document, &config.serverroot)
+    let stamp = users::stamp(&accounts[0])
+    let session = session::Session::signed_in(
+        AccessLevel::Write,
+        "alice",
+        "/photos",
+        &stamp,
+        now,
+        0,
+    )
+    assert(
+        access::session_level(&session, &config, now) == Some(AccessLevel::Write),
+        "a matching stamp is a live account",
+    )
+    let mut forged = session.clone()
+    forged.account_stamp = "00000000000000000000000000000000"
+    assert(access::session_level(&forged, &config, now).is_none(), "a wrong stamp is refused")
+    let mut gone = session.clone()
+    gone.user_name = "nobody"
+    assert(access::session_level(&gone, &config, now).is_none(), "a deleted account is refused")
+}
+
+#[test]
+fn a_shared_password_session_needs_no_stamp() {
+    let config = config_with(0, 24)
+    let now: i64 = 1700000000
+    let session = session::Session::signed_in(AccessLevel::Admin, "", "", "", now, 0)
+    assert(
+        access::session_level(&session, &config, now) == Some(AccessLevel::Admin),
+        "a shared password has no account to match",
+    )
+}
+
+#[test]
+fn one_candidate_is_verified_by_one_caller() {
+    // The single-flight that keeps eight browser workers logging in with one
+    // password from spending eight limiter slots: the second caller of a
+    // candidate already in flight waits instead of verifying it again.
+    let key = "flight:one-candidate"
+    assert(access::claim_flight(key, 1000), "the first caller leads")
+    assert(!access::claim_flight(key, 1000), "the second waits for the answer")
+    assert(access::flight_live(key, 1000), "the flight is visible while it runs")
+    access::release_flight(key)
+    assert(!access::flight_live(key, 1000), "the flight is dropped")
+    assert(access::claim_flight(key, 1000), "the candidate is free again")
+    access::release_flight(key)
+}
+
+#[test]
+fn a_dead_leader_does_not_block_its_candidate() {
+    // A leader that panicked leaves its entry behind; without the age check
+    // every later attempt at the same candidate would wait on a flight that
+    // nobody will ever release.
+    let key = "flight:dead-leader"
+    assert(access::claim_flight(key, 2000), "the first caller leads")
+    assert(!access::claim_flight(key, 2000 + 10), "a fresh flight is respected")
+    assert(
+        access::claim_flight(key, 2000 + 31),
+        "a flight older than the stale limit is taken over",
+    )
+    access::release_flight(key)
+    assert(!access::flight_live(key, 2032), "the takeover left one entry")
+}
+
+#[test]
+fn a_follower_returns_within_50_ms_of_its_leader() {
+    let key = "flight:follower-wakes"
+    assert(access::claim_flight(key, 3000), "the first caller leads")
+    let follower = thread::spawn(
+        move fn() -> (bool, Instant) {
+            let answer = access::wait_flight("flight:follower-wakes", 3000)
+            (answer.is_none(), Instant::now())
+        },
+    )
+    thread::sleep(Duration::from_millis(100))
+    let released = Instant::now()
+    access::release_flight(key)
+    let (none, returned) = follower.join().unwrap()
+    assert(none, "no memo entry: the candidate did not verify")
+    let lag = returned.duration_since(released).as_millis()
+    assert(lag < 50, &format("the follower woke {lag} ms after the leader"))
+}
+
+#[test]
+fn a_token_or_account_entry_reads_mistyped_members_as_empty() {
+    let document = json!({
+        "tokens": [
+            "not an object",
+            {"name": "a", "token": "s", "level": "read", "expires": "soon", "root": 5},
+            {"name": "b", "token": "s", "level": "write", "expires": -3, "root": null},
+            {"name": "c", "token": "s", "level": 1},
+            {"name": "d", "token": "s"},
+            {"name": "h", "token": "s", "level": {"read": null}},
+            {"name": "e", "token": 7, "level": "read"},
+            {"name": "f", "token": "s", "level": "admin", "disabled": "yes"},
+            {"name": "a", "token": "t", "level": "shell"},
+            {"name": "g", "token": "s", "level": "shell", "expires": 1.5, "disabled": 0},
+            {"name": "j", "token": "s", "level": "read", "expires": null},
+            {"name": "i", "token": "s", "level": "read", "root": 5},
+        ],
+        "users": [
+            "not an object",
+            {"name": "a", "password": "p", "level": "read", "quotabytes": "lots", "root": 5},
+            {"name": "b", "password": "p", "level": "write", "quotabytes": -3},
+            {"name": "c", "password": "p", "level": "Read"},
+            {"name": "d", "password": "p", "level": null},
+            {"name": "", "password": "p", "level": "read"},
+            {"name": "f", "password": "p", "level": "admin", "disabled": true},
+            {"name": "a", "password": "q", "level": "shell"},
+            {"name": "g", "password": "p", "level": "shell", "quotabytes": 2.0},
+        ],
+    })
+    let root = scope::resolve_configured_root("/srv", "")
+    let found = tokens::load(&document, "/srv")
+    assert_eq(found.len(), 3)
+    assert(found[0].name == "b" && found[0].expires == -3, "a negative expiry is kept")
+    assert(found[0].level == AccessLevel::Write && found[0].root == root, "b")
+    assert(found[1].name == "a" && found[1].token == "t", "the first `a` has a mistyped expiry")
+    assert(found[2].name == "i" && found[2].expires == 0 && found[2].root == root, "no expiry")
+    let accounts = users::load(&document, "/srv")
+    assert_eq(accounts.len(), 3)
+    assert(accounts[0].name == "a" && accounts[0].password == "p", "a")
+    assert(accounts[0].quotabytes == 0 && accounts[0].root == root, "mistyped quota and root")
+    assert(accounts[1].name == "b" && accounts[1].quotabytes == -3, "a negative quota is kept")
+    assert(accounts[2].name == "g" && accounts[2].quotabytes == 0, "a float is not an integer")
+    assert(accounts[2].level == AccessLevel::Shell, "g's level")
+    assert_eq(tokens::load(&json!({"tokens": {"name": "a"}}), "/srv").len(), 0)
+    assert_eq(users::load(&json!([]), "/srv").len(), 0)
+}

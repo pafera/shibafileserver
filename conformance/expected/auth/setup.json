@@ -1,0 +1,6 @@
+[
+  {"status": 200},
+  {"json": {"configured": true, "restartneeded": false}, "status": 200},
+  {"status": 403},
+  {"json": {"canadmin": false, "canmanage": false, "canread": true, "canshell": false, "canwrite": true}, "status": 200}
+]

@@ -1,0 +1,810 @@
+//! Tests for path resolution, reserved names, folder policies and file names.
+//!
+//! Every test builds its own scratch directory under /tmp, so the process-wide
+//! root and policy caches never see the same key twice.
+use std::path::Path
+use std::random
+
+use pkg::config::flags
+use pkg::fsops::reserved::{Audience, Reserved}
+use pkg::fsops::{folderpolicy, names, resolve, reserved}
+use pkg::sys::fs
+use pkg::util::percent
+
+/// A fresh directory for one test.
+fn scratch(name: &str) -> String {
+    let directory = format("/tmp/sfs-test-{}-{name}", std::process::id())
+    let _cleared = fs::remove_tree(&directory)
+    if let Err(why) = fs::mkdir(&directory, 493) {
+        panic(&why.message())
+    }
+    directory
+}
+
+fn write(path: &str, text: &str) {
+    if let Err(why) = fs::write_file(path, text.as_bytes(), 420) {
+        panic(&why.message())
+    }
+}
+
+fn make_dir(path: &str) {
+    if let Err(why) = fs::mkdir_all(path) {
+        panic(&why.message())
+    }
+}
+
+fn link(target: &str, at: &str) {
+    if let Err(why) = fs::symlink(target, at) {
+        panic(&why.message())
+    }
+}
+
+fn path_of(dir: &str, name: &str) -> String {
+    resolve::join(dir, name)
+}
+
+fn canonical_of(path: &str) -> String {
+    resolve::realpath_text(path).unwrap()
+}
+
+fn policy_of(dir: &str) -> String {
+    path_of(dir, folderpolicy::POLICY_FILENAME)
+}
+
+// =====================================================================
+// Path resolution
+#[test]
+fn lexical_resolution_blocks_a_parent_escape() {
+    let root = scratch("lexical-escape")
+    assert(resolve::lexical(&root, "/../../etc/passwd").is_none(), "a `..` escape resolves")
+    assert(resolve::lexical(&root, "../x").is_none(), "a relative `..` escape resolves")
+    let _cleared = fs::remove_tree(&root)
+}
+
+/// `components()` yields the root first; `..` past the root must still be
+/// refused.
+#[test]
+fn lexical_resolution_refuses_a_parent_past_the_root() {
+    let root = scratch("lexical-root-parent")
+    for escape in ["/..", "/a/../..", "//a/..//..", "..", "/a/b/../../.."] {
+        assert(resolve::lexical(&root, escape).is_none(), &format("{escape} resolves"))
+    }
+    let canonical = canonical_of(&root)
+    assert(resolve::lexical(&root, "/a/..").unwrap() == canonical, "`/a/..` is the root")
+    assert(
+        resolve::lexical(&root, "//a//./b/").unwrap() == path_of(&canonical, "a/b"),
+        "repeated `/`",
+    )
+    let _cleared = fs::remove_tree(&root)
+}
+
+#[test]
+fn client_path_has_one_leading_slash() {
+    assert(resolve::client_path("") == "/", "empty")
+    assert(resolve::client_path("/") == "/", "the root")
+    assert(resolve::client_path("a/b") == "/a/b", "relative")
+    assert(resolve::client_path("/a//b/") == "/a/b", "absolute")
+}
+
+#[test]
+fn lexical_resolution_allows_a_normal_child() {
+    let root = scratch("lexical-child")
+    let resolved = resolve::lexical(&root, "/subdir/file.txt").unwrap()
+    assert(resolved == path_of(&canonical_of(&root), "subdir/file.txt"), "the joined path")
+    assert(resolve::lexical(&root, "/").unwrap() == canonical_of(&root), "the root itself")
+    assert(
+        resolve::lexical(&root, "/a/../b").unwrap() == path_of(&canonical_of(&root), "b"),
+        "`..` is normalized as text",
+    )
+    let _cleared = fs::remove_tree(&root)
+}
+
+#[test]
+fn display_path_strips_the_server_root() {
+    assert(
+        resolve::display_path("/home/u/served", "/home/u/served/docs/a.txt") == "/docs/a.txt",
+        "strips",
+    )
+    assert(resolve::display_path("/home/u/served", "/home/u/served") == "/", "the root is `/`")
+    // A path outside the root must NOT fall back to printing itself.
+    let shown = resolve::display_path("/home/u/served", "/etc/shadow")
+    assert(shown == "shadow", "outside the root only the file name is shown")
+    assert(!shown.contains("/etc"), "no layout leak")
+}
+
+#[test]
+fn display_root_matches_what_a_walk_produces() {
+    let root = scratch("display-root")
+    write(&path_of(&root, "a.txt"), "x")
+    let walkroot = resolve::lexical(&root, "/").unwrap()
+    let entry = path_of(&walkroot, "a.txt")
+    assert(
+        resolve::under(&entry, &resolve::display_root(&root)),
+        "display_root does not match the walk's own paths",
+    )
+    let _cleared = fs::remove_tree(&root)
+}
+
+#[test]
+fn default_refuses_the_planted_symlink() {
+    let outside = scratch("escape-outside")
+    let root = scratch("escape-root")
+    write(&path_of(&outside, "secret.txt"), "secret")
+    make_dir(&path_of(&root, "sub"))
+    write(&path_of(&root, "sub/file.txt"), "ok")
+    link(&outside, &path_of(&root, "escapedir"))
+    assert(
+        resolve::read_with_flags(&root, "/escapedir/secret.txt", 0, Audience::Served).is_none(),
+        "the restrictive default served an out-of-root symlink target",
+    )
+    assert(
+        resolve::read_with_flags(&root, "/sub/file.txt", 0, Audience::Served).is_some(),
+        "in-root content is unaffected",
+    )
+    let _cleared = fs::remove_tree(&root)
+    let _cleared = fs::remove_tree(&outside)
+}
+
+#[test]
+fn the_opt_out_reaches_through_the_symlink() {
+    let outside = scratch("optout-outside")
+    let root = scratch("optout-root")
+    write(&path_of(&outside, "secret.txt"), "secret")
+    link(&outside, &path_of(&root, "escapedir"))
+    let permissive = flags::ALLOW_SYMLINK_TARGETS_OUTSIDE_ROOT
+    let resolved = resolve::read_with_flags(
+        &root,
+        "/escapedir/secret.txt",
+        permissive,
+        Audience::Served,
+    )
+    let Some(found) = resolved else {
+        panic("the opt-out must follow the planted symlink")
+    }
+    assert(
+        canonical_of(&found) == canonical_of(&path_of(&outside, "secret.txt")),
+        "the opt-out follows the planted symlink",
+    )
+    let _cleared = fs::remove_tree(&root)
+    let _cleared = fs::remove_tree(&outside)
+}
+
+#[test]
+fn default_mode_returns_the_canonical_path() {
+    let root = scratch("canonical-mode")
+    make_dir(&path_of(&root, "sub"))
+    write(&path_of(&root, "sub/file.txt"), "ok")
+    let direct = resolve::read_with_flags(&root, "/sub/file.txt", 0, Audience::Served).unwrap()
+    assert(direct == canonical_of(&direct), "default mode returns the canonical path")
+    link(&path_of(&root, "sub"), &path_of(&root, "alias"))
+    let via_alias = resolve::read_with_flags(&root, "/alias/file.txt", 0, Audience::Served).unwrap()
+    assert(
+        via_alias == canonical_of(&path_of(&root, "sub/file.txt")),
+        "the caller receives the canonical target, not the alias",
+    )
+    let permissive = flags::ALLOW_SYMLINK_TARGETS_OUTSIDE_ROOT
+    let lexical = resolve::read_with_flags(
+        &root,
+        "/alias/file.txt",
+        permissive,
+        Audience::Served,
+    ).unwrap()
+    assert(
+        lexical == path_of(&canonical_of(&root), "alias/file.txt"),
+        "the opt-out keeps returning the lexical spelling",
+    )
+    let _cleared = fs::remove_tree(&root)
+}
+
+#[test]
+fn strict_resolution_is_canonical_and_contained() {
+    let outside = scratch("strict-outside")
+    let root = scratch("strict-root")
+    write(&path_of(&outside, "secret.txt"), "secret")
+    make_dir(&path_of(&root, "sub"))
+    write(&path_of(&root, "sub/file.txt"), "ok")
+    link(&outside, &path_of(&root, "escapedir"))
+    assert(
+        resolve::strict(&root, "/escapedir/secret.txt", Audience::Served).is_none(),
+        "strict refuses an out-of-root target",
+    )
+    let found = resolve::strict(&root, "/sub/file.txt", Audience::Served).unwrap()
+    assert(found == canonical_of(&found), "strict returns a canonical path")
+    make_dir(&path_of(&root, "secret"))
+    write(&policy_of(&path_of(&root, "secret")), "{\"hidden\": true}")
+    write(&path_of(&root, "secret/b.txt"), "b")
+    assert(
+        resolve::strict(&root, "/secret/b.txt", Audience::Served).is_none(),
+        "strict refuses a hidden subtree",
+    )
+    let _cleared = fs::remove_tree(&root)
+    let _cleared = fs::remove_tree(&outside)
+}
+
+#[test]
+fn an_entry_resolver_returns_the_link_not_its_target() {
+    let outside = scratch("entry-outside")
+    let root = scratch("entry-root")
+    make_dir(&path_of(&root, "real"))
+    link(&path_of(&root, "real"), &path_of(&root, "alias"))
+    link(&outside, &path_of(&root, "out"))
+    write(&path_of(&root, "plain.txt"), "x")
+    let alias = resolve::entry_for_write(&root, "/alias", 0, Audience::Served).unwrap()
+    assert(alias == path_of(&canonical_of(&root), "alias"), "the link, not its target")
+    let out = resolve::entry_for_write(&root, "/out/", 0, Audience::Served).unwrap()
+    assert(Path::new(&out).file_name().unwrap() == "out", "the trailing slash is normalized")
+    let plain = resolve::entry_for_write(&root, "/plain.txt", 0, Audience::Served).unwrap()
+    assert(
+        plain == resolve::for_write(&root, "/plain.txt", 0, Audience::Served).unwrap(),
+        "a non-link is for_write",
+    )
+    assert(resolve::entry_for_write(&root, "/missing", 0, Audience::Served).is_err(), "missing")
+    assert(resolve::entry_for_write(&root, "/../x", 0, Audience::Served).is_err(), "escape")
+    let _cleared = fs::remove_tree(&root)
+    let _cleared = fs::remove_tree(&outside)
+}
+
+#[test]
+fn a_creation_target_behind_an_escaping_symlink_is_refused() {
+    let outside = scratch("new-outside")
+    let root = scratch("new-root")
+    make_dir(&path_of(&root, "sub"))
+    link(&outside, &path_of(&root, "escapedir"))
+    assert(
+        resolve::new_under_root(&root, "/escapedir/newfile", Audience::Served).is_none(),
+        "a creation target behind an out-of-root symlink was accepted",
+    )
+    assert(
+        resolve::new_for_write(&root, "/escapedir/newfile", Audience::Served).is_err(),
+        "the write-side form accepted it",
+    )
+    let _cleared = fs::remove_tree(&root)
+    let _cleared = fs::remove_tree(&outside)
+}
+
+#[test]
+fn ordinary_creation_targets_still_resolve() {
+    let root = scratch("new-ordinary")
+    make_dir(&path_of(&root, "sub"))
+    let canonical = canonical_of(&root)
+    assert(
+        resolve::new_under_root(&root, "/sub/newfile.txt", Audience::Served).unwrap() == path_of(
+            &canonical,
+            "sub/newfile.txt",
+        ),
+        "an existing parent",
+    )
+    assert(
+        resolve::new_under_root(&root, "/a/b/c", Audience::Served).unwrap() == path_of(
+            &canonical,
+            "a/b/c",
+        ),
+        "several missing levels",
+    )
+    assert(resolve::new_under_root(&root, "/", Audience::Served).unwrap() == canonical, "the root")
+    assert(resolve::new_for_write(&root, "/sub/newfile.txt", Audience::Served).is_ok(), "writable")
+    assert(
+        resolve::new_under_root(&root, "/../../etc/passwd", Audience::Served).is_none(),
+        "a `..` escape",
+    )
+    let _cleared = fs::remove_tree(&root)
+}
+
+#[test]
+fn an_in_root_symlink_resolves_to_its_target() {
+    let root = scratch("new-alias")
+    make_dir(&path_of(&root, "sub"))
+    link(&path_of(&root, "sub"), &path_of(&root, "alias"))
+    assert(
+        resolve::new_under_root(&root, "/alias/newfile", Audience::Served).unwrap() == path_of(
+            &canonical_of(&root),
+            "sub/newfile",
+        ),
+        "the write lands where the alias points",
+    )
+    let _cleared = fs::remove_tree(&root)
+}
+
+#[test]
+fn a_dangling_symlink_is_refused() {
+    let outside = scratch("dangling-outside")
+    let root = scratch("dangling-root")
+    link(&path_of(&outside, "gone"), &path_of(&root, "dangling"))
+    assert(
+        resolve::new_under_root(&root, "/dangling", Audience::Served).is_none(),
+        "a dangling link is a write outside the root",
+    )
+    let _cleared = fs::remove_tree(&root)
+    let _cleared = fs::remove_tree(&outside)
+}
+
+#[test]
+fn authorize_mutation_refuses_the_root_and_protected_subtrees() {
+    let root = scratch("authorize")
+    let canonical = canonical_of(&root)
+    let Err(err) = resolve::authorize_mutation(&root, &canonical, Audience::Served) else {
+        panic("the served root was authorized for mutation")
+    }
+    assert(err.code == "unsupported", "the root is unsupported, not missing")
+    make_dir(&path_of(&root, "open"))
+    write(&path_of(&root, "open/a.txt"), "a")
+    assert(
+        resolve::authorize_mutation(&root, &path_of(&canonical, "open"), Audience::Served).is_ok(),
+        "an ordinary directory may be changed",
+    )
+    make_dir(&path_of(&root, "ro"))
+    write(&policy_of(&path_of(&root, "ro")), "{\"readonly\": true}")
+    write(&path_of(&root, "ro/b.txt"), "b")
+    let Err(err) = resolve::authorize_mutation(
+        &root,
+        &path_of(&canonical, "ro"),
+        Audience::Served,
+    ) else {
+        panic("a read-only directory was authorized")
+    }
+    assert(err.code == "unsupported", "read-only is unsupported")
+    let Err(err) = resolve::authorize_mutation(
+        &root,
+        "/not/under/the/root",
+        Audience::Served,
+    ) else {
+        panic("a path outside the root was authorized")
+    }
+    assert(err.code == "not-found", "outside the root is not found")
+    let _cleared = fs::remove_tree(&root)
+}
+
+#[test]
+fn resolve_file_paths_reports_each_failure() {
+    let root = scratch("batch")
+    write(&path_of(&root, "a.txt"), "a")
+    make_dir(&path_of(&root, "ro"))
+    write(&policy_of(&path_of(&root, "ro")), "{\"readonly\": true}")
+    write(&path_of(&root, "ro/b.txt"), "b")
+    let files = ["/a.txt".to_string(), "/missing.txt", "/ro/b.txt", "/%zz"]
+    let (found, errors) = resolve::resolve_file_paths(&root, &files, 0, Audience::Served)
+    assert(found.len() == 1, "only the writable file resolves")
+    assert(errors.len() == 3, "one error per refused item")
+    assert(errors[0] == "/missing.txt was not found", "a missing file")
+    assert(errors[1].starts_with("/ro/b.txt: "), "a read-only file names its path")
+    let _cleared = fs::remove_tree(&root)
+}
+
+// =====================================================================
+// Reserved names
+fn with(root: &str, config: &str, thumbs: &str) -> Reserved {
+    reserved::build(root, Some(config), thumbs)
+}
+
+#[test]
+fn a_config_dir_inside_the_root_is_refused_whole() {
+    let root = scratch("reserved-inside")
+    let config = path_of(&root, ".config/shibafileserver")
+    make_dir(&config)
+    let set = with(&root, &config, &path_of(&config, "thumbnails"))
+    let canonical = canonical_of(&config)
+    assert(set.dirs.len() == 2, "the config dir and the thumbnail cache are refused whole")
+    assert(set.dirs[0] == canonical, "under its canonical spelling")
+    assert(set.filedirs.len() == 0, "nothing is refused by name")
+    assert(
+        reserved::is_reserved_in(
+            &set,
+            &path_of(&canonical, "shibafileserver.cfg"),
+            Audience::Served,
+        ),
+        "the config file itself",
+    )
+    let _cleared = fs::remove_tree(&root)
+}
+
+#[test]
+fn a_config_dir_that_is_the_root_reserves_only_its_own_files() {
+    let root = scratch("reserved-is-root")
+    let set = with(&root, &root, &path_of(&root, "thumbnails"))
+    let canonical = canonical_of(&root)
+    assert(set.filedirs.len() == 1, "the root refuses files by name")
+    assert(set.filedirs[0] == canonical, "its own directory")
+    assert(
+        reserved::is_reserved_in(
+            &set,
+            &path_of(&canonical, "shibafileserver.cfg"),
+            Audience::Served,
+        ),
+        "the config file",
+    )
+    assert(
+        reserved::is_reserved_in(
+            &set,
+            &path_of(&canonical, "SHIBAFILESERVER.KEY"),
+            Audience::Served,
+        ),
+        "case-insensitively",
+    )
+    assert(
+        !reserved::is_reserved_in(&set, &path_of(&canonical, "holiday.jpg"), Audience::Served),
+        "an ordinary file in the root is served",
+    )
+    let _cleared = fs::remove_tree(&root)
+}
+
+#[test]
+fn an_extraction_staging_dir_is_reserved() {
+    assert(reserved::is_reserved("/srv/a/.shiba-extract-1f/x.txt", Audience::Served), "staging")
+    assert(reserved::is_reserved("/srv/a/.SHIBA-EXTRACT-1f", Audience::Served), "any case")
+    assert(!reserved::is_reserved("/srv/a/shiba-extract-1f", Audience::Served), "not the prefix")
+    // Staging is not a permission question and is refused to everyone.
+    assert(reserved::is_reserved("/srv/a/.shiba-extract-1/x", Audience::Shell), "shell too")
+}
+
+#[test]
+fn an_ancestor_of_the_config_dir_contains_it() {
+    let root = scratch("reserved-ancestor")
+    let config = path_of(&root, ".config/shibafileserver")
+    make_dir(&config)
+    let set = with(&root, &config, &path_of(&config, "thumbnails"))
+    let canonical = canonical_of(&root)
+    assert(
+        reserved::contains_reserved_in(&set, &path_of(&canonical, ".config"), Audience::Served),
+        "the parent",
+    )
+    assert(reserved::contains_reserved_in(&set, &canonical, Audience::Served), "the root")
+    assert(
+        !reserved::contains_reserved_in(&set, &path_of(&config, "thumbnails"), Audience::Served),
+        "a reserved dir is not its own ancestor",
+    )
+    assert(
+        !reserved::contains_reserved_in(
+            &set,
+            &path_of(&canonical, ".config/other"),
+            Audience::Served,
+        ),
+        "an unrelated sibling",
+    )
+    assert(
+        !reserved::contains_reserved_in(&set, &path_of(&canonical, ".conf"), Audience::Served),
+        "a shared prefix is not containment",
+    )
+    assert(
+        !reserved::contains_reserved_in(&set, &canonical, Audience::Shell),
+        "shell may move its own ancestor",
+    )
+    let _cleared = fs::remove_tree(&root)
+}
+
+#[test]
+fn under_is_component_wise() {
+    assert(resolve::under("/a/b/c", "/a/b"), "a child")
+    assert(!resolve::under("/a/bc", "/a/b"), "a shared prefix is not containment")
+    assert(resolve::under("/a/b", "/a/b"), "a path is under itself")
+}
+
+// =====================================================================
+// Folder policies
+#[test]
+fn no_policy_file_restricts_nothing() {
+    let root = scratch("policy-none")
+    assert(folderpolicy::effective_policy(&root, &root, Audience::Served).is_open(), "open")
+    assert(folderpolicy::deny_write(&root, &root, Audience::Served).is_none(), "writable")
+    let _cleared = fs::remove_tree(&root)
+}
+
+#[test]
+fn a_policy_applies_to_its_own_directory() {
+    let root = scratch("policy-own")
+    let secrets = path_of(&root, "secrets")
+    make_dir(&secrets)
+    write(&policy_of(&secrets), "{\"hidden\": true}")
+    assert(folderpolicy::is_hidden(&root, &secrets, Audience::Served), "hidden")
+    assert(!folderpolicy::is_hidden(&root, &root, Audience::Served), "the parent is unaffected")
+    let _cleared = fs::remove_tree(&root)
+}
+
+#[test]
+fn policy_is_inherited_by_descendants() {
+    let root = scratch("policy-inherit")
+    let ssh = path_of(&root, ".ssh")
+    make_dir(&path_of(&ssh, "deep/deeper"))
+    write(&policy_of(&ssh), "{\"hidden\": true}")
+    assert(folderpolicy::is_hidden(&root, &ssh, Audience::Served), "the folder")
+    assert(folderpolicy::is_hidden(&root, &path_of(&ssh, "deep"), Audience::Served), "a child")
+    assert(
+        folderpolicy::is_hidden(&root, &path_of(&ssh, "deep/deeper"), Audience::Served),
+        "a grandchild",
+    )
+    let _cleared = fs::remove_tree(&root)
+}
+
+#[test]
+fn a_child_cannot_reopen_what_a_parent_closed() {
+    let root = scratch("policy-union")
+    let closed = path_of(&root, "closed")
+    let inner = path_of(&closed, "inner")
+    make_dir(&inner)
+    write(&policy_of(&closed), "{\"hidden\": true, \"readonly\": true}")
+    write(&policy_of(&inner), "{\"hidden\": false, \"readonly\": false}")
+    let policy = folderpolicy::effective_policy(&root, &inner, Audience::Served)
+    assert(policy.hidden, "a child must not un-hide itself")
+    assert(policy.readonly, "a child must not make itself writable")
+    let _cleared = fs::remove_tree(&root)
+}
+
+#[test]
+fn a_child_may_add_a_restriction_of_its_own() {
+    let root = scratch("policy-add")
+    let published = path_of(&root, "published")
+    make_dir(&published)
+    write(&policy_of(&published), "{\"readonly\": true}")
+    let policy = folderpolicy::effective_policy(&root, &published, Audience::Served)
+    assert(policy.readonly, "read-only")
+    assert(!policy.hidden, "still listed")
+    let _cleared = fs::remove_tree(&root)
+}
+
+#[test]
+fn a_file_takes_its_directorys_policy() {
+    let root = scratch("policy-file")
+    let locked = path_of(&root, "locked")
+    make_dir(&locked)
+    write(&policy_of(&locked), "{\"readonly\": true}")
+    let file = path_of(&locked, "notes.txt")
+    write(&file, "x")
+    assert(folderpolicy::deny_write(&root, &file, Audience::Served).is_some(), "refused")
+    let _cleared = fs::remove_tree(&root)
+}
+
+#[test]
+fn a_readonly_refusal_names_the_declaring_directory() {
+    let root = scratch("policy-name")
+    let archive = path_of(&root, "Archive")
+    let year = path_of(&archive, "2019")
+    make_dir(&year)
+    write(&policy_of(&archive), "{\"readonly\": true}")
+    let file = path_of(&year, "report.txt")
+    write(&file, "x")
+    let err = folderpolicy::deny_write(&root, &file, Audience::Served).unwrap()
+    assert(err.code == "unsupported", "unsupported")
+    assert(err.message.contains("/Archive/2019/report.txt"), "names what was refused")
+    assert(err.message.contains("/Archive)"), "names the declaring directory")
+    assert(!err.message.contains("/Archive/2019)"), "not the refused path itself")
+    let _cleared = fs::remove_tree(&root)
+}
+
+#[test]
+fn an_unreadable_policy_is_hidden_and_read_only() {
+    let root = scratch("policy-bad")
+    let cases = ["not json at all", "[]", "{\"hiden\": true}", "{\"hidden\": \"true\"}", ""]
+    for (index, &case) in cases.iter().enumerate() {
+        let dir = path_of(&root, &format("bad{index}"))
+        make_dir(&dir)
+        write(&policy_of(&dir), case)
+        let policy = folderpolicy::effective_policy(&root, &dir, Audience::Served)
+        assert(policy.hidden, "fail closed: hidden")
+        assert(policy.readonly, "fail closed: read-only")
+    }
+    // `note` is the one extra key the documentation invites.
+    let noted = path_of(&root, "noted")
+    make_dir(&noted)
+    write(&policy_of(&noted), "{\"note\": \"archive of 2019\", \"hidden\": true}")
+    let policy = folderpolicy::effective_policy(&root, &noted, Audience::Served)
+    assert(policy.hidden, "hidden as declared")
+    assert(!policy.readonly, "and not read-only")
+    let _cleared = fs::remove_tree(&root)
+}
+
+#[test]
+fn overwriting_a_policy_in_place_takes_effect() {
+    let root = scratch("policy-edit")
+    let dir = path_of(&root, "dir")
+    make_dir(&dir)
+    write(&policy_of(&dir), "{\"hidden\": true}")
+    assert(folderpolicy::is_hidden(&root, &dir, Audience::Served), "hidden first")
+    write(&policy_of(&dir), "{}")
+    assert(!folderpolicy::is_hidden(&root, &dir, Audience::Served), "the edit is noticed")
+    let _cleared = fs::remove_tree(&root)
+}
+
+#[test]
+fn subtree_protection_refuses_a_protected_descendant() {
+    let root = scratch("policy-subtree")
+    let tree = path_of(&root, "q")
+    let ro = path_of(&tree, "ro")
+    let keep = path_of(&tree, "keep")
+    make_dir(&ro)
+    make_dir(&keep)
+    write(&policy_of(&ro), "{\"readonly\": true}")
+    write(&path_of(&keep, "a.txt"), "a")
+    let Some(err) = folderpolicy::subtree_protection(&root, &tree, Audience::Served) else {
+        panic("a read-only descendant was not refused")
+    }
+    assert(err.code == "unsupported", "unsupported")
+    assert(err.message.contains("contains a protected folder"), "the one message for every cause")
+    assert(
+        folderpolicy::subtree_protection(&root, &keep, Audience::Served).is_none(),
+        "a clean tree passes",
+    )
+    let _cleared = fs::remove_tree(&root)
+}
+
+#[test]
+fn a_hidden_subtree_is_read_only_too() {
+    let root = scratch("policy-hidden-write")
+    let hidden = path_of(&root, "hidden")
+    make_dir(&hidden)
+    write(&policy_of(&hidden), "{\"hidden\": true}")
+    let Some(err) = folderpolicy::deny_write(&root, &hidden, Audience::Served) else {
+        panic("a hidden folder was writable")
+    }
+    // Reported as not-found, so the error is not an oracle for probing.
+    assert(err.code == "not-found", "hidden is not-found")
+    assert(err.message == "Not found", "the wording")
+    let _cleared = fs::remove_tree(&root)
+}
+
+// =====================================================================
+// The leaf-name rules
+#[test]
+fn the_reserved_name_table() {
+    let reserved_names = [
+        ".shiba-rename-1f",
+        ".shibapolicy",
+        ".ShibaPolicy",
+        "x.deleted",
+        "X.DELETED",
+        "a.shiba-part",
+        ".shibapolicy.",
+        "x.deleted  ",
+    ]
+    for &reserved_name in &reserved_names {
+        assert(names::is_reserved_name(reserved_name), reserved_name)
+    }
+    let served_names = [
+        ".shiba",
+        ".shibacode",
+        "shiba-extract-1f",
+        "release.deleted.txt",
+        "a.shiba",
+        "notes.txt",
+        "",
+    ]
+    for &served_name in &served_names {
+        assert(!names::is_reserved_name(served_name), served_name)
+    }
+    assert(names::is_soft_deleted("x.deleted"), "soft-deleted")
+    assert(!names::is_soft_deleted("x.deleted.txt"), "not soft-deleted")
+}
+
+#[test]
+fn a_reserved_component_refuses_the_whole_path() {
+    let Some(err) = names::reserved_name_error("/docs/report.deleted") else {
+        panic("a reserved component was accepted")
+    }
+    assert(err.code == "invalid-request", "invalid-request")
+    assert(
+        err.message == "Invalid request: report.deleted is a name this server reserves for its own files",
+        "the message",
+    )
+    assert(names::reserved_name_error("/docs/report.txt").is_none(), "an ordinary path")
+    assert(names::reserved_name_error("/.shibapolicy").is_some(), "a bare policy name")
+}
+
+#[test]
+fn a_dash_or_a_control_character_is_refused() {
+    let Some(err) = names::dash_prefixed_name_error("/dir/-rf") else {
+        panic("a dash-prefixed name was accepted")
+    }
+    assert(err.code == "invalid-request", "invalid-request")
+    assert(err.message.contains("-rf starts with a dash"), "names the component")
+    assert(names::unsafe_new_name_error("/dir/ok.txt").is_none(), "an ordinary name")
+    let Some(err) = names::control_char_name_error("a\nb") else {
+        panic("a newline in a name was accepted")
+    }
+    assert(err.message == "Invalid request: names cannot contain control characters", "the message")
+    assert(
+        names::control_char_name_error("caf\u{e9}.txt").is_none(),
+        "non-ASCII is not a control character",
+    )
+}
+
+#[test]
+fn disallowed_upload_types_are_refused() {
+    let disallowed = ["html".to_string(), "svg"]
+    let Some(err) = names::disallowed_type_error("page.HTML", &disallowed) else {
+        panic("a disallowed extension was accepted")
+    }
+    assert(err.code == "invalid-request", "invalid-request")
+    assert(
+        err.message == "Invalid request: html files are not accepted on this server",
+        "the message",
+    )
+    assert(names::disallowed_type_error("notes.txt", &disallowed).is_none(), "an allowed extension")
+    assert(names::disallowed_type_error("noextension", &disallowed).is_none(), "no extension")
+    let empty: Vec<String> = Vec::new()
+    assert(
+        names::disallowed_type_error("page.html", &empty).is_none(),
+        "an empty list refuses nothing",
+    )
+}
+
+#[test]
+fn undelete_strips_only_a_real_trash_suffix() {
+    assert(names::undeleted_path("/a/report.txt.deleted").unwrap() == "/a/report.txt", "stripped")
+    assert(names::undeleted_path("/a/report.txt").is_none(), "not soft-deleted")
+    assert(names::undeleted_path("/a/.deleted").is_none(), "a bare suffix")
+}
+
+// =====================================================================
+// The invariant the whole path layer rests on.
+#[test]
+fn random_paths_never_resolve_outside_the_root() {
+    let outside = scratch("property-outside")
+    let root = scratch("property-root")
+    write(&path_of(&outside, "secret.txt"), "secret")
+    make_dir(&path_of(&root, "sub"))
+    write(&path_of(&root, "sub/file.txt"), "ok")
+    link(&outside, &path_of(&root, "escapedir"))
+    let canonical = canonical_of(&root)
+    let segments = ["..", ".", "", "a", "%2F", "%2e%2e", "sub", "file.txt", "....", "~"]
+    for attempt in 0..10000 {
+        let count = usize::saturating_from(random::range(0, 7))
+        let mut text = String::new()
+        for index in 0..count {
+            if index > 0 {
+                text.push('/')
+            }
+            text.push_str(segments[usize::saturating_from(random::range(0, segments.len() as u64))])
+        }
+        if random::range(0, 2) == 0 {
+            text = format("/{text}")
+        }
+        let resolved = resolve::lexical(&root, &text)
+        if let Some(found) = resolved {
+            assert(
+                resolve::under(&found, &canonical),
+                &format("{text:?} resolved outside the root to {found}"),
+            )
+        }
+        // The handlers decode first and resolve second, so the decoded form is
+        // what production actually hands the resolver.
+        if let Ok(plain) = percent::decode_lenient(&text) {
+            if let Some(found) = resolve::lexical(&root, &plain) {
+                assert(
+                    resolve::under(&found, &canonical),
+                    &format("{text:?} decoded to {plain:?} and escaped to {found}"),
+                )
+            }
+        }
+        // Whatever the input, a resolver must answer rather than panic: every
+        // one of these is reachable from an unauthenticated request.
+        let _a = resolve::read_with_flags(&root, &text, 0, Audience::Served)
+        let _b = resolve::read_with_flags(
+            &root,
+            &text,
+            flags::RESTRICT_SYMLINK_TARGETS,
+            Audience::Served,
+        )
+        let _c = resolve::strict(&root, &text, Audience::Served)
+        let _d = resolve::display_path(&root, &text)
+        let _e = resolve::new_under_root(&root, &text, Audience::Served)
+    }
+    let _cleared = fs::remove_tree(&root)
+    let _cleared = fs::remove_tree(&outside)
+}
+
+#[test]
+fn restricted_flags_never_reach_through_the_symlink() {
+    let outside = scratch("restrict-outside")
+    let root = scratch("restrict-root")
+    write(&path_of(&outside, "secret.txt"), "secret")
+    link(&outside, &path_of(&root, "escapedir"))
+    let outside_canonical = canonical_of(&outside)
+    let paths = ["/escapedir/secret.txt", "/escapedir", "/escapedir/", "/.//escapedir/./secret.txt"]
+    for &item in &paths {
+        let found = resolve::read_with_flags(&root, item, 0, Audience::Served)
+        if let Some(path) = found {
+            let canonical = canonical_of(&path)
+            assert(!resolve::under(&canonical, &outside_canonical), item)
+        }
+    }
+    let _cleared = fs::remove_tree(&root)
+    let _cleared = fs::remove_tree(&outside)
+}

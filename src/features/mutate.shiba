@@ -1,0 +1,1064 @@
+//! The file mutations: delete, undelete, rename, move, duplicate.
+//!
+//! Each is a batch: it resolves every path the client named, works through them
+//! one at a time narrating as it goes, and finishes with an exit code.
+//! `fsops::batch` owns the loop; what lives here is only what one item does.
+//!
+//! Every handler resolves through `resolve::entry_for_write`, not `for_write`:
+//! the latter canonicalizes, so deleting an alias inside the tree trashed the
+//! folder it pointed at and a move carried the target away. `entry_for_write`
+//! resolves the parent and re-joins the link's own name, so the link is what
+//! moves.
+use std::json
+
+use pkg::auth::scope
+use pkg::auth::scope::Principal
+use pkg::features::page
+use pkg::fsops::batch
+use pkg::fsops::batch::BatchLabelled
+use pkg::fsops::batch::ItemOutcome
+use pkg::fsops::names
+use pkg::fsops::naming
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::fsops::transfer
+use pkg::fsops::trash
+use pkg::fsops::undo
+use pkg::httpcore::app::Context
+use pkg::httpcore::ndjson::Emitter
+use pkg::httpcore::ndjson::job_response
+use pkg::httpcore::ndjson::stream_refusal
+use pkg::httpcore::ndjson::streaming_response
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::sys::fs
+use pkg::util::error::SfsError
+use pkg::util::percent
+
+/// What `delete` does with one resolved path.
+///
+/// The rule used to be `is_trashed || permanent → destroy`, which made an
+/// irreversible operation reachable without asking for it: a caller who sent
+/// `{"files":["notes.txt.deleted"]}` and no `permanentdelete` got a permanent
+/// delete, because the destructiveness was carried by a filename suffix rather
+/// than by the request. The browser has a confirmation dialog, but a dialog is
+/// not a contract — a script and any future client see only this endpoint.
+///
+/// The remaining asymmetry is deliberate: an already-trashed entry cannot be
+/// *trashed*, because a second soft-delete would only produce
+/// `notes.txt.deleted.deleted`. So the third outcome is to refuse and say which
+/// of the two real options the caller meant.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeleteMode {
+    /// Rename to a `.deleted` name and record an undo entry.
+    Trash
+    /// Remove from the filesystem. Irreversible.
+    Permanent
+    /// Refuse: already in the trash, and no permanent delete was asked for.
+    RefuseAlreadyTrashed
+}
+
+/// [`DeleteMode`] from the only two facts it depends on.
+fn delete_mode(is_trashed: bool, permanentdelete: bool) -> DeleteMode {
+    if permanentdelete {
+        return DeleteMode::Permanent
+    }
+    if is_trashed {
+        return DeleteMode::RefuseAlreadyTrashed
+    }
+    DeleteMode::Trash
+}
+
+/// A `files` entry, decoded.
+///
+/// One decoder for every endpoint that takes a list of paths, so the error text
+/// a bad encoding produces is the same wherever it is reported.
+fn decode_path(raw: &str) -> Result<String, SfsError> {
+    match percent::decode(raw) {
+        Ok(found) => Ok(found)
+        Err(_) => Err(SfsError::invalid_request(&format("Invalid path encoding for {raw}")))
+    }
+}
+
+/// The `files` array of a request body, in the order the client sent it.
+fn files_field(body: &json::Value) -> Result<Vec<String>, SfsError> {
+    let Some(items) = body.get("files") else {
+        return Ok(Vec::new())
+    }
+    let array = items.as_array().ok_or_else(
+        fn() { SfsError::invalid_request("invalid type for `files`: expected an array") },
+    )?
+    let mut out: Vec<String> = Vec::new()
+    for item in array {
+        let Some(text) = item.as_str() else {
+            return Err(SfsError::invalid_request("invalid type for `files`: expected strings"))
+        }
+        out.push(text.to_string())
+    }
+    Ok(out)
+}
+
+/// An integer field of `body`, or 0 when absent.
+fn int_field(body: &json::Value, name: &str) -> Result<i64, SfsError> {
+    match body.get(name) {
+        Some(found) => match found.as_i64() {
+            Some(number) => Ok(number)
+            None => {
+                Err(
+                    SfsError::invalid_request(
+                        &format("invalid type for `{name}`: expected an integer"),
+                    ),
+                )
+            }
+        }
+        None => Ok(0)
+    }
+}
+
+/// Refuses a body naming a field the endpoint does not take.
+///
+/// This is `deny_unknown_fields`, and it is load-bearing rather than tidy: the
+/// misspelling that matters — `filepaths` where the field is `files` — is a 400
+/// naming the offending key instead of an empty list carried out as a
+/// successful destructive operation.
+fn refuse_unknown_keys(body: &json::Value, known: &[&str]) -> Result<(), SfsError> {
+    let Some(object) = body.as_object() else {
+        return Ok(())
+    }
+    for (key, _value) in object.iter() {
+        if key == "csrf_token" {
+            continue
+        }
+        let mut found = false
+        for name in known {
+            if key == *name {
+                found = true
+                break
+            }
+        }
+        if !found {
+            return Err(
+                SfsError::invalid_request(&format("unknown field `{key}` in the request body")),
+            )
+        }
+    }
+    Ok(())
+}
+
+/// A body this endpoint cannot read at all.
+///
+/// The refusal is a STREAM, not a buffered error: a client of a streaming route
+/// is already parsing lines, and a `{` body with no `done` line is a hang for
+/// anything waiting on the terminator. The status is 200 for the same reason —
+/// the exchange completed, and the failure is one line of it.
+fn body_or_error(context: &Context, request: &mut Request) -> Result<json::Value, Response> {
+    match request.read_json_default() {
+        Ok(found) => Ok(found)
+        Err(why) => Err(stream_refusal(context, &why.message))
+    }
+}
+
+/// The empty-batch answer: a refusal line and the "nothing happened" code.
+fn nothing_named(context: &Context) -> Response {
+    streaming_response(
+        context,
+        Box::new(
+            move fn(emitter: Emitter) {
+                emitter.err("No files were specified.")
+                emitter.done(-1)
+            },
+        ),
+    )
+}
+
+/// `move`'s refusal, which names both fields it needs.
+fn missing_params(context: &Context) -> Response {
+    stream_refusal(context, "Missing params")
+}
+
+/// Size (bytes) and mtime (unix seconds) for a conflict record, or `(0, 0)` when
+/// the path cannot be stat'd.
+fn stat_size_mtime(path: &str) -> (i64, i64) {
+    match fs::stat(path) {
+        Ok(meta) => (i64::saturating_from(meta.len()), fs::mtime_secs(&meta))
+        Err(_) => (0, 0)
+    }
+}
+
+/// One conflict row: what `resolve` reads back and what the UI shows side by
+/// side.
+///
+/// Both sides' size and mtime, because the whole point of the dialog is to let a
+/// person compare the two files before choosing which survives. A row naming
+/// only the paths asks them to decide blind.
+fn conflict_row(
+    raw: &str,
+    dest: &str,
+    srcpath: &str,
+    dstpath: &str,
+    serverroot: &str,
+) -> json::Value {
+    let (srcsize, srcmtime) = stat_size_mtime(srcpath)
+    let (dstsize, dstmtime) = stat_size_mtime(dstpath)
+    json!({
+        "source": raw,
+        "dest": &resolve::display_path(serverroot, dest),
+        "srcSize": srcsize,
+        "dstSize": dstsize,
+        "srcMtime": srcmtime,
+        "dstMtime": dstmtime,
+    })
+}
+
+// =====================================================================
+/// `POST /_fileapi/delete`.
+///
+/// A soft delete renames the entry to a `.deleted` name; `permanentdelete`
+/// removes it outright. The two are separate outcomes of one endpoint because
+/// that is the wire, and the mode is decided by the request rather than by the
+/// filename — see [`delete_mode`].
+pub fn delete(context: &Context, request: &mut Request) -> Response {
+    let body = body_or_error(context, request)?
+    if let Err(why) = refuse_unknown_keys(&body, &["files", "permanentdelete", "background"]) {
+        return stream_refusal(context, &why.message)
+    }
+    let files = files_field(&body).map_err(fn(why) { stream_refusal(context, &why.message) })?
+    let permanentdelete = int_field(&body, "permanentdelete").map_err(
+        fn(why) { stream_refusal(context, &why.message) },
+    )?
+    let background = int_field(&body, "background").map_err(
+        fn(why) { stream_refusal(context, &why.message) },
+    )?
+    if files.is_empty() {
+        return nothing_named(context)
+    }
+    let serverroot = page::served_root(context, request)
+    let principal = request.principal.clone()
+    let siteflags = context.config().flags
+    let audience = principal.audience()
+    // Owned before `work` moves the things it borrows.
+    let jobscope = serverroot.clone()
+    let jobcount = files.len()
+    let labels_verb = "Deleting"
+    // One label for both modes, as in PaferaFileServer: the summary counts what
+    // happened, and "Permanently deleted 1 file(s)" is not a phrase its clients
+    // parse. The mode is already visible in the request.
+    let labels_past = "Deleted"
+    let work = move fn(emitter: Emitter) {
+        let report = batch::run_batch(
+            files,
+            labels_verb,
+            labels_past,
+            &emitter,
+            fn(_index, _total, raw) {
+                delete_one(
+                    &raw,
+                    permanentdelete != 0,
+                    &serverroot,
+                    siteflags,
+                    audience,
+                    &principal.name,
+                )
+            },
+        )
+        report.emit(&emitter, labels_past)
+        // The audit happens after the work, over what actually changed: an item
+        // that was refused must not be recorded as done.
+        if !report.changed.is_empty() {
+            let action = if permanentdelete != 0 {
+                "permanently deleted"
+            } else {
+                "deleted"
+            }
+            scope::audit(&principal, action, &report.changed)
+        }
+    }
+    if background != 0 {
+        let title = batch::batch_job_title(
+            if permanentdelete != 0 {
+                "Permanently deleting"
+            } else {
+                "Deleting"
+            },
+            jobcount,
+        )
+        return job_response(context, "delete", &title, Vec::new(), &jobscope, Box::new(work))
+    }
+    streaming_response(context, Box::new(work))
+}
+
+/// Deletes one already-named entry.
+fn delete_one(
+    raw: &str,
+    permanent: bool,
+    serverroot: &str,
+    siteflags: i64,
+    audience: Audience,
+    actor: &str,
+) -> ItemOutcome {
+    let decoded = match decode_path(raw) {
+        Ok(found) => found
+        Err(why) => return ItemOutcome::failed("invalid-request", raw, why.message)
+    }
+    let fullpath = match resolve::entry_for_write(serverroot, &decoded, siteflags, audience) {
+        Ok(found) => found
+        Err(why) => {
+            // `not found` lower-case, as PaferaFileServer spells it: the
+            // message is a sentence about the path, and the error slug already
+            // carries the classification for a client to branch on.
+            if why.code == "not-found" {
+                return ItemOutcome::failed(
+                    "not-found",
+                    raw,
+                    format("Could not delete {raw}: not found"),
+                )
+            }
+            return ItemOutcome::failed(
+                why.code,
+                raw,
+                format("Could not delete {raw}: {}", why.message),
+            )
+        }
+    }
+    let shown = resolve::display_path(serverroot, &fullpath)
+    match delete_mode(names::is_soft_deleted(&fullpath), permanent) {
+        DeleteMode::RefuseAlreadyTrashed => {
+            ItemOutcome::failed(
+                "unsupported",
+                raw,
+                format(
+                    "Could not delete {shown}: it is already in the trash. Resend with permanentdelete to remove it for good, or undelete it first.",
+                ),
+            )
+        }
+        DeleteMode::Permanent => {
+            let meta = fs::lstat(&fullpath)
+            let wasdir = match meta {
+                Ok(found) => found.is_dir()
+                Err(_) => false
+            }
+            let removed = if wasdir {
+                fs::remove_tree(&fullpath)
+            } else {
+                fs::unlink(&fullpath)
+            }
+            match removed {
+                Ok(_) => {
+                    // The manifest entry for a trashed sibling, if this was
+                    // one, is now a lie about a file that is gone.
+                    trash::forget(&fullpath, serverroot)
+                    undo::record("delete", &fullpath, "")
+                    ItemOutcome::changed(fullpath)
+                }
+                Err(why) => {
+                    ItemOutcome::failed(
+                        "io-failed",
+                        raw,
+                        format("Could not delete {shown}: {}", why.message()),
+                    )
+                }
+            }
+        }
+        DeleteMode::Trash => {
+            let meta = match fs::lstat(&fullpath) {
+                Ok(found) => found
+                Err(why) => {
+                    return ItemOutcome::failed(
+                        "not-found",
+                        raw,
+                        format("Could not delete {shown}: {}", why.message()),
+                    )
+                }
+            }
+            let modified = fs::mtime_secs(&meta)
+            let size = if meta.is_dir() {
+                0
+            } else {
+                meta.len()
+            }
+            let trashed = match naming::move_to_trash(&fullpath) {
+                Ok(found) => found
+                Err(why) => {
+                    return ItemOutcome::failed(
+                        "io-failed",
+                        raw,
+                        format("Could not delete {shown}: {}", why.message()),
+                    )
+                }
+            }
+            undo::record("delete", &trashed, "")
+            // What the rename cannot carry: the exact original path, the
+            // modification time, and who did this. All three are otherwise
+            // inferred — the first from undoing the server's own ` (N)`
+            // disambiguator, the second from whatever survived the rename, and
+            // the third not at all.
+            trash::record_delete(
+                &trashed,
+                &fullpath,
+                modified,
+                size,
+                actor,
+                serverroot,
+                trash::TrashKind::Deletion,
+            )
+            ItemOutcome::moved(fullpath, trashed)
+        }
+    }
+}
+
+// =====================================================================
+/// `POST /_fileapi/undelete`.
+///
+/// Restores `*.deleted` entries. A restore whose destination is taken is not an
+/// error: it is a conflict, and the client is handed the list and exit `-3` so
+/// it can ask what to do — which is what `resolve` then answers.
+pub fn undelete(context: &Context, request: &mut Request) -> Response {
+    let body = body_or_error(context, request)?
+    if let Err(why) = refuse_unknown_keys(&body, &["files", "background"]) {
+        return stream_refusal(context, &why.message)
+    }
+    let files = files_field(&body).map_err(fn(why) { stream_refusal(context, &why.message) })?
+    if files.is_empty() {
+        return nothing_named(context)
+    }
+    let serverroot = page::served_root(context, request)
+    let principal = request.principal.clone()
+    let siteflags = context.config().flags
+    let audience = principal.audience()
+    let background = int_field(&body, "background").map_err(
+        fn(why) { stream_refusal(context, &why.message) },
+    )?
+    let jobscope = serverroot.clone()
+    let jobcount = files.len()
+    let work = move fn(emitter: Emitter) {
+        let mut conflicts: Vec<json::Value> = Vec::new()
+        let report = batch::run_batch(
+            files,
+            "Undeleting",
+            "Restored",
+            &emitter,
+            fn(_index, _total, raw) {
+                let (outcome, conflict) = undelete_one(&raw, &serverroot, siteflags, audience)
+                // No "Skipping" line here, unlike `move`: a restore that found
+                // its name taken has not been skipped, it has been handed to the
+                // conflict resolver, and the `C` line is what says so.
+                if let Some(found) = conflict {
+                    conflicts.push(found)
+                }
+                outcome
+            },
+        )
+        if !conflicts.is_empty() {
+            emitter.conflicts("undelete", &conflicts)
+            emitter.done(-3)
+            return
+        }
+        report.emit(&emitter, "Restored")
+        if !report.changed.is_empty() {
+            scope::audit(&principal, "restored", &report.changed)
+        }
+    }
+    if background != 0 {
+        let title = batch::batch_job_title("Restoring", jobcount)
+        return job_response(context, "undelete", &title, Vec::new(), &jobscope, Box::new(work))
+    }
+    streaming_response(context, Box::new(work))
+}
+
+/// Restores one entry; the second half of the answer is the conflict row to
+/// report, if the destination was taken.
+fn undelete_one(raw: &str, serverroot: &str, siteflags: i64, audience: Audience) -> (
+    ItemOutcome,
+    Option<json::Value>,
+) {
+    let decoded = match decode_path(raw) {
+        Ok(found) => found
+        Err(why) => return (ItemOutcome::failed("invalid-request", raw, why.message), None)
+    }
+    let fullpath = match resolve::entry_for_write(serverroot, &decoded, siteflags, audience) {
+        Ok(found) => found
+        Err(why) => {
+            return (
+                ItemOutcome::failed(
+                    why.code,
+                    raw,
+                    format("Could not restore {raw}: {}", why.message),
+                ),
+                None,
+            )
+        }
+    }
+    let shown = resolve::display_path(serverroot, &fullpath)
+    if !names::is_soft_deleted(&fullpath) {
+        return (
+            ItemOutcome::failed(
+                "unsupported",
+                raw,
+                format("Could not restore {shown}: it is not soft-deleted"),
+            ),
+            None,
+        )
+    }
+    // The manifest's recorded original wins when there is one. It is exact, and
+    // the name-derived guess is a heuristic — a user's own ` (2)` is
+    // indistinguishable from the server's counter.
+    let target = match trash::lookup(&fullpath, serverroot) {
+        Some(record) => trash::absolute_of(&record.original, serverroot)
+        None => {
+            let Some(found) = naming::preferred_restore_name(&fullpath) else {
+                return (
+                    ItemOutcome::failed(
+                        "unsupported",
+                        raw,
+                        format("Could not restore {shown}: no name to restore it to"),
+                    ),
+                    None,
+                )
+            }
+            found
+        }
+    }
+    if fs::lstat(&target).is_ok() {
+        let row = conflict_row(raw, &target, &fullpath, &target, serverroot)
+        return (ItemOutcome::Skipped, Some(row))
+    }
+    match fs::rename(&fullpath, &target) {
+        Ok(_) => {
+            trash::forget(&fullpath, serverroot)
+            undo::record("undelete", &target, "")
+            (ItemOutcome::changed(target), None)
+        }
+        Err(why) => {
+            (
+                ItemOutcome::failed(
+                    "io-failed",
+                    raw,
+                    format("Could not undelete {shown}: {}", why.message()),
+                ),
+                None,
+            )
+        }
+    }
+}
+
+// =====================================================================
+/// One rename the client asked for, after decoding.
+struct Rename {
+    from: String
+    to: String
+}
+
+impl BatchLabelled for Rename {
+    fn batch_label(&self) -> String {
+        self.from.clone()
+    }
+}
+
+/// `POST /_fileapi/rename`.
+///
+/// `filemap` is `{ "old": "new" }`. It is applied in SORTED key order, which is
+/// sorted order: two renames that swap a pair (`a→b`, `b→a`) only both succeed
+/// in one of the two orders, and a client that sent them together needs the
+/// order to be the same on every run.
+pub fn rename(context: &Context, request: &mut Request) -> Response {
+    let body = body_or_error(context, request)?
+    if let Err(why) = refuse_unknown_keys(&body, &["filemap", "background"]) {
+        return stream_refusal(context, &why.message)
+    }
+    let mut renames: Vec<Rename> = Vec::new()
+    if let Some(found) = body.get("filemap") {
+        let Some(members) = found.as_object() else {
+            return Response::error(
+                "invalid-request",
+                "invalid type for `filemap`: expected an object",
+            )
+        }
+        let object = members.clone()
+        let mut pairs: Vec<(String, String)> = Vec::new()
+        for (key, value) in object.iter() {
+            let Some(target) = value.as_str() else {
+                return Response::error(
+                    "invalid-request",
+                    "invalid type for `filemap`: expected string values",
+                )
+            }
+            pairs.push((key.clone(), target.to_string()))
+        }
+        pairs.sort_by(fn(a, b) { a.0.cmp(&b.0) })
+        for pair in &pairs {
+            renames.push(
+                Rename {
+                    from: pair.0.clone(),
+                    to: pair.1.clone(),
+                },
+            )
+        }
+    }
+    if renames.is_empty() {
+        return nothing_named(context)
+    }
+    let serverroot = page::served_root(context, request)
+    let principal = request.principal.clone()
+    let siteflags = context.config().flags
+    let audience = principal.audience()
+    let background = int_field(&body, "background").map_err(
+        fn(why) { stream_refusal(context, &why.message) },
+    )?
+    let jobscope = serverroot.clone()
+    let jobcount = renames.len()
+    let work = move fn(emitter: Emitter) {
+        let report = batch::run_batch(
+            renames,
+            "Renaming",
+            "Renamed",
+            &emitter,
+            fn(_index, _total, item) {
+                rename_one(&item.from, &item.to, &serverroot, siteflags, audience)
+            },
+        )
+        report.emit(&emitter, "Renamed")
+        if !report.changed.is_empty() {
+            scope::audit(&principal, "renamed", &report.changed)
+        }
+    }
+    if background != 0 {
+        let title = batch::batch_job_title("Renaming", jobcount)
+        return job_response(context, "rename", &title, Vec::new(), &jobscope, Box::new(work))
+    }
+    streaming_response(context, Box::new(work))
+}
+
+/// Renames one entry, through a temp name when only the case changes.
+fn rename_one(
+    rawfrom: &str,
+    rawto: &str,
+    serverroot: &str,
+    siteflags: i64,
+    audience: Audience,
+) -> ItemOutcome {
+    let from = match decode_path(rawfrom) {
+        Ok(found) => found
+        Err(why) => return ItemOutcome::failed("invalid-request", rawfrom, why.message)
+    }
+    let to = match decode_path(rawto) {
+        Ok(found) => found
+        Err(why) => return ItemOutcome::failed("invalid-request", rawfrom, why.message)
+    }
+    let fullpath = match resolve::entry_for_write(serverroot, &from, siteflags, audience) {
+        Ok(found) => found
+        Err(why) => {
+            if why.code == "not-found" {
+                return ItemOutcome::failed(
+                    "not-found",
+                    rawfrom,
+                    "Could not find the file to rename",
+                )
+            }
+            return ItemOutcome::failed(
+                why.code,
+                rawfrom,
+                format("Could not rename {rawfrom}: {}", why.message),
+            )
+        }
+    }
+    let shown = resolve::display_path(serverroot, &fullpath)
+    // The destination is a new name in the SAME directory: a rename cannot move
+    // between directories, which is what `move` is for.
+    let parent = match std::path::Path::new(&fullpath).parent() {
+        Some(found) => found.as_str().to_string()
+        None => serverroot.to_string()
+    }
+    let requested_leaf = naming::file_name_of(&to)
+    let ondisk_leaf = naming::file_name_of(&fullpath)
+    let resolved = match resolve::new_for_write(serverroot, &to, audience) {
+        Ok(found) => found
+        Err(why) => {
+            return ItemOutcome::failed(
+                why.code,
+                rawfrom,
+                format("Could not rename {shown}: {}", why.message),
+            )
+        }
+    }
+    // A case-only rename (`notes.txt` → `Notes.txt`) on a case-insensitive
+    // filesystem: the destination resolver canonicalizes the existing leaf back
+    // to the ON-DISK case, so `resolved == fullpath` and the rename below was a
+    // silent no-op reported as success. Aim at the name actually asked for.
+    let case_only = resolved == fullpath && requested_leaf != ondisk_leaf
+    let target = if case_only {
+        resolve::join(&parent, &requested_leaf)
+    } else {
+        resolved
+    }
+    if !case_only && target == fullpath {
+        return ItemOutcome::Skipped
+    }
+    // Refuse to clobber an existing destination. `fs::rename` atomically
+    // overwrites on Unix, so without this guard renaming `a.txt` onto an
+    // existing `b.txt` would destroy `b.txt` with no conflict dialog, no
+    // soft-delete and no undo.
+    if !case_only && fs::lstat(&target).is_ok() {
+        return ItemOutcome::failed(
+            "destination-exists",
+            rawfrom,
+            format(
+                "Could not rename {shown}: destination {} already exists",
+                resolve::display_path(serverroot, &target),
+            ),
+        )
+    }
+    // A folder cannot be renamed into its own descendant. `rename` is safe by
+    // accident here (Unix returns EINVAL), but that surfaces as a generic
+    // retryable `io-failed` with no explanation.
+    let isdir = match fs::lstat(&fullpath) {
+        Ok(found) => found.is_dir()
+        Err(_) => false
+    }
+    if isdir && naming::is_within(&target, &fullpath) {
+        return ItemOutcome::failed(
+            "unsupported",
+            rawfrom,
+            format("Could not rename {shown}: a folder cannot be placed inside itself"),
+        )
+    }
+    if case_only {
+        let temp = naming::temp_sibling(&fullpath, "rename")
+        if let Err(why) = fs::rename(&fullpath, &temp) {
+            return ItemOutcome::failed(
+                "io-failed",
+                rawfrom,
+                format("Could not rename {shown}: {}", why.message()),
+            )
+        }
+        if let Err(why) = fs::rename(&temp, &target) {
+            // Put it back under its old name rather than leave it under a
+            // hidden one: a failed rename must not make the file vanish from
+            // every listing.
+            let _ = fs::rename(&temp, &fullpath)
+            return ItemOutcome::failed(
+                "io-failed",
+                rawfrom,
+                format("Could not rename {shown}: {}", why.message()),
+            )
+        }
+    } else {
+        if let Err(why) = fs::rename(&fullpath, &target) {
+            return ItemOutcome::failed(
+                "io-failed",
+                rawfrom,
+                format("Could not rename {shown}: {}", why.message()),
+            )
+        }
+    }
+    undo::record("rename", &fullpath, &target)
+    ItemOutcome::moved(fullpath, target)
+}
+
+// =====================================================================
+/// One move or copy the client asked for.
+struct Transfer { from: String }
+
+impl BatchLabelled for Transfer {
+    fn batch_label(&self) -> String {
+        self.from.clone()
+    }
+}
+
+/// `POST /_fileapi/move`, which is also `copy` when `copy` is non-zero.
+///
+/// One endpoint for both because the destination logic is identical: the only
+/// difference is whether the source is removed afterwards, and having two
+/// endpoints meant two copies of the conflict handling that drifted.
+pub fn move_files(context: &Context, request: &mut Request) -> Response {
+    let body = body_or_error(context, request)?
+    if let Err(why) = refuse_unknown_keys(
+        &body,
+        &["todir", "fromdir", "files", "copy", "background"],
+    ) {
+        return stream_refusal(context, &why.message)
+    }
+    let files = files_field(&body).map_err(fn(why) { stream_refusal(context, &why.message) })?
+    let copy = int_field(&body, "copy").map_err(fn(why) { stream_refusal(context, &why.message) })?
+    let background = int_field(&body, "background").map_err(
+        fn(why) { stream_refusal(context, &why.message) },
+    )?
+    let todir = match body.get("todir") {
+        Some(found) => match found.as_str() {
+            Some(text) => text.to_string()
+            None => {
+                return Response::error(
+                    "invalid-request",
+                    "invalid type for `todir`: expected a string",
+                )
+            }
+        }
+        None => String::new()
+    }
+    if files.is_empty() || todir.is_empty() {
+        return missing_params(context)
+    }
+    let serverroot = page::served_root(context, request)
+    let principal = request.principal.clone()
+    let siteflags = context.config().flags
+    let audience = principal.audience()
+    let copying = copy != 0
+    // The destination folder is resolved ONCE, before the batch. A `todir` that
+    // does not exist is not a per-item failure: every item would fail with the
+    // same message, and PaferaFileServer refuses the whole request as one line
+    // naming the folder the caller got wrong.
+    let Ok(destdir) = resolve::for_write(&serverroot, &todir, siteflags, audience) else {
+        return stream_refusal(context, &format("Could not find {todir}"))
+    }
+    let jobscope = serverroot.clone()
+    let jobcount = files.len()
+    let work = move fn(emitter: Emitter) {
+        let mut conflicts: Vec<json::Value> = Vec::new()
+        let report = batch::run_batch(
+            files,
+            if copying {
+                "Copying"
+            } else {
+                "Moving"
+            },
+            if copying {
+                "Copied"
+            } else {
+                "Moved"
+            },
+            &emitter,
+            fn(index, total, raw) {
+                let (outcome, conflict) = move_one(
+                    &raw,
+                    &destdir,
+                    copying,
+                    &serverroot,
+                    siteflags,
+                    audience,
+                )
+                if let Some(found) = conflict {
+                    emitter.info(
+                        &format("[{}/{total}] Skipping {raw}: destination exists", index + 1),
+                    )
+                    conflicts.push(found)
+                }
+                outcome
+            },
+        )
+        if !conflicts.is_empty() {
+            emitter.conflicts(
+                if copying {
+                    "copy"
+                } else {
+                    "move"
+                },
+                &conflicts,
+            )
+            emitter.done(-3)
+            return
+        }
+        report.emit(
+            &emitter,
+            if copying {
+                "Copied"
+            } else {
+                "Moved"
+            },
+        )
+        if !report.changed.is_empty() {
+            // One verb for both, as PaferaFileServer records it: the audit line
+            // says what was done to the tree, and "copied" versus "moved" is
+            // already visible in the request the trail does not keep.
+            scope::audit(&principal, "moved or copied", &report.changed)
+        }
+    }
+    if background != 0 {
+        let title = batch::batch_job_title(
+            if copying {
+                "Copying"
+            } else {
+                "Moving"
+            },
+            jobcount,
+        )
+        return job_response(context, "move", &title, Vec::new(), &jobscope, Box::new(work))
+    }
+    streaming_response(context, Box::new(work))
+}
+
+/// Moves or copies one entry into `todir`.
+fn move_one(
+    raw: &str,
+    destdir: &str,
+    copying: bool,
+    serverroot: &str,
+    siteflags: i64,
+    audience: Audience,
+) -> (ItemOutcome, Option<json::Value>) {
+    let decoded = match decode_path(raw) {
+        Ok(found) => found
+        Err(why) => {
+            return (ItemOutcome::failed("invalid-request", raw, why.message), None)
+        }
+    }
+    let fullpath = match resolve::entry_for_write(serverroot, &decoded, siteflags, audience) {
+        Ok(found) => found
+        Err(why) => {
+            if why.code == "not-found" {
+                return (ItemOutcome::failed("not-found", raw, "File was not found"), None)
+            }
+            return (
+                ItemOutcome::failed(why.code, raw, format("Could not move {raw}: {}", why.message)),
+                None,
+            )
+        }
+    }
+    let shown = resolve::display_path(serverroot, &fullpath)
+    // A directory into itself is a cycle, and `rename` would happily make it.
+    if naming::is_within(destdir, &fullpath) {
+        return (
+            ItemOutcome::failed(
+                "unsupported",
+                raw,
+                format(
+                    "Could not {} this folder: it cannot be placed inside itself",
+                    if copying {
+                        "copy"
+                    } else {
+                        "move"
+                    },
+                ),
+            ),
+            None,
+        )
+    }
+    let name = naming::file_name_of(&fullpath)
+    let target = resolve::join(destdir, &name)
+    if fs::lstat(&target).is_ok() {
+        let row = conflict_row(raw, &target, &fullpath, &target, serverroot)
+        return (ItemOutcome::Skipped, Some(row))
+    }
+    if copying {
+        return match transfer::copy_entry(&fullpath, &target) {
+            Ok(_) => {
+                undo::record("copy", &fullpath, &target)
+                (ItemOutcome::moved(fullpath, target), None)
+            }
+            Err(why) => {
+                (
+                    ItemOutcome::failed(
+                        "io-failed",
+                        raw,
+                        format("Could not copy {shown}: {}", why.message()),
+                    ),
+                    None,
+                )
+            }
+        }
+    }
+    match transfer::move_entry(&fullpath, &target) {
+        Ok(_) => {
+            undo::record("move", &fullpath, &target)
+            (ItemOutcome::moved(fullpath, target), None)
+        }
+        Err(why) => {
+            (
+                ItemOutcome::failed(
+                    "io-failed",
+                    raw,
+                    format("Could not move {shown}: {}", why.message()),
+                ),
+                None,
+            )
+        }
+    }
+}
+
+// =====================================================================
+/// `POST /_fileapi/duplicate`.
+///
+/// Duplicates each entry in place under a ` (Copy)` name. The suffix goes before
+/// the extension, which is what keeps the copy openable — see
+/// `naming::available_sibling_name`.
+pub fn duplicate(context: &Context, request: &mut Request) -> Response {
+    let body = body_or_error(context, request)?
+    if let Err(why) = refuse_unknown_keys(&body, &["files", "background"]) {
+        return stream_refusal(context, &why.message)
+    }
+    let files = files_field(&body).map_err(fn(why) { stream_refusal(context, &why.message) })?
+    if files.is_empty() {
+        return nothing_named(context)
+    }
+    let serverroot = page::served_root(context, request)
+    let principal = request.principal.clone()
+    let siteflags = context.config().flags
+    let audience = principal.audience()
+    let jobscope = serverroot.clone()
+    let jobcount = files.len()
+    let background = int_field(&body, "background").map_err(
+        fn(why) { stream_refusal(context, &why.message) },
+    )?
+    let work = move fn(emitter: Emitter) {
+        let report = batch::run_batch(
+            files,
+            "Duplicating",
+            "Duplicated",
+            &emitter,
+            fn(_index, _total, raw) { duplicate_one(&raw, &serverroot, siteflags, audience) },
+        )
+        report.emit(&emitter, "Duplicated")
+        if !report.changed.is_empty() {
+            scope::audit(&principal, "duplicated", &report.changed)
+        }
+    }
+    if background != 0 {
+        let title = batch::batch_job_title("Duplicating", jobcount)
+        return job_response(context, "duplicate", &title, Vec::new(), &jobscope, Box::new(work))
+    }
+    streaming_response(context, Box::new(work))
+}
+
+/// Duplicates one entry beside itself.
+fn duplicate_one(raw: &str, serverroot: &str, siteflags: i64, audience: Audience) -> ItemOutcome {
+    let decoded = match decode_path(raw) {
+        Ok(found) => found
+        Err(why) => return ItemOutcome::failed("invalid-request", raw, why.message)
+    }
+    let fullpath = match resolve::entry_for_write(serverroot, &decoded, siteflags, audience) {
+        Ok(found) => found
+        Err(why) => {
+            if why.code == "not-found" {
+                return ItemOutcome::failed("not-found", raw, "File was not found")
+            }
+            return ItemOutcome::failed(
+                why.code,
+                raw,
+                format("Could not duplicate {raw}: {}", why.message),
+            )
+        }
+    }
+    let shown = resolve::display_path(serverroot, &fullpath)
+    // The served root itself has no sibling to be copied into.
+    if resolve::display_root(serverroot) == fullpath {
+        return ItemOutcome::failed("unsupported", raw, "Could not duplicate the served root")
+    }
+    let Some(target) = naming::available_sibling_name(&fullpath, "Copy") else {
+        return ItemOutcome::failed(
+            "unsupported",
+            raw,
+            format("Could not duplicate {shown}: no free name beside it"),
+        )
+    }
+    match transfer::copy_entry(&fullpath, &target) {
+        Ok(_) => {
+            undo::record("duplicate", &fullpath, &target)
+            ItemOutcome::moved(fullpath, target)
+        }
+        Err(why) => {
+            ItemOutcome::failed(
+                "io-failed",
+                raw,
+                format("Could not duplicate {shown}: {}", why.message()),
+            )
+        }
+    }
+}

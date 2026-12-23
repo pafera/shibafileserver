@@ -1,0 +1,305 @@
+//! The creation endpoints: `newfolder`, `newfile`, `savefile`.
+//!
+//! All three answer a BUFFERED JSON body rather than a stream, because each
+//! makes exactly one thing and has nothing to narrate — which is also why they
+//! are the endpoints a script uses.
+//!
+//! They share one rule that is not obvious from any single handler: the path the
+//! client sends is normalized ONCE, before resolution, and a name that
+//! normalizes away to nothing is refused rather than resolved to the server
+//! root. `"/."`, `".."` and `"/"` all reach here as "create the root", and
+//! creating the root is a no-op that would answer 200 to a client that asked to
+//! create a folder.
+use std::json
+
+use pkg::auth::scope
+use pkg::features::page
+use pkg::fsops::names
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::sys::fs
+use pkg::util::error::SfsError
+use pkg::util::percent
+
+/// A client-supplied new path, normalized to one leading slash.
+///
+/// The leading slash is ADDED when absent. Always chopping one character would
+/// turn a script's `reports` into `eports`.
+fn normalized_new_path(name: &str) -> Option<String> {
+    let relative = if name.starts_with("/") {
+        &name[1..]
+    } else {
+        name
+    }
+    let Ok(decoded) = percent::decode(relative) else {
+        return None
+    }
+    // At least one component that actually names something. `..` is resolved by
+    // the resolver, but it cannot tell "climbed out" from "named the root", and
+    // this can.
+    let mut names_something = false
+    for part in decoded.split('/') {
+        if !part.is_empty() && part != "." && part != ".." {
+            names_something = true
+            break
+        }
+    }
+    if !names_something {
+        return None
+    }
+    Some(format("/{decoded}"))
+}
+
+/// The refusal every buffered error uses, so the shape cannot drift.
+fn refuse(why: &SfsError) -> Response {
+    Response::error(why.code, &why.message)
+}
+
+/// A body this endpoint cannot read at all.
+fn body_or_error(request: &mut Request) -> Result<json::Value, Response> {
+    match request.read_json_default() {
+        Ok(found) => Ok(found)
+        Err(why) => Err(Response::error(why.code, &why.message))
+    }
+}
+
+/// The first present key among `names`, as a string.
+///
+/// The aliases: the browser sends `foldername` to `newfolder` and `filename` to
+/// `newfile`, while a script sends `path`. Taking one spelling would refuse
+/// half the clients.
+fn first_text(body: &json::Value, keys: &[&str]) -> Result<String, SfsError> {
+    for name in keys {
+        if let Some(found) = body.get(name) {
+            return match found.as_str() {
+                Some(text) => Ok(text.to_string())
+                None => {
+                    Err(
+                        SfsError::invalid_request(
+                            &format("invalid type for `{name}`: expected a string"),
+                        ),
+                    )
+                }
+            }
+        }
+    }
+    Ok(String::new())
+}
+
+/// An integer field, or `None` when absent.
+fn optional_int(body: &json::Value, name: &str) -> Result<Option<i64>, SfsError> {
+    match body.get(name) {
+        Some(found) => match found.as_i64() {
+            Some(number) => Ok(Some(number))
+            None => {
+                Err(
+                    SfsError::invalid_request(
+                        &format("invalid type for `{name}`: expected an integer"),
+                    ),
+                )
+            }
+        }
+        None => Ok(None)
+    }
+}
+
+/// `POST /_fileapi/newfolder`.
+pub fn newfolder(context: &Context, request: &mut Request) -> Response {
+    let body = body_or_error(request)?
+    let raw = first_text(&body, &["foldername", "dirname", "filename", "path", "filepath"])?
+    let Some(normalized) = normalized_new_path(&raw) else {
+        // `unspecified`, not `not-found`: this route answers a name that
+        // normalizes to nothing as a malformed REQUEST (400), not as a missing
+        // path (404), because nothing was looked up.
+        return Response::error("unspecified", "Invalid folder name")
+    }
+    if let Some(why) = names::unsafe_new_name_error(&normalized) {
+        return refuse(&why)
+    }
+    let serverroot = page::served_root(context, request)
+    let audience = request.principal.audience()
+    // The filesystem-touching resolver, not the lexical one: the lexical one
+    // never looks at the disk, so an in-tree symlink pointing outside the root
+    // made `/link/newdir` create a directory outside the served tree. It also
+    // applies the `.shibapolicy` write check, which the plain resolver cannot —
+    // that one is a read's resolver too, and a read-only folder must stay
+    // readable.
+    let fullpath = match resolve::new_for_write(&serverroot, &normalized, audience) {
+        Ok(found) => found
+        Err(why) => {
+            if why.code == "not-found" {
+                return Response::error("not-found", "Invalid folder path")
+            }
+            return refuse(&why)
+        }
+    }
+    let shown = resolve::display_path(&serverroot, &fullpath)
+    if !fs::exists(&fullpath) {
+        if let Err(why) = fs::mkdir_all(&fullpath) {
+            // Client-visible: name the folder relative to the server root,
+            // never the absolute path.
+            return Response::error(
+                "io-failed",
+                &format("Could not create new folder {shown}: {}", why.message()),
+            )
+        }
+    }
+    let mut changed: Vec<String> = Vec::new()
+    changed.push(fullpath)
+    scope::audit(&request.principal, "created a folder", &changed)
+    Response::ok_empty()
+}
+
+/// `POST /_fileapi/newfile`.
+pub fn newfile(context: &Context, request: &mut Request) -> Response {
+    let body = body_or_error(request)?
+    let raw = first_text(&body, &["filename", "dirname", "foldername", "path", "filepath"])?
+    let Some(normalized) = normalized_new_path(&raw) else {
+        return Response::error("unspecified", "Invalid file name")
+    }
+    if let Some(why) = names::unsafe_new_name_error(&normalized) {
+        return refuse(&why)
+    }
+    let serverroot = page::served_root(context, request)
+    let audience = request.principal.audience()
+    let fullpath = match resolve::new_for_write(&serverroot, &normalized, audience) {
+        Ok(found) => found
+        Err(why) => {
+            if why.code == "not-found" {
+                return Response::error("not-found", "Invalid file path")
+            }
+            return refuse(&why)
+        }
+    }
+    let shown = resolve::display_path(&serverroot, &fullpath)
+    // A missing parent is a 404 rather than a silent `mkdir -p`: a client that
+    // asked for `a/b/c.txt` in a folder that is not there made a mistake, and
+    // creating the folders would hide it.
+    let parent = match std::path::Path::new(&fullpath).parent() {
+        Some(found) => found.as_str().to_string()
+        None => String::from(serverroot)
+    }
+    if !fs::exists(&parent) {
+        return Response::error("not-found", &format("Parent directory does not exist for {shown}"))
+    }
+    // `create_new`: an existing name is refused, never truncated. Writing with
+    // truncate meant "New file" on an existing name emptied it — no trash, no
+    // undo, no prompt.
+    if fs::exists(&fullpath) {
+        return Response::error("destination-exists", &format("{shown} already exists"))
+    }
+    if let Err(why) = fs::write_file(&fullpath, b"", 0o644) {
+        return Response::error(
+            "io-failed",
+            &format("Could not create file {shown}: {}", why.message()),
+        )
+    }
+    let mut changed: Vec<String> = Vec::new()
+    changed.push(fullpath)
+    scope::audit(&request.principal, "created a file", &changed)
+    Response::ok_empty()
+}
+
+/// `POST /_fileapi/savefile`.
+///
+/// Answers `{size, mtime}` and no `status`: success is the ABSENCE of an
+/// `errors` body, so a client that only checked for failure keeps working. The
+/// two fields are what an editor needs to show "412 B · saved just now"
+/// truthfully and to precondition its next write.
+pub fn savefile(context: &Context, request: &mut Request) -> Response {
+    let body = body_or_error(request)?
+    let raw = first_text(&body, &["path", "dirname", "foldername", "filename", "filepath"])?
+    // Typed as a string, so a client that sends a number or an object here gets
+    // a 400 instead of having the file silently truncated to empty — `""` is a
+    // perfectly valid file body.
+    let content = match body.get("content") {
+        Some(found) => match found.as_str() {
+            Some(text) => text.to_string()
+            None => {
+                return Response::error(
+                    "invalid-request",
+                    "invalid type for `content`: expected a string",
+                )
+            }
+        }
+        None => String::new()
+    }
+    let expected_mtime = optional_int(&body, "expected_mtime")?
+    let Some(normalized) = normalized_new_path(&raw) else {
+        return Response::error("not-found", "Invalid path")
+    }
+    let serverroot = page::served_root(context, request)
+    let siteflags = context.config().flags
+    let audience = request.principal.audience()
+    let Ok(fullpath) = resolve::for_write(&serverroot, &normalized, siteflags, audience) else {
+        // `unspecified` (400): a path that does not resolve is a bad request to
+        // save to, not a missing resource — the client asked to WRITE
+        // somewhere, and the body shape it gets is the buffered error.
+        return Response::error("unspecified", &format("Could not find {raw}"))
+    }
+    let shown = resolve::display_path(&serverroot, &fullpath)
+    let Ok(meta) = fs::stat(&fullpath) else {
+        return Response::error("unspecified", &format("Could not find {raw}"))
+    }
+    if !meta.is_file() {
+        return Response::error("unspecified", &format("{shown} is not a file"))
+    }
+    // The precondition sits as close to the write as this handler can put it:
+    // the window between the two is the window in which a concurrent edit is
+    // lost. Not atomic — nothing short of an flock is — but the smallest gap
+    // available without holding a lock across the staging write.
+    if let Some(expected) = expected_mtime {
+        if fs::mtime_secs(&meta) != expected {
+            return Response::error("file-changed", "The file changed on disk since you opened it")
+        }
+    }
+    // Staged and published, never written in place: a crash mid-write must
+    // leave the old contents, not half of the new ones.
+    if let Err(why) = fs::write_atomic(&fullpath, content.as_bytes(), 0o644) {
+        return Response::error("io-failed", &format("Could not save {shown}: {}", why.message()))
+    }
+    // What was actually written, read back rather than assumed: the caller gets
+    // the size on disk and the mtime to use as the precondition for its NEXT
+    // save, so the check stays tight without a re-read.
+    let Ok(written) = fs::stat(&fullpath) else {
+        let object = json!({"size": content.len(), "mtime": 0})
+        return Response::json(200, &object)
+    }
+    let mut changed: Vec<String> = Vec::new()
+    changed.push(fullpath)
+    scope::audit(&request.principal, "saved a file", &changed)
+    let object = json!({"size": written.len(), "mtime": fs::mtime_secs(&written)})
+    Response::json(200, &object)
+}
+
+#[test]
+fn a_name_without_a_leading_slash_keeps_its_first_character() {
+    assert(
+        normalized_new_path("reports").unwrap() == "/reports",
+        "the leading slash is added, not the first character eaten",
+    )
+    assert(
+        normalized_new_path("docs/reports").unwrap() == "/docs/reports",
+        "and a nested name keeps both components",
+    )
+}
+
+#[test]
+fn a_name_that_normalizes_away_to_nothing_is_refused() {
+    assert(normalized_new_path("").is_none(), "nothing at all")
+    assert(normalized_new_path("/").is_none(), "the root")
+    assert(normalized_new_path(".").is_none(), "the current directory")
+    assert(normalized_new_path("/./").is_none(), "a dot path")
+}
+
+#[test]
+fn a_percent_encoded_name_is_decoded_once() {
+    assert(normalized_new_path("/a%20b").unwrap() == "/a b", "a space decodes")
+    assert(
+        normalized_new_path("/%E6%97%A5").unwrap() == "/日",
+        "and so does a multi-byte character",
+    )
+}

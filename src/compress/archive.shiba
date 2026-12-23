@@ -1,0 +1,1022 @@
+//! Reading ZIP, tar and tar.gz archives.
+//!
+//! The `flate` package parses both containers. What this module adds is the one
+//! entry model every caller needs — the kinds that are refused, the entry-name
+//! predicate `inspect_zip` applies, and the caps — so browsing, extracting and
+//! reading a book cannot disagree about what an entry is.
+use std::fs::File
+use std::fs::OpenOptions
+use std::io
+use std::process
+use std::sync::Arc
+use std::sync::Mutex
+use std::sync::atomic::AtomicBool
+use std::sync::atomic::AtomicU64
+use std::thread
+use std::time::Duration
+use std::time::Instant
+
+use pkg::config::paths
+use pkg::util::error::SfsError
+
+/// A container this server reads.
+pub enum Format {
+    Zip
+    Tar
+    TarGz
+}
+
+/// What an entry is.
+#[derive(PartialEq)]
+pub enum Kind {
+    Regular
+    Directory
+    Symlink
+    Hardlink
+    Device
+    Fifo
+    Socket
+    /// A type the container does not model, refused rather than guessed at.
+    Unknown
+}
+
+/// The most entries `archivelist` reports.
+pub const MAX_ENTRIES: usize = 10000
+
+/// The most bytes one browsed entry may hold.
+pub const MAX_PREVIEW_BYTES: usize = 33554432
+
+/// The largest archive `Reader::open` takes, and the most of one entry any
+/// caller reads into memory. An archive on disk goes through
+/// `Reader::open_path`, which holds none of it.
+pub const MAX_ARCHIVE_BYTES: u64 = 1073741824
+
+/// Uncompressed tar bytes walked per archive (a tar has no index).
+pub const MAX_TAR_SCAN_BYTES: u64 = 4294967296
+
+/// A decompressed `.tar.gz` up to this size is held in memory; a larger one
+/// is spooled to a temporary file.
+const SPOOL_ABOVE: u64 = 67108864
+
+/// How long an unpacked `.tar.gz` is kept for the next request. A gzip
+/// stream cannot be seeked, so without this every listing and every entry
+/// read unpacks the whole archive again.
+const UNPACKED_SECS: u64 = 600
+
+/// The most unpacked archives kept; the oldest goes first.
+const UNPACKED_MAX: usize = 4
+
+/// How often the sweeper looks for one that has outlived `UNPACKED_SECS`.
+const SWEEP_SECS: u64 = 30
+
+/// The tar inside a `.tar.gz`: in memory, or in a spool file that is removed
+/// when the last holder lets go.
+struct Unpacked {
+    bytes: Vec<u8>
+    /// Empty when the tar is in `bytes`.
+    spool: String
+}
+
+impl Drop for Unpacked {
+    fn drop(&mut self) {
+        if !self.spool.is_empty() {
+            let _ = std::fs::remove_file(self.spool.as_str())
+        }
+    }
+}
+
+/// One unpacked archive, and the file it was unpacked from.
+struct Kept {
+    path: String
+    mtime: i64
+    size: u64
+    since: Instant
+    unpacked: Arc<Unpacked>
+}
+
+static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new())
+
+static SWEEPING: AtomicBool = AtomicBool::new(false)
+
+/// An in-memory tar, read at offsets without copying it per request.
+struct SharedAt { held: Arc<Unpacked> }
+
+impl flate::source::ReadAt for SharedAt {
+    fn size(&self) -> u64 {
+        self.held.bytes.len() as u64
+    }
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> Option<usize> {
+        let bytes = &self.held.bytes
+        if offset >= bytes.len() as u64 {
+            return Some(0)
+        }
+        let start = usize::saturating_from(offset)
+        let mut count = buffer.len()
+        if count > bytes.len() - start {
+            count = bytes.len() - start
+        }
+        for index in 0..count {
+            buffer[index] = bytes[start + index]
+        }
+        Some(count)
+    }
+}
+
+/// Drops every kept archive past its time, or all of them.
+fn sweep_unpacked(all: bool) {
+    let mut guard = KEPT.lock()
+    let kept = &mut *guard
+    kept.retain(fn(item) { !(all || item.since.elapsed() >= Duration::from_secs(UNPACKED_SECS)) })
+}
+
+/// Forgets every unpacked archive and removes its spool now, whoever still
+/// reads it: for shutdown, where nothing would remove it later.
+pub fn forget_unpacked() {
+    {
+        let guard = KEPT.lock()
+        let kept = &*guard
+        for item in kept {
+            if !item.unpacked.spool.is_empty() {
+                let _ = std::fs::remove_file(item.unpacked.spool.as_str())
+            }
+        }
+    }
+    sweep_unpacked(true)
+}
+
+/// What every spool's name starts with.
+const SPOOL_PREFIX: &str = "shibafileserver-untar-"
+
+/// A spool older than this belongs to no running server: one is kept for
+/// `UNPACKED_SECS`, and a server that was killed never removed its own.
+const STALE_SPOOL_SECS: i64 = 3600
+
+/// Removes the spools a killed server left in the temporary directory.
+pub fn remove_stale_spools() -> usize {
+    let dir = pkg::sys::fs::temp_dir()
+    remove_old_files(&dir, SPOOL_PREFIX, STALE_SPOOL_SECS)
+}
+
+/// Removes the files in `dir` named `prefix…` and last written more than
+/// `age` seconds ago; how many went.
+fn remove_old_files(dir: &str, prefix: &str, age: i64) -> usize {
+    let Ok(found) = pkg::sys::fs::read_dir(dir) else {
+        return 0
+    }
+    let now = pkg::sys::time::now_unix()
+    let mut removed = 0
+    for item in &found {
+        let name = String::from_utf8_lossy(&item.name)
+        if !name.starts_with(prefix) {
+            continue
+        }
+        let path = format("{dir}/{name}")
+        let old = match pkg::sys::fs::stat(&path) {
+            Ok(meta) => now - pkg::sys::fs::mtime_secs(&meta) > age
+            Err(_) => false
+        }
+        if old && std::fs::remove_file(path.as_str()).is_ok() {
+            removed += 1
+        }
+    }
+    removed
+}
+
+/// The kept tar of the archive at `path`, if the file has not changed.
+fn kept_unpacked(path: &str, mtime: i64, size: u64) -> Option<Arc<Unpacked>> {
+    let guard = KEPT.lock()
+    let kept = &*guard
+    for entry in kept {
+        if entry.path == path && entry.mtime == mtime && entry.size == size &&
+            entry.since.elapsed() < Duration::from_secs(UNPACKED_SECS) {
+            return Some(Arc::clone(&entry.unpacked))
+        }
+    }
+    None
+}
+
+/// Keeps `unpacked` for `path`, replacing what was kept for it.
+fn keep_unpacked(path: &str, mtime: i64, size: u64, unpacked: Arc<Unpacked>) {
+    {
+        let mut guard = KEPT.lock()
+        let kept = &mut *guard
+        kept.retain(fn(item) { item.path != path })
+        if kept.len() >= UNPACKED_MAX {
+            let _oldest = kept.remove(0)
+        }
+        kept.push(
+            Kept {
+                path: path.to_string(),
+                mtime,
+                size,
+                since: Instant::now(),
+                unpacked,
+            },
+        )
+    }
+    // Nothing else would notice a spool that nobody asks for again.
+    if !SWEEPING.swap(true) {
+        let _sweeper = thread::spawn(
+            move fn() -> () {
+                loop {
+                    thread::sleep(Duration::from_secs(SWEEP_SECS))
+                    sweep_unpacked(false)
+                }
+            },
+        )
+    }
+}
+
+/// Unpacks the gzip `disk` holds: into memory when it is small, else a spool.
+fn unpack(disk: &FileAt) -> Result<Unpacked, SfsError> {
+    let mut held = Collect { out: Vec::new() }
+    let Err(why) = flate::gzip::decompress_from(disk, SPOOL_ABOVE, &mut held) else {
+        return Ok(
+            Unpacked {
+                bytes: held.out,
+                spool: String::new(),
+            },
+        )
+    }
+    if why.message() != "the output limit was reached" {
+        return Err(not_a_tar())
+    }
+    let spool = format(
+        "{}/{SPOOL_PREFIX}{}-{}",
+        pkg::sys::fs::temp_dir(),
+        process::id(),
+        NEXT_SPOOL.fetch_add(1),
+    )
+    let mut options = OpenOptions::new()
+    options.write(true)
+    options.create_new(true)
+    options.mode(384)
+    let Ok(mut file) = options.open(spool.as_str()) else {
+        return Err(SfsError::new("io-failed", "Could not unpack the archive"))
+    }
+    // From here the spool belongs to this value, which removes it.
+    let unpacked = Unpacked {
+        bytes: Vec::new(),
+        spool,
+    }
+    match flate::gzip::decompress_from(disk, MAX_TAR_SCAN_BYTES, &mut file) {
+        Ok(_) => Ok(unpacked)
+        Err(why) => {
+            if why.message() == "the output limit was reached" {
+                return Err(tar_too_large())
+            }
+            Err(not_a_tar())
+        }
+    }
+}
+
+/// Makes two spool files of one process distinct.
+static NEXT_SPOOL: AtomicU64 = AtomicU64::new(0)
+
+/// A file read at offsets, which is how `flate` reads an archive on disk.
+struct FileAt {
+    file: File
+    size: u64
+}
+
+impl flate::source::ReadAt for FileAt {
+    fn size(&self) -> u64 {
+        self.size
+    }
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> Option<usize> {
+        match self.file.read_at(buffer, offset) {
+            Ok(count) => Some(count)
+            Err(_) => None
+        }
+    }
+}
+
+fn file_at(path: &str) -> Option<FileAt> {
+    let Ok(file) = File::open(path) else {
+        return None
+    }
+    let Ok(meta) = file.metadata() else {
+        return None
+    }
+    let size = meta.len()
+    Some(
+        FileAt {
+            file,
+            size,
+        },
+    )
+}
+
+/// A `Write` that appends to a vector.
+struct Collect { out: Vec<u8> }
+
+impl io::Write for Collect {
+    fn write(&mut self, buffer: &[u8]) -> Result<usize, io::Error> {
+        self.out.extend_from_slice(buffer)
+        Ok(buffer.len())
+    }
+}
+
+fn not_a_tar() -> SfsError {
+    SfsError::unsupported("this is not a readable tar archive")
+}
+
+fn tar_too_large() -> SfsError {
+    SfsError::too_large(&format("tar archives are browsed up to {MAX_TAR_SCAN_BYTES} bytes"))
+}
+
+/// One entry, as every caller here sees it.
+#[derive(Serialize)]
+#[json(view(row(dir, name, size)))]
+pub struct Entry {
+    pub name: String
+    pub dir: bool
+    pub size: u64
+    #[json(skip)]
+    pub kind: Kind
+}
+
+/// An open archive: in memory, or read from its file as entries are asked for.
+pub struct Reader {
+    zip: Option<flate::zip::Archive>
+    tar: Option<flate::tar::Archive>
+    /// The unpacked `.tar.gz` the tar reads from, kept alive with the reader.
+    held: Option<Arc<Unpacked>>
+}
+
+/// The container `name`'s lowercased suffix names.
+pub fn format_of(name: &str) -> Option<Format> {
+    let lowered = name.to_lowercase()
+    if lowered.ends_with(".zip") {
+        return Some(Format::Zip)
+    }
+    if lowered.ends_with(".tar.gz") || lowered.ends_with(".tgz") {
+        return Some(Format::TarGz)
+    }
+    if lowered.ends_with(".tar") {
+        return Some(Format::Tar)
+    }
+    None
+}
+
+/// The label `archivelist` reports for `kind`.
+pub fn label(kind: &Format) -> &'static str {
+    match kind {
+        Format::Zip => "zip"
+        Format::Tar => "tar"
+        _ => "tar.gz"
+    }
+}
+
+/// Whether `kind` is a regular file.
+pub fn is_regular(kind: &Kind) -> bool {
+    match kind {
+        Kind::Regular => true
+        _ => false
+    }
+}
+
+impl Reader {
+    /// Parses `bytes` as `kind`, or says why it is not one.
+    pub fn open(kind: &Format, bytes: &[u8]) -> Result<Reader, SfsError> {
+        if bytes.len() as u64 > MAX_ARCHIVE_BYTES {
+            return Err(
+                SfsError::too_large(&format("archives are read up to {MAX_ARCHIVE_BYTES} bytes")),
+            )
+        }
+        if let Format::Zip = kind {
+            return match flate::zip::Archive::new(bytes) {
+                Ok(found) => {
+                    Ok(
+                        Reader {
+                            zip: Some(found),
+                            tar: None,
+                            held: None,
+                        },
+                    )
+                }
+                Err(_) => {
+                    Err(SfsError::unsupported("this is not a readable zip archive"))
+                }
+            }
+        }
+        let plain = match kind {
+            Format::Tar => bytes.to_vec()
+            _ => {
+                flate::gzip::decompress(bytes, MAX_ARCHIVE_BYTES as usize).map_err(
+                    fn(_) { SfsError::unsupported("this is not a readable tar archive") },
+                )?
+            }
+        }
+        match flate::tar::Archive::new(plain.as_slice()) {
+            Ok(found) => {
+                Ok(
+                    Reader {
+                        zip: None,
+                        tar: Some(found),
+                        held: None,
+                    },
+                )
+            }
+            Err(_) => {
+                Err(SfsError::unsupported("this is not a readable tar archive"))
+            }
+        }
+    }
+    /// Opens the archive at `path` without reading it whole: a zip's directory
+    /// and a tar's headers are read, and entries when they are asked for.
+    pub fn open_path(kind: &Format, path: &str) -> Result<Reader, SfsError> {
+        let disk = file_at(path).ok_or_else(fn() { SfsError::not_found() })?
+        match kind {
+            Format::Zip => {
+                return match flate::zip::Archive::from_reader(Box::new(disk)) {
+                    Ok(found) => {
+                        Ok(
+                            Reader {
+                                zip: Some(found),
+                                tar: None,
+                                held: None,
+                            },
+                        )
+                    }
+                    Err(_) => {
+                        Err(SfsError::unsupported("this is not a readable zip archive"))
+                    }
+                }
+            }
+            Format::Tar => return tar_reader(Box::new(disk), None)
+            Format::TarGz => {}
+        }
+        let Ok(meta) = pkg::sys::fs::stat(path) else {
+            return Err(SfsError::not_found())
+        }
+        let (mtime, size) = (pkg::sys::fs::mtime_secs(&meta), meta.len())
+        let unpacked = match kept_unpacked(path, mtime, size) {
+            Some(found) => found
+            None => {
+                let made = match unpack(&disk) {
+                    Ok(found) => Arc::new(found)
+                    Err(why) => return Err(why)
+                }
+                keep_unpacked(path, mtime, size, Arc::clone(&made))
+                made
+            }
+        }
+        if unpacked.spool.is_empty() {
+            let shared = SharedAt { held: Arc::clone(&unpacked) }
+            return tar_reader(Box::new(shared), Some(unpacked))
+        }
+        match file_at(&unpacked.spool) {
+            Some(spooled) => tar_reader(Box::new(spooled), Some(unpacked))
+            None => Err(not_a_tar())
+        }
+    }
+    /// Writes the entry at `index` to `out` a chunk at a time, refusing more
+    /// than `limit` bytes; how many were written.
+    pub fn extract<W>(&self, index: usize, limit: u64, out: &mut W) -> Result<
+        u64,
+        String,
+    > where W: io::Write {
+        if let Some(archive) = &self.zip {
+            return match archive.extract(index, limit, out) {
+                Ok(found) => Ok(found)
+                Err(why) => Err(why.message().to_string())
+            }
+        }
+        if let Some(archive) = &self.tar {
+            if archive.entry(index).size > limit {
+                return Err("the output limit was reached")
+            }
+            return match archive.extract(index, out) {
+                Ok(found) => Ok(found)
+                Err(why) => Err(why.message().to_string())
+            }
+        }
+        Err("the entry cannot be read")
+    }
+    /// How many entries the archive holds.
+    pub fn len(&self) -> usize {
+        if let Some(found) = &self.zip {
+            return found.len()
+        }
+        match &self.tar {
+            Some(found) => found.len()
+            None => 0
+        }
+    }
+    /// The entry at `index`.
+    pub fn entry(&self, index: usize) -> Entry {
+        if let Some(archive) = &self.zip {
+            let found = archive.entry(index)
+            let kind = zip_kind(found.mode, &found.name)
+            return Entry {
+                name: found.name.clone(),
+                dir: kind == Kind::Directory,
+                size: found.size,
+                kind,
+            }
+        }
+        if let Some(archive) = &self.tar {
+            let found = archive.entry(index)
+            let kind = match &found.kind {
+                flate::tar::Kind::File => Kind::Regular
+                flate::tar::Kind::Dir => Kind::Directory
+                flate::tar::Kind::Symlink => Kind::Symlink
+                _ => Kind::Unknown
+            }
+            let dir = match &found.kind {
+                flate::tar::Kind::Dir => true
+                _ => false
+            }
+            return Entry {
+                name: found.name.clone(),
+                dir,
+                size: found.size,
+                kind,
+            }
+        }
+        Entry {
+            name: String::new(),
+            dir: false,
+            size: 0,
+            kind: Kind::Unknown,
+        }
+    }
+    /// The bytes of the entry at `index`, refusing more than `limit` bytes.
+    pub fn read(&self, index: usize, limit: usize) -> Result<Vec<u8>, String> {
+        if let Some(archive) = &self.zip {
+            return match archive.read(index, limit) {
+                Ok(found) => Ok(found)
+                Err(why) => Err(why.message().to_string())
+            }
+        }
+        if let Some(archive) = &self.tar {
+            let entry = archive.entry(index)
+            if entry.size > limit as u64 {
+                return Err("the output limit was reached")
+            }
+            return Ok(archive.read(index))
+        }
+        Err("the entry cannot be read")
+    }
+    /// The first regular entry named `name`.
+    pub fn find_regular(&self, name: &str) -> Option<usize> {
+        let mut index = 0
+        while index < self.len() {
+            let entry = self.entry(index)
+            if entry.name == name && is_regular(&entry.kind) {
+                return Some(index)
+            }
+            index += 1
+        }
+        None
+    }
+}
+
+/// A reader over the tar `source` reads; `held` is what that tar lives in.
+fn tar_reader(source: Box<dyn flate::source::ReadAt>, held: Option<Arc<Unpacked>>) -> Result<
+    Reader,
+    SfsError,
+> {
+    match flate::tar::Archive::from_reader(source, MAX_TAR_SCAN_BYTES) {
+        Ok(found) => {
+            Ok(
+                Reader {
+                    zip: None,
+                    tar: Some(found),
+                    held,
+                },
+            )
+        }
+        Err(why) => {
+            if why.message() == flate::tar::BUDGET_REACHED {
+                return Err(tar_too_large())
+            }
+            Err(not_a_tar())
+        }
+    }
+}
+
+/// The first entry `inspect_zip` would refuse, with its message.
+pub fn inspect(reader: &Reader) -> Option<String> {
+    let mut index = 0
+    while index < reader.len() {
+        let entry = reader.entry(index)
+        index += 1
+        if let Some(problem) = entry_name_is_safe(&entry.name) {
+            return Some(problem)
+        }
+        if let Some(problem) = extract_kind_problem(&entry.name, &entry.kind) {
+            return Some(problem)
+        }
+    }
+    None
+}
+
+/// The kind a ZIP entry's Unix mode names.
+fn zip_kind(mode: u32, name: &str) -> Kind {
+    match mode & 0o170000 {
+        0 => {
+            if name.ends_with("/") {
+                Kind::Directory
+            } else {
+                Kind::Regular
+            }
+        }
+        0o100000 => Kind::Regular
+        0o040000 => Kind::Directory
+        0o120000 => Kind::Symlink
+        0o060000 | 0o020000 => Kind::Device
+        0o010000 => Kind::Fifo
+        0o140000 => Kind::Socket
+        _ => Kind::Unknown
+    }
+}
+
+/// Why `name` may not be extracted, or `None` when it may.
+///
+/// The rules, in order: an empty name, a `~` prefix, control characters, a
+/// backslash or drive-letter path, `..`, an absolute path. Each answer is the
+/// exact sentence `inspect_zip` produces, because the extract endpoint relays
+/// it to the client.
+pub fn entry_name_is_safe(name: &str) -> Option<String> {
+    if name.is_empty() {
+        return Some("Archive contains an entry with an empty name.")
+    }
+    if name.starts_with("~") {
+        return Some(format("Archive entry {} starts with '~'.", debug_quote(name).as_str()))
+    }
+    for ch in name.chars() {
+        let code = ch as u32
+        if code < 0x20 || code == 0x7f {
+            return Some(
+                format("Archive entry {} contains control characters.", debug_quote(name).as_str()),
+            )
+        }
+    }
+    if name.starts_with('\\') || name.contains(":\\") {
+        return Some(format("Archive entry {} is not a relative path.", debug_quote(name).as_str()))
+    }
+    if name.starts_with("/") {
+        return Some(format("Archive entry {} is an absolute path.", debug_quote(name).as_str()))
+    }
+    // On Windows a `:` anywhere is a drive (`C:x`) or an alternate data stream,
+    // never part of a relative name.
+    if paths::backslash_separates() && name.contains(':') {
+        return Some(format("Archive entry {} is not a relative path.", debug_quote(name).as_str()))
+    }
+    // Split as the OS will read the name: on Windows `a\..\..\x` climbs out of
+    // the destination even though no `/`-separated part is `..`.
+    for part in paths::segments(name) {
+        if part == ".." {
+            return Some(
+                format(
+                    "Archive entry {} escapes the destination directory (contains '..').",
+                    debug_quote(name).as_str(),
+                ),
+            )
+        }
+    }
+    None
+}
+
+/// Why an entry of this kind may not be extracted, or `None` when it may.
+pub fn extract_kind_problem(name: &str, kind: &Kind) -> Option<String> {
+    let what = match kind {
+        Kind::Regular => return None
+        Kind::Directory => return None
+        Kind::Symlink => "a symbolic link"
+        Kind::Hardlink => "a hard link"
+        Kind::Device => "a device node"
+        Kind::Fifo => "a FIFO"
+        Kind::Socket => "a socket"
+        _ => "not a regular file or directory"
+    }
+    Some(
+        format(
+            "Archive entry {} is {what} — only regular files and directories are extracted.",
+            debug_quote(name).as_str(),
+        ),
+    )
+}
+
+/// Why an archive holding this entry may not be browsed, or `None` when it may.
+pub fn browse_kind_problem(name: &str, kind: &Kind) -> Option<String> {
+    let what = match kind {
+        Kind::Regular => return None
+        Kind::Directory => return None
+        Kind::Symlink => "symbolic link"
+        Kind::Hardlink => "hard link"
+        Kind::Device => "device"
+        Kind::Fifo => "FIFO"
+        _ => "special entry"
+    }
+    Some(format("{name} is a {what}; an archive holding one cannot be browsed"))
+}
+
+/// `text` quoted with escapes, as `{:?}` prints it.
+pub fn debug_quote(text: &str) -> String {
+    let mut out = "\"".to_string()
+    for ch in text.chars() {
+        let code = ch as u32
+        if ch == '"' {
+            out.push_str("\\\"")
+        } else if ch == '\\' {
+            out.push_str("\\\\")
+        } else if ch == '\n' {
+            out.push_str("\\n")
+        } else if ch == '\r' {
+            out.push_str("\\r")
+        } else if ch == '\t' {
+            out.push_str("\\t")
+        } else if code < 0x20 || code == 0x7f {
+            out.push_str(&format("\\u{{{code:x}}}"))
+        } else {
+            out.push(ch)
+        }
+    }
+    out.push('"')
+    out
+}
+
+#[test]
+fn a_lowercased_suffix_names_the_container() {
+    assert(label(&format_of("a.zip").unwrap()) == "zip", "zip")
+    assert(label(&format_of("A.ZIP").unwrap()) == "zip", "the suffix folds")
+    assert(label(&format_of("x.tar").unwrap()) == "tar", "tar")
+    assert(label(&format_of("x.tar.gz").unwrap()) == "tar.gz", "tar.gz")
+    assert(label(&format_of("x.TGZ").unwrap()) == "tar.gz", "tgz is tar.gz")
+    assert(format_of("x.7z").is_none(), "7z is not read here")
+    assert(format_of("x.zipx").is_none(), "a suffix is the whole extension")
+}
+
+#[test]
+fn a_zip_round_trips_through_the_reader() {
+    let mut writer = flate::zip::Writer::new()
+    let _ = writer.start_file("a.txt", flate::zip::Method::Deflated, 0)
+    let _ = writer.write(b"hello")
+    let _ = writer.end_file()
+    let _ = writer.start_file("d/", flate::zip::Method::Stored, 0)
+    let _ = writer.end_file()
+    let bytes = writer.finish().unwrap()
+    let reader = match Reader::open(&Format::Zip, bytes.as_slice()) {
+        Ok(found) => found
+        Err(why) => {
+            assert(false, &why.message)
+            return
+        }
+    }
+    assert(reader.len() == 2, "two entries")
+    let first = reader.entry(0)
+    assert(first.name == "a.txt", "the name")
+    assert(first.size == 5, "the declared size")
+    assert(!first.dir, "not a directory")
+    assert(is_regular(&first.kind), "a regular file")
+    let second = reader.entry(1)
+    assert(second.dir, "the trailing slash is a directory")
+    let data = reader.read(0, 64).unwrap()
+    assert(data.len() == 5, "five bytes")
+    assert(data[0] == b'h', "the first byte of `hello`")
+}
+
+#[test]
+fn a_tar_round_trips_through_the_reader() {
+    let mut builder = flate::tar::Builder::new()
+    builder.append_file("a.txt", b"hello", 420, 0)
+    builder.append_dir("d", 493, 0)
+    builder.append_symlink("l", "a.txt", 0)
+    let bytes = builder.finish()
+    let reader = match Reader::open(&Format::Tar, bytes.as_slice()) {
+        Ok(found) => found
+        Err(why) => {
+            assert(false, &why.message)
+            return
+        }
+    }
+    assert(reader.len() == 3, "three entries")
+    assert(is_regular(&reader.entry(0).kind), "a file")
+    assert(reader.entry(1).dir, "a directory")
+    match reader.entry(2).kind {
+        Kind::Symlink => {}
+        _ => assert(false, "a symlink is a symlink")
+    }
+    assert(reader.read(0, 64).unwrap().len() == 5, "the bytes")
+}
+
+#[test]
+fn the_name_predicate_matches_the_reference_sentences() {
+    let cases: [(&'static str, &'static str); 9] = [
+        ("", "Archive contains an entry with an empty name."),
+        ("~x", "Archive entry \"~x\" starts with '~'."),
+        ("a\nb", "Archive entry \"a\\nb\" contains control characters."),
+        ("\\a", "Archive entry \"\\\\a\" is not a relative path."),
+        ("c:\\x", "Archive entry \"c:\\\\x\" is not a relative path."),
+        ("/etc/passwd", "Archive entry \"/etc/passwd\" is an absolute path."),
+        ("../evil", "Archive entry \"../evil\" escapes the destination directory (contains '..')."),
+        ("ok/../x", "Archive entry \"ok/../x\" escapes the destination directory (contains '..')."),
+        ("d/", ""),
+    ]
+    let mut index = 0
+    while index < cases.len() {
+        let (name, want) = cases[index]
+        index += 1
+        match entry_name_is_safe(name) {
+            Some(problem) => {
+                assert(problem == want, "the sentence for this name")
+            }
+            None => assert(want == "", &format("case {} ({name}) was safe", index - 1))
+        }
+    }
+    assert(entry_name_is_safe("Ünïcode name.txt").is_none(), "unicode is fine")
+}
+
+#[test]
+fn inspect_refuses_a_traversal_entry_before_anything_is_written() {
+    let mut writer = flate::zip::Writer::new()
+    let _ = writer.start_file("../evil", flate::zip::Method::Stored, 0)
+    let _ = writer.write(b"x")
+    let _ = writer.end_file()
+    let bytes = writer.finish().unwrap()
+    let reader = Reader::open(&Format::Zip, bytes.as_slice()).unwrap()
+    let Some(problem) = inspect(&reader) else {
+        assert(false, "a traversal entry is refused")
+        return
+    }
+    assert(
+        problem == "Archive entry \"../evil\" escapes the destination directory (contains '..').",
+        "the exact sentence",
+    )
+}
+
+#[test]
+fn a_kind_refusal_says_what_the_entry_is() {
+    match extract_kind_problem("l", &Kind::Symlink) {
+        Some(problem) => {
+            assert(
+                problem == "Archive entry \"l\" is a symbolic link — only regular files and directories are extracted.",
+                "the extract sentence",
+            )
+        }
+        None => assert(false, "a symlink is refused")
+    }
+    match browse_kind_problem("l", &Kind::Symlink) {
+        Some(problem) => {
+            assert(
+                problem == "l is a symbolic link; an archive holding one cannot be browsed",
+                "the browse sentence",
+            )
+        }
+        None => assert(false, "a symlink is refused")
+    }
+    assert(extract_kind_problem("d", &Kind::Directory).is_none(), "a directory is fine")
+}
+
+#[test]
+fn bytes_that_are_not_an_archive_are_refused_by_name() {
+    let bytes = b"this is not a zip".to_vec()
+    match Reader::open(&Format::Zip, bytes.as_slice()) {
+        Ok(_) => assert(false, "garbage is not a zip")
+        Err(why) => {
+            assert(why.message == "Unsupported: this is not a readable zip archive", "the sentence")
+        }
+    }
+}
+
+#[test]
+fn a_zip_entry_kind_follows_its_unix_mode() {
+    assert(zip_kind(0, "d/") == Kind::Directory, "no mode: a trailing slash")
+    assert(zip_kind(0, "f") == Kind::Regular, "no mode: a file")
+    assert(zip_kind(0o100644, "f/") == Kind::Regular, "the mode wins over the name")
+    assert(zip_kind(0o040755, "d") == Kind::Directory, "directory")
+    assert(zip_kind(0o120777, "l") == Kind::Symlink, "symlink")
+    assert(zip_kind(0o060644, "b") == Kind::Device, "block device")
+    assert(zip_kind(0o020644, "c") == Kind::Device, "char device")
+    assert(zip_kind(0o010644, "p") == Kind::Fifo, "FIFO")
+    assert(zip_kind(0o140755, "s") == Kind::Socket, "socket")
+    assert(zip_kind(0o170000, "x") == Kind::Unknown, "anything else")
+}
+
+#[test]
+fn a_fifo_in_a_zip_lists_as_a_fifo() {
+    let mut writer = flate::zip::Writer::new()
+    let _ = writer.start_file("pipe", flate::zip::Method::Stored, 0)
+    let _ = writer.end_file()
+    let mut bytes = writer.finish().unwrap().into_vec()
+    // `flate::zip::Writer` cannot set a mode: patch the central record's
+    // external attributes (offset 38) to a FIFO's.
+    let mut at = 0
+    while &bytes[at..at + 4] != b"PK\x01\x02" {
+        at += 1
+    }
+    let mode: u32 = 0o010644 << 16
+    for i in 0..4 {
+        bytes[at + 38 + i] = ((mode >> 8 * i) & 0xff) as u8
+    }
+    let reader = Reader::open(&Format::Zip, bytes.as_slice()).unwrap()
+    assert(reader.entry(0).kind == Kind::Fifo, "a FIFO, not a regular file")
+    assert(!reader.entry(0).dir, "and not a directory")
+}
+
+/// A fresh path under the temporary directory, for one test.
+fn test_path(name: &str) -> String {
+    format("{}/shibafileserver-archive-test-{}-{name}", std::env::temp_dir(), process::id())
+}
+
+#[test]
+fn an_archive_on_disk_is_read_without_loading_it() {
+    let mut writer = flate::zip::Writer::new()
+    let _ = writer.start_file("a.txt", flate::zip::Method::Deflated, 0)
+    let _ = writer.write(b"hello")
+    let _ = writer.end_file()
+    let zip = test_path("a.zip")
+    std::fs::write(zip.as_str(), writer.finish().unwrap().as_slice()).unwrap()
+    let reader = Reader::open_path(&Format::Zip, &zip).unwrap()
+    assert(reader.len() == 1, "one entry")
+    assert(reader.read(0, 100).unwrap().as_slice() == b"hello", "read")
+    let mut sink = Collect { out: Vec::new() }
+    assert(reader.extract(0, 5, &mut sink).unwrap() == 5, "extracted")
+    assert(sink.out.as_slice() == b"hello", "and the bytes")
+    let mut small = Collect { out: Vec::new() }
+    assert(reader.extract(0, 4, &mut small).is_err(), "a limit below the entry refuses it")
+    let _ = std::fs::remove_file(zip.as_str())
+    let mut builder = flate::tar::Builder::new()
+    builder.append_file("b.txt", b"world", 420, 0)
+    let tar = builder.finish()
+    let plain = test_path("b.tar")
+    std::fs::write(plain.as_str(), tar.as_slice()).unwrap()
+    let reader = Reader::open_path(&Format::Tar, &plain).unwrap()
+    assert(reader.read(0, 100).unwrap().as_slice() == b"world", "a tar")
+    let _ = std::fs::remove_file(plain.as_str())
+    let packed = test_path("b.tar.gz")
+    std::fs::write(packed.as_str(), flate::gzip::compress(tar.as_slice(), 6).as_slice()).unwrap()
+    let reader = Reader::open_path(&Format::TarGz, &packed).unwrap()
+    assert(reader.read(0, 100).unwrap().as_slice() == b"world", "a tar.gz")
+    assert(reader.held.as_ref().unwrap().spool.is_empty(), "a small one is not spooled")
+    let _ = std::fs::remove_file(packed.as_str())
+    assert(Reader::open_path(&Format::Zip, &test_path("absent")).is_err(), "no file")
+}
+
+#[test]
+fn an_unpacked_tar_gz_is_kept_for_the_next_request() {
+    // Past SPOOL_ABOVE once unpacked; zeros, so the file itself is small.
+    let body = vec![0u8; 70000000]
+    let mut builder = flate::tar::Builder::new()
+    builder.append_file("zeros.bin", body.as_slice(), 420, 0)
+    builder.append_file("after.txt", b"after", 420, 0)
+    let packed = test_path("big.tar.gz")
+    std::fs::write(
+        packed.as_str(),
+        flate::gzip::compress(builder.finish().as_slice(), 1).as_slice(),
+    ).unwrap()
+    let spool = {
+        let reader = Reader::open_path(&Format::TarGz, &packed).unwrap()
+        let first = Arc::clone(reader.held.as_ref().unwrap())
+        assert(!first.spool.is_empty(), "spooled")
+        assert(reader.len() == 2, "both entries")
+        assert(reader.entry(0).size == 70000000, "the large one")
+        assert(reader.read(1, 100).unwrap().as_slice() == b"after", "and the one behind it")
+        let again = Reader::open_path(&Format::TarGz, &packed).unwrap()
+        assert(Arc::ptr_eq(&first, again.held.as_ref().unwrap()), "the second open unpacks nothing")
+        assert(again.read(1, 100).unwrap().as_slice() == b"after", "and reads the same")
+        first.spool.clone()
+    }
+    assert(std::fs::metadata(spool.as_str()).is_ok(), "the spool outlives its readers")
+    // A changed archive is unpacked again, and the old spool goes.
+    let mut smaller = flate::tar::Builder::new()
+    smaller.append_file("only.txt", b"only", 420, 0)
+    std::fs::write(
+        packed.as_str(),
+        flate::gzip::compress(smaller.finish().as_slice(), 1).as_slice(),
+    ).unwrap()
+    let reader = Reader::open_path(&Format::TarGz, &packed).unwrap()
+    assert(reader.len() == 1, "the new contents")
+    assert(std::fs::metadata(spool.as_str()).is_err(), "the stale spool is removed")
+    forget_unpacked()
+    let _ = std::fs::remove_file(packed.as_str())
+}
+
+#[test]
+fn only_old_files_of_the_prefix_are_removed() {
+    let dir = format("{}", std::env::temp_dir())
+    let prefix = format("shibafileserver-stale-test-{}-", process::id())
+    let ours = format("{dir}/{prefix}a")
+    let other = format("{dir}/keep-{prefix}a")
+    std::fs::write(ours.as_str(), b"x").unwrap()
+    std::fs::write(other.as_str(), b"x").unwrap()
+    assert(remove_old_files(&dir, &prefix, 3600) == 0, "a fresh one stays")
+    assert(remove_old_files(&dir, &prefix, -1) == 1, "an old one goes")
+    assert(std::fs::metadata(ours.as_str()).is_err(), "removed")
+    assert(std::fs::metadata(other.as_str()).is_ok(), "another name is not touched")
+    let _ = std::fs::remove_file(other.as_str())
+}
+
+#[test]
+fn a_backslash_traversal_entry_is_refused_on_windows() {
+    if !paths::backslash_separates() {
+        return
+    }
+    assert(entry_name_is_safe(r"a\..\..\evil.exe").is_some(), "a backslash-separated `..` escapes")
+    assert(entry_name_is_safe("C:evil.exe").is_some(), "a drive-relative name")
+    assert(entry_name_is_safe("notes.txt:hidden").is_some(), "an alternate data stream")
+    assert(entry_name_is_safe(r"sub\notes.txt").is_none(), "an ordinary nested name")
+}

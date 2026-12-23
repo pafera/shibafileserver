@@ -1,0 +1,12 @@
+{
+  "fixture": "basic",
+  "config": {},
+  "steps": [
+    {"page": true, "compare": ["status"]},
+    {"method": "POST", "path": "/_fileapi/setup", "json": {"writepassword": "setup-pass"},
+     "compare": ["status", "json"]},
+    {"method": "POST", "path": "/_fileapi/setup", "json": {"writepassword": "setup-pass"},
+     "compare": ["status"]},
+    {"login": "setup-pass", "compare": ["status", "json"]}
+  ]
+}

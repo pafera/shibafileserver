@@ -1,0 +1,15 @@
+{
+  "fixture": "media",
+  "config": {"writepassword": "w"},
+  "requires": ["magick"],
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/combine",
+      "json": {"filepaths": ["/photo.jpg", "/photo.jpg"]},
+      "compare": ["status"]
+    },
+    {"fs": "/photo - combined.webp", "compare": ["exists"]}
+  ]
+}

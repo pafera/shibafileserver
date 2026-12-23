@@ -1,0 +1,636 @@
+//! `POST /_fileapi/bookinfo` and `GET /_fileapi/bookentry`: reading a comic
+//! (`.cbz`) or an ebook (`.epub`) page by page.
+//!
+//! Both containers are ZIPs, so both go through `compress::archive`. What is
+//! new here is the reading order: a CBZ's pages are its image entries in
+//! natural order (`page10` after `page9`), and an EPUB's are the OPF spine's
+//! chapters, in the order the package file declares.
+use std::json
+
+use pkg::compress::archive
+use pkg::features::page
+use pkg::features::serve
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::sys::fs
+use pkg::util::error::SfsError
+use pkg::util::html
+use pkg::util::percent
+
+/// The extensions a comic page may carry.
+const PAGE_EXTENSIONS: [&'static str; 7] = ["jpg", "jpeg", "png", "gif", "webp", "avif", "bmp"]
+
+/// The extensions an EPUB chapter may carry.
+const CHAPTER_EXTENSIONS: [&'static str; 4] = ["xhtml", "html", "htm", "xml"]
+
+/// The most bytes of one XML part this reader will parse.
+const MAX_XML_BYTES: usize = 1048576
+
+/// The most spine items an EPUB may name.
+const MAX_SPINE: usize = 5000
+
+/// The most bytes one served entry may hold.
+const MAX_ENTRY_BYTES: usize = 67108864
+
+/// `POST /_fileapi/bookinfo`.
+pub fn bookinfo(context: &Context, request: &mut Request) -> Response {
+    let body = json_body(request, &BOOK_KEYS)?
+    let raw = first_text(&body, &BOOK_KEYS)
+    let serverroot = page::served_root(context, request)
+    let flags = context.config().flags
+    let (path, reader) = open_book(&serverroot, &raw, flags)?
+    let extension = extension_of(&path)
+    if extension == "cbz" {
+        let pages = comic_pages(&reader)
+        if pages.is_empty() {
+            return Response::error("unsupported", "Unsupported: this book has nothing to show")
+        }
+        let mut rows: Vec<json::Value> = Vec::new()
+        for page in &pages {
+            rows.push(json::Value::String(page.clone()))
+        }
+        let out = json!({"kind": "cbz", "pages": rows})
+        return Response::json(200, &out)
+    }
+    let opened = match epub_chapters(&reader) {
+        Ok(found) => found
+        Err(message) => {
+            return Response::error("unsupported", &format("Unsupported: {message}"))
+        }
+    }
+    let (title, chapters) = opened
+    if chapters.is_empty() {
+        return Response::error("unsupported", "Unsupported: this book has nothing to show")
+    }
+    let mut rows: Vec<json::Value> = Vec::new()
+    for chapter in &chapters {
+        rows.push(json::Value::String(chapter.clone()))
+    }
+    let out = json!({"chapters": rows, "kind": "epub", "title": title})
+    Response::json(200, &out)
+}
+
+/// The keys a book body may carry: it accepts the page's spelling and four
+/// aliases, and the cached bundle still sends some of them.
+const BOOK_KEYS: [&'static str; 5] = ["filepath", "dirname", "foldername", "filename", "path"]
+
+/// `GET /_fileapi/bookentry?path=…&entry=…`.
+pub fn bookentry(context: &Context, request: &mut Request) -> Response {
+    let raw = match request.query_param("path") {
+        Some(found) => found
+        None => request.query_param("filepath").unwrap_or_default()
+    }
+    let entry = request.query_param("entry").unwrap_or_default()
+    if let Some(problem) = archive::entry_name_is_safe(&entry) {
+        return Response::error("invalid-request", &format("Invalid request: {problem}"))
+    }
+    let serverroot = page::served_root(context, request)
+    let flags = context.config().flags
+    let (path, reader) = open_book(&serverroot, &raw, flags)?
+    let Some(index) = reader.find_regular(&entry) else {
+        return Response::error("not-found", "Not found")
+    }
+    let extension = extension_of(&path)
+    let served = if extension == "cbz" {
+        is_page(&entry)
+    } else {
+        is_chapter(&entry)
+    }
+    if !served {
+        return Response::error("not-found", "Not found")
+    }
+    let found = reader.entry(index)
+    if found.size > MAX_ENTRY_BYTES as u64 {
+        return Response::error("too-large", "Too large: book entries are read up to 67108864 bytes")
+    }
+    let data = match reader.read(index, MAX_ENTRY_BYTES) {
+        Ok(found) => found
+        Err(why) => {
+            return Response::error(
+                "unsupported",
+                &format("Unsupported: could not read this entry: {why}"),
+            )
+        }
+    }
+    if data.len() > MAX_ENTRY_BYTES {
+        return Response::error("too-large", "Too large: book entries are read up to 67108864 bytes")
+    }
+    let content_type = if is_chapter(&entry) {
+        "text/plain; charset=utf-8".to_string()
+    } else {
+        mime::essence_of(mime::first_or_octet_stream(&entry))
+    }
+    let mut response = Response::bytes(200, data)
+    response.set_header("Content-Type", &content_type)
+    response.set_header("Cache-Control", "private, max-age=300")
+    serve::harden(response, &content_type)
+}
+
+/// The resolved book and its open archive.
+fn open_book(serverroot: &str, raw: &str, flags: i64) -> Result<
+    (String, archive::Reader),
+    Response,
+> {
+    let Ok(decoded) = percent::decode(raw) else {
+        return Err(Response::error("invalid-path", "Invalid path"))
+    }
+    if decoded.trim().is_empty() {
+        return Err(Response::error("invalid-request", "Invalid request: a book path is required"))
+    }
+    let path = resolve::read_with_flags(serverroot, &decoded, flags, Audience::Served).ok_or_else(
+        fn() { Response::error("not-found", "Not found") },
+    )?
+    let Ok(meta) = fs::stat(&path) else {
+        return Err(Response::error("not-found", "Not found"))
+    }
+    if !meta.is_file() {
+        return Err(Response::error("not-found", "Not found"))
+    }
+    let extension = extension_of(&path)
+    if extension != "cbz" && extension != "epub" {
+        return Err(
+            Response::error("unsupported", "Unsupported: only .cbz and .epub books can be read"),
+        )
+    }
+    let reader = match archive::Reader::open_path(&archive::Format::Zip, &path) {
+        Ok(found) => found
+        Err(why) => {
+            if why.code == "not-found" {
+                return Err(Response::error("not-found", "Not found"))
+            }
+            return Err(
+                Response::error("unsupported", "Unsupported: this book is not a readable zip"),
+            )
+        }
+    }
+    if let Some(problem) = archive::inspect(&reader) {
+        return Err(Response::error("unsupported", &format("Unsupported: {problem}")))
+    }
+    Ok((path, reader))
+}
+
+/// The pages of a comic, in natural order.
+fn comic_pages(reader: &archive::Reader) -> Vec<String> {
+    let mut pages: Vec<String> = Vec::new()
+    let mut index = 0
+    while index < reader.len() {
+        let entry = reader.entry(index)
+        index += 1
+        if !archive::is_regular(&entry.kind) {
+            continue
+        }
+        if is_page(&entry.name) {
+            pages.push(entry.name)
+        }
+    }
+    pages.sort_by(fn(a, b) { natsort::compare(a, b) })
+    pages
+}
+
+/// Whether `name` is a comic page: an image, not a hidden or macOS sidecar file.
+fn is_page(name: &str) -> bool {
+    if name.starts_with("__MACOSX/") {
+        return false
+    }
+    let leaf = leaf_of(name)
+    if leaf.starts_with('.') {
+        return false
+    }
+    let extension = extension_of(name)
+    for &page_extension in &PAGE_EXTENSIONS {
+        if page_extension == extension {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `name` is markup an EPUB spine may point at.
+fn is_chapter(name: &str) -> bool {
+    let extension = extension_of(name)
+    for &chapter_extension in &CHAPTER_EXTENSIONS {
+        if chapter_extension == extension {
+            return true
+        }
+    }
+    false
+}
+
+/// The EPUB's title and its spine's chapters, or the reason there are none.
+fn epub_chapters(reader: &archive::Reader) -> Result<(String, Vec<String>), String> {
+    let Some(container) = read_part(reader, "META-INF/container.xml") else {
+        return Err("this EPUB names no package file")
+    }
+    let Some(rootfile) = attribute_of(&container, "rootfile", "full-path") else {
+        return Err("this EPUB names no package file")
+    }
+    if let Some(problem) = archive::entry_name_is_safe(&rootfile) {
+        return Err(problem)
+    }
+    let Some(package) = read_part(reader, &rootfile) else {
+        return Err("this EPUB's package file is missing")
+    }
+    let base = parent_of(&rootfile)
+    let mut ids: Vec<String> = Vec::new()
+    let mut hrefs: Vec<String> = Vec::new()
+    for tag in tags_of(&package) {
+        if tag.name == "item" {
+            let id = attribute_of_tag(&tag, "id")
+            let href = attribute_of_tag(&tag, "href")
+            if let (Some(id), Some(href)) = (id, href) {
+                ids.push(id)
+                hrefs.push(href)
+            }
+        }
+    }
+    let mut chapters: Vec<String> = Vec::new()
+    let mut spine = 0
+    for tag in tags_of(&package) {
+        if tag.name != "itemref" {
+            continue
+        }
+        spine += 1
+        if spine > MAX_SPINE {
+            break
+        }
+        if let Some(value) = attribute_of_tag(&tag, "linear") {
+            if value == "no" {
+                continue
+            }
+        }
+        let Some(idref) = attribute_of_tag(&tag, "idref") else {
+            continue
+        }
+        for (at, item) in ids.iter().enumerate() {
+            if item.as_str() == idref.as_str() {
+                let Some(resolved) = resolve_href(&base, &hrefs[at]) else {
+                    break
+                }
+                if is_chapter(&resolved) && reader.find_regular(&resolved).is_some() {
+                    chapters.push(resolved)
+                }
+                break
+            }
+        }
+    }
+    let title = element_text(&package, "title").unwrap_or_default()
+    Ok((title, chapters))
+}
+
+/// The text of the part named `name`, when it is a regular entry within the cap.
+fn read_part(reader: &archive::Reader, name: &str) -> Option<String> {
+    let index = reader.find_regular(name)?
+    let entry = reader.entry(index)
+    if entry.size > MAX_XML_BYTES as u64 {
+        return None
+    }
+    let Ok(data) = reader.read(index, MAX_XML_BYTES) else {
+        return None
+    }
+    match String::from_utf8(data) {
+        Ok(found) => Some(found)
+        Err(_) => None
+    }
+}
+
+/// One XML start tag's name and attributes.
+struct Tag {
+    name: String
+    attributes: Vec<(String, String)>
+}
+
+/// Every start tag in `text`, with entity-decoded attribute values.
+///
+/// A small scanner rather than an XML parser: the two files read here are
+/// generated by EPUB tooling, and what this needs from them is attribute values
+/// and one element's text. Comments, declarations and CDATA are skipped.
+fn tags_of(text: &str) -> Vec<Tag> {
+    let mut out: Vec<Tag> = Vec::new()
+    let bytes = text.as_bytes()
+    let mut at = 0
+    while at < bytes.len() {
+        if bytes[at] != b'<' {
+            at += 1
+            continue
+        }
+        at += 1
+        if at < bytes.len() && (bytes[at] == b'!' || bytes[at] == b'?' || bytes[at] == b'/') {
+            while at < bytes.len() && bytes[at] != b'>' {
+                at += 1
+            }
+            at += 1
+            continue
+        }
+        let start = at
+        while at < bytes.len() && bytes[at] != b'>' && bytes[at] != b'/' && bytes[at] != b' ' &&
+            bytes[at] != b'\n' &&
+            bytes[at] != b'\t' &&
+            bytes[at] != b'\r' {
+            at += 1
+        }
+        let name = String::from(&text[start..at])
+        let mut attributes: Vec<(String, String)> = Vec::new()
+        while at < bytes.len() && bytes[at] != b'>' {
+            if bytes[at] == b'/' {
+                at += 1
+                continue
+            }
+            if bytes[at] == b' ' || bytes[at] == b'\n' || bytes[at] == b'\t' || bytes[at] == b'\r' {
+                at += 1
+                continue
+            }
+            let key_start = at
+            while at < bytes.len() && bytes[at] != b'=' && bytes[at] != b'>' && bytes[at] != b' ' &&
+                bytes[at] != b'/' &&
+                bytes[at] != b'\n' &&
+                bytes[at] != b'\t' {
+                at += 1
+            }
+            let key = String::from(&text[key_start..at])
+            while at < bytes.len() && bytes[at] != b'=' && bytes[at] != b'>' {
+                at += 1
+            }
+            if at >= bytes.len() || bytes[at] == b'>' {
+                break
+            }
+            at += 1
+            while at < bytes.len() &&
+                (bytes[at] == b' ' || bytes[at] == b'\n' || bytes[at] == b'\t') {
+                at += 1
+            }
+            if at >= bytes.len() {
+                break
+            }
+            let quote = bytes[at]
+            if quote != b'"' && quote != b'\'' {
+                continue
+            }
+            at += 1
+            let value_start = at
+            while at < bytes.len() && bytes[at] != quote {
+                at += 1
+            }
+            let value = html::decode_entities(&text[value_start..at])
+            if at < bytes.len() {
+                at += 1
+            }
+            if !key.is_empty() {
+                attributes.push((key, value))
+            }
+        }
+        if at < bytes.len() {
+            at += 1
+        }
+        if !name.is_empty() {
+            out.push(
+                Tag {
+                    name,
+                    attributes,
+                },
+            )
+        }
+    }
+    out
+}
+
+/// The first `name` tag's attribute `key`, decoded.
+fn attribute_of(text: &str, name: &str, key: &str) -> Option<String> {
+    for tag in tags_of(text) {
+        if tag.name != name {
+            continue
+        }
+        return attribute_of_tag(&tag, key)
+    }
+    None
+}
+
+/// `tag`'s attribute `key`.
+fn attribute_of_tag(tag: &Tag, key: &str) -> Option<String> {
+    for attribute in &tag.attributes {
+        if attribute.0 == key {
+            return Some(attribute.1.clone())
+        }
+    }
+    None
+}
+
+/// The text inside the first element whose local name is `name`.
+fn element_text(text: &str, name: &str) -> Option<String> {
+    let bytes = text.as_bytes()
+    let mut at = 0
+    while at < bytes.len() {
+        let Some(offset) = text[at..].find('<') else {
+            return None
+        }
+        let open = at + offset
+        let mut end = open + 1
+        while end < bytes.len() && bytes[end] != b'>' && bytes[end] != b'/' && bytes[end] != b' ' &&
+            bytes[end] != b'\n' &&
+            bytes[end] != b'\t' {
+            end += 1
+        }
+        if end <= bytes.len() && local_name(&text[open + 1..end]) == name {
+            let Some(offset) = text[open..].find('>') else {
+                return None
+            }
+            let body_start = open + offset + 1
+            let body_end = find_close(text, body_start, name)?
+            return Some(html::decode_entities(&text[body_start..body_end]))
+        }
+        at = end
+    }
+    None
+}
+
+/// The offset of the closing tag for `name`, local name matched.
+fn find_close(text: &str, from: usize, name: &str) -> Option<usize> {
+    let bytes = text.as_bytes()
+    let mut at = from
+    while at < bytes.len() {
+        let Some(offset) = text[at..].find("</") else {
+            return None
+        }
+        let open = at + offset
+        let mut end = open + 2
+        while end < bytes.len() && bytes[end] != b'>' && bytes[end] != b' ' &&
+            bytes[end] != b'\n' &&
+            bytes[end] != b'\t' {
+            end += 1
+        }
+        if local_name(&text[open + 2..end]) == name {
+            return Some(open)
+        }
+        at = end
+    }
+    None
+}
+
+/// A tag name without its namespace prefix.
+fn local_name(tag: &str) -> &str {
+    match tag.rfind(':') {
+        Some(at) => &tag[at + 1..]
+        None => tag
+    }
+}
+
+/// `href` resolved against `base` (a directory inside the archive), or `None`
+/// when it is absolute, names a scheme, or climbs above the root.
+fn resolve_href(base: &str, href: &str) -> Option<String> {
+    let Ok(decoded) = percent::decode(href) else {
+        return None
+    }
+    let without_fragment = match decoded.find('#') {
+        Some(at) => String::from(&decoded[..at])
+        None => decoded
+    }
+    if without_fragment.is_empty() || without_fragment.starts_with('/') ||
+        without_fragment.contains(':') {
+        return None
+    }
+    let mut parts: Vec<String> = Vec::new()
+    for part in base.split('/') {
+        if !part.is_empty() {
+            parts.push(part.to_string())
+        }
+    }
+    for part in without_fragment.split('/') {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." {
+            if parts.is_empty() {
+                return None
+            }
+            let _ = parts.pop()
+            continue
+        }
+        parts.push(part.to_string())
+    }
+    if parts.is_empty() {
+        return None
+    }
+    Some(parts.join("/"))
+}
+
+/// The lowercased extension of `name`, without its dot.
+fn extension_of(name: &str) -> String {
+    match mime::extension_of(name) {
+        Some(found) => found.to_lowercase()
+        None => String::new()
+    }
+}
+
+/// The last component of `name`.
+fn leaf_of(name: &str) -> String {
+    match name.rfind('/') {
+        Some(at) => String::from(&name[at + 1..])
+        None => name.to_string()
+    }
+}
+
+/// The directory part of `path`, or empty.
+fn parent_of(path: &str) -> String {
+    match path.rfind('/') {
+        Some(at) => String::from(&path[..at])
+        None => String::new()
+    }
+}
+
+/// The JSON body, refusing a key the route does not take.
+fn json_body(request: &mut Request, known: &[&str]) -> Result<json::Value, SfsError> {
+    let body = request.read_json_default()?
+    let Some(object) = body.as_object() else {
+        return Err(
+            SfsError::new("invalid-request", "the request body was empty, too large, or unreadable"),
+        )
+    }
+    for (key, _value) in object.iter() {
+        if key == "csrf_token" {
+            continue
+        }
+        let mut named = false
+        for &item in known {
+            if item == key {
+                named = true
+            }
+        }
+        if !named {
+            return Err(SfsError::new("invalid-request", format("unknown field `{key}`")))
+        }
+    }
+    Ok(body)
+}
+
+/// The first of `keys` that `body` carries as a string.
+fn first_text(body: &json::Value, keys: &[&str]) -> String {
+    for &key in keys {
+        if let Some(found) = body.get(key) {
+            if let Some(text) = found.as_str() {
+                return text.to_string()
+            }
+        }
+    }
+    String::new()
+}
+
+#[test]
+fn a_page_is_an_image_that_is_neither_hidden_nor_a_sidecar() {
+    assert(is_page("page1.jpg"), "a jpeg page")
+    assert(is_page("sub/Page10.PNG"), "the extension folds")
+    assert(!is_page("__MACOSX/page1.jpg"), "the macOS sidecar is not a page")
+    assert(!is_page(".hidden.jpg"), "a dot file is not a page")
+    assert(!is_page("notes.txt"), "text is not a page")
+    assert(!is_page("book.svg"), "svg is not a page")
+}
+
+#[test]
+fn natural_order_puts_page10_after_page9() {
+    let mut pages: Vec<String> = Vec::new()
+    pages.push("page10.png")
+    pages.push("page9.png")
+    pages.sort_by(fn(a, b) { natsort::compare(a, b) })
+    assert(pages[0] == "page9.png", "9 before 10")
+}
+
+#[test]
+fn an_href_resolves_against_the_package_directory() {
+    match resolve_href("OEBPS", "text/ch1.xhtml") {
+        Some(found) => assert(found == "OEBPS/text/ch1.xhtml", "the joined path")
+        None => assert(false, "a relative href resolves")
+    }
+    match resolve_href("OEBPS/text", "../images/a.png") {
+        Some(found) => assert(found == "OEBPS/images/a.png", "the parent is applied")
+        None => assert(false, "one level up stays inside")
+    }
+    assert(resolve_href("OEBPS", "../../etc/passwd").is_none(), "above the root is refused")
+    assert(resolve_href("OEBPS", "/etc/passwd").is_none(), "an absolute href is refused")
+    assert(resolve_href("OEBPS", "http://x/y").is_none(), "a scheme is refused")
+    match resolve_href("OEBPS", "ch1.xhtml#part2") {
+        Some(found) => assert(found == "OEBPS/ch1.xhtml", "the fragment is dropped")
+        None => assert(false, "a fragment is not part of the path")
+    }
+}
+
+#[test]
+fn the_tag_scanner_reads_attributes_and_entities() {
+    let text = "<package><item id=\"c1\" href=\"a&amp;b.xhtml\"/><itemref idref='c1'/></package>"
+    let tags = tags_of(text)
+    assert(tags.len() == 3, "three tags")
+    assert(tags[1].name == "item", "the second tag")
+    match attribute_of_tag(&tags[1], "href") {
+        Some(found) => assert(found == "a&b.xhtml", "the entity is decoded")
+        None => assert(false, "href is there")
+    }
+}
+
+#[test]
+fn a_title_is_the_text_of_its_element() {
+    let text = "<metadata><dc:title>My Book &amp; More</dc:title></metadata>"
+    match element_text(text, "title") {
+        Some(found) => assert(found == "My Book & More", "the text, decoded")
+        None => assert(false, "a title element is found")
+    }
+}

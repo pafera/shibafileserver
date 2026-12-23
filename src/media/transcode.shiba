@@ -1,0 +1,492 @@
+//! The argument builders behind Transcode and Convert.
+//!
+//! Every function here is IO-free, so the allow-lists, the naming and the
+//! ffmpeg argv can be asserted in a test rather than discovered by running a
+//! tool.
+//!
+//! The allow-lists are the point. `format`, `resolution` and `quality` all come
+//! from the browser, and a value that survives one of these tables is a value
+//! this server chose — not one it was handed.
+use pkg::config::paths
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::media::classify
+use pkg::media::discover
+use pkg::sys::fs
+use pkg::util::error::SfsError
+
+/// tohevc's odd-dimension fix: round each side down to an even number.
+///
+/// libx264 and libx265 encode 4:2:0, whose chroma planes are half the size of the
+/// luma ones — so an odd width or height has no chroma sample to write and the
+/// encoder refuses to open ("width not divisible by 2") after the muxer has
+/// already created the output.
+pub const EVEN_DIMENSION_FILTER: &str = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+
+/// Normalizes an audio stream to a channel layout the encoders accept.
+///
+/// A container may carry a channel COUNT with no layout — Matroska usually does —
+/// and ffmpeg's guess applies to the decoder, not to what reaches the encoder,
+/// which sees the unspecified "6 channels". The native `aac` encoder rejects that
+/// outright and the whole transcode fails after the video encoder has already
+/// started. libmp3lame and libopus downmix on their own, but this costs them
+/// nothing.
+pub const CHANNEL_LAYOUT_FILTER: &str = "aformat=channel_layouts=7.1|5.1|stereo|mono"
+
+/// The audio bitrates a request may name.
+const BITRATES: [&'static str; 6] = ["64k", "96k", "128k", "192k", "256k", "320k"]
+
+/// The video heights a request may name.
+const HEIGHTS: [&'static str; 4] = ["360", "480", "720", "1080"]
+
+/// The CRF values a request may name, mapping to the browser's Best…Small labels.
+const QUALITIES: [&'static str; 4] = ["18", "23", "28", "33"]
+
+/// The image heights a Convert request may name.
+const IMAGE_RESOLUTIONS: [&'static str; 6] = ["original", "3840", "2560", "1920", "1280", "800"]
+
+/// The image qualities a Convert request may name.
+const IMAGE_QUALITIES: [&'static str; 4] = ["95", "85", "75", "60"]
+
+/// The image formats a Convert request may name without discovery.
+const IMAGE_FORMATS: [&'static str; 3] = ["jpg", "png", "webp"]
+
+/// The validated result of a video Convert request.
+pub struct VideoOutputSpec {
+    /// ffmpeg video codec (`libx264` / `libx265`).
+    pub vcodec: &'static str
+    /// Output container extension.
+    pub ext: &'static str
+    /// Whether that container is MP4 (needs `+faststart` and `mov_text`).
+    pub is_mp4: bool
+    /// Descriptive suffix used in the output filename.
+    pub label: String
+    /// Target height in pixels, or `None` for "original".
+    pub height: Option<i32>
+}
+
+/// Splits `path` into its stem (everything before the last dot) and its
+/// extension, without the dot.
+///
+/// A dot in a leading position — `.hidden` — is part of the name, not an
+/// extension separator.
+pub fn split_extension(path: &str) -> (String, String) {
+    let basestart = match paths::last_separator(&path) {
+        Some(found) => found + 1
+        None => 0
+    }
+    let basename = &path[basestart..]
+    let Some(dot) = basename.rfind('.') else {
+        return (path.to_string(), String::new())
+    }
+    // A dot at the START of the basename is a hidden file, not a separator, and
+    // a dot with nothing after it names no extension.
+    if dot == 0 || dot + 1 >= basename.len() {
+        return (path.to_string(), String::new())
+    }
+    (String::from(&path[..basestart + dot]), String::from(&basename[dot + 1..]))
+}
+
+/// The width that keeps `source_width`x`source_height`'s aspect ratio at
+/// `height`, rounded down to a multiple of 8 and never below 2.
+///
+/// Multiples of 8 because the encoders' motion search and the usual macroblock
+/// sizes make it free, and the floor of 2 because a very tall source otherwise
+/// rounds to a zero-pixel width and makes `scale` fail.
+pub fn scaled_width(source_width: i32, source_height: i32, height: i32) -> i32 {
+    if source_height <= 0 || height <= 0 {
+        return 2
+    }
+    let ratio = height as f64 / source_height as f64
+    let width = (source_width as f64 * ratio / 8.0) as i32 * 8
+    if width < 2 {
+        return 2
+    }
+    width
+}
+
+/// Maps a video output `format` to its codec, extension and whether the
+/// container is MP4, validating `resolution` and `quality` on the way.
+pub fn video_output_spec(outformat: &str, resolution: &str, quality: &str) -> Result<
+    VideoOutputSpec,
+    String,
+> {
+    let vcodec: &'static str = match outformat {
+        "h264" => "libx264"
+        "hevc" => "libx265"
+        "hevcmkv" => "libx264"
+        _ => return Err(format("Unsupported video format {outformat}"))
+    }
+    let ext: &'static str = match outformat {
+        "hevcmkv" => "mkv"
+        _ => "mp4"
+    }
+    let is_mp4 = ext == "mp4"
+    // The parse IS the allow-list check, so a token that survives it is numeric
+    // by construction rather than by convention.
+    let mut height: Option<i32> = None
+    if resolution != "original" {
+        if !holds(&HEIGHTS, resolution) {
+            return Err(format("Unsupported resolution {resolution}"))
+        }
+        height = Some(resolution.parse::<i32>().unwrap_or(0))
+    }
+    if !holds(&QUALITIES, quality) {
+        return Err(format("Unsupported quality {quality}"))
+    }
+    Ok(
+        VideoOutputSpec {
+            vcodec,
+            ext,
+            is_mp4,
+            label: format("{outformat} {resolution} q{quality}"),
+            height,
+        },
+    )
+}
+
+/// The ffmpeg argument vector and the output path for an audio transcode.
+///
+/// `strip_video` adds `-vn` so audio can be pulled out of a video source.
+pub fn build_audio_transcode(
+    outformat: &str,
+    bitrate: &str,
+    strip_video: bool,
+    srcpath: &str,
+    filestem: &str,
+) -> Result<(Vec<String>, String), String> {
+    let codec: &'static str = match outformat {
+        "mp3" => "libmp3lame"
+        "aac" => "aac"
+        "opus" => "libopus"
+        _ => return Err(format("Unsupported audio format {outformat}"))
+    }
+    let ext: &'static str = match outformat {
+        "aac" => "m4a"
+        "opus" => "opus"
+        _ => "mp3"
+    }
+    if !holds(&BITRATES, bitrate) {
+        return Err(format("Unsupported bitrate {bitrate}"))
+    }
+    let outpath = format("{filestem} - {outformat} {bitrate}.{ext}")
+    let mut args: Vec<String> = Vec::new()
+    args.push("-i")
+    args.push(srcpath.to_string())
+    if strip_video {
+        args.push("-vn")
+    }
+    args.push("-c:a")
+    args.push(codec.to_string())
+    args.push("-b:a")
+    args.push(bitrate.to_string())
+    args.push("-af")
+    args.push(CHANNEL_LAYOUT_FILTER.to_string())
+    args.push(outpath.clone())
+    Ok((args, outpath))
+}
+
+/// [`build_audio_transcode`] for a discovered muxer: ffmpeg picks the muxer's
+/// default codec.
+pub fn build_discovered_audio(
+    output: &discover::FfmpegOutput,
+    bitrate: &str,
+    srcpath: &str,
+    filestem: &str,
+) -> Result<(Vec<String>, String), String> {
+    if !holds(&BITRATES, bitrate) {
+        return Err(format("Unsupported bitrate {bitrate}"))
+    }
+    let outpath = format("{filestem} - {} {bitrate}.{}", output.muxer, output.ext)
+    let args: Vec<String> = Vec::from(
+        &[
+            "-i",
+            srcpath.to_string(),
+            "-vn",
+            "-sn",
+            "-f",
+            output.muxer.clone(),
+            "-b:a",
+            bitrate.to_string(),
+            "-af",
+            CHANNEL_LAYOUT_FILTER.to_string(),
+            outpath.clone(),
+        ],
+    )
+    Ok((args, outpath))
+}
+
+/// A discovered video muxer with its default codecs; subtitles dropped, only
+/// `resolution` applies.
+pub fn build_discovered_video(
+    output: &discover::FfmpegOutput,
+    resolution: &str,
+    srcpath: &str,
+    filestem: &str,
+) -> Result<(Vec<String>, String), String> {
+    if resolution != "original" && !holds(&HEIGHTS, resolution) {
+        return Err(format("Unsupported resolution {resolution}"))
+    }
+    let outpath = format("{filestem} - {} {resolution}.{}", output.muxer, output.ext)
+    let mut args: Vec<String> = Vec::new()
+    args.push("-i")
+    args.push(srcpath.to_string())
+    args.push("-sn")
+    args.push("-f")
+    args.push(output.muxer.clone())
+    if resolution != "original" {
+        args.push("-vf")
+        args.push(format("scale=-2:{resolution}"))
+    }
+    args.push(outpath.clone())
+    Ok((args, outpath))
+}
+
+/// The ImageMagick argument vector and output path for an image conversion.
+///
+/// `-resize "NxN>"` only shrinks images larger than the box (the trailing `>`),
+/// preserving aspect ratio; "original" omits resize. PNG is lossless, so quality
+/// is omitted and the label drops the `qNN` suffix.
+pub fn build_image_convert(
+    outformat: &str,
+    resolution: &str,
+    quality: &str,
+    srcpath: &str,
+    filestem: &str,
+) -> Result<(Vec<String>, String), String> {
+    if !holds(&IMAGE_FORMATS, outformat) && !discover::image_output(outformat) {
+        return Err(format("Unsupported format {outformat}"))
+    }
+    if !holds(&IMAGE_RESOLUTIONS, resolution) {
+        return Err(format("Unsupported resolution {resolution}"))
+    }
+    let is_png = outformat == "png"
+    if !is_png && !holds(&IMAGE_QUALITIES, quality) {
+        return Err(format("Unsupported quality {quality}"))
+    }
+    let label = if is_png {
+        resolution.to_string()
+    } else {
+        format("{resolution} q{quality}")
+    }
+    let outpath = format("{filestem} - {label}.{outformat}")
+    let mut args: Vec<String> = Vec::new()
+    args.push(srcpath.to_string())
+    // Bake the EXIF orientation into the pixels before anything else touches
+    // them: PNG and WEBP carry no orientation tag at all, so converting a
+    // portrait JPEG without this produces an image that is permanently sideways,
+    // with the only record of which way was up discarded in the same step. It
+    // precedes `-resize` because that filter is bounded by both dimensions.
+    args.push("-auto-orient")
+    if resolution != "original" {
+        args.push("-resize")
+        args.push(format("{resolution}x{resolution}>"))
+    }
+    if !is_png {
+        args.push("-quality")
+        args.push(quality.to_string())
+    }
+    args.push(outpath.clone())
+    Ok((args, outpath))
+}
+
+/// Validates a Convert/Transcode output path the way every other write
+/// destination in this server is validated.
+///
+/// Resolving the SOURCE says nothing about a path built beside it: without this,
+/// output landed inside a `.shibapolicy` `readonly` folder and silently
+/// overwrote a same-named file. The result is refused rather than uniquified, so
+/// the caller's expectation of what got written is never silently wrong.
+pub fn validate_convert_output(
+    filestem: &str,
+    outpath: &str,
+    serverroot: &str,
+    decoded: &str,
+    audience: Audience,
+) -> Result<String, SfsError> {
+    let suffix = outpath.strip_prefix(filestem).unwrap_or("")
+    let (rel_stem, _) = split_extension(decoded)
+    let relative_output = format("{rel_stem}{suffix}")
+    let validated = resolve::new_for_write(serverroot, &relative_output, audience)?
+    if fs::exists(&validated) {
+        return Err(
+            SfsError {
+                code: "destination-exists",
+                message: "Destination already exists",
+            },
+        )
+    }
+    Ok(validated)
+}
+
+/// Whether a request named an audio output format.
+pub fn is_audio_format(outformat: &str) -> bool {
+    if outformat == "mp3" || outformat == "aac" || outformat == "opus" {
+        return true
+    }
+    match discover::ffmpeg_output(outformat) {
+        Some((_, audio)) => audio
+        None => false
+    }
+}
+
+/// Whether a request named one of the curated video output formats.
+pub fn is_video_format(outformat: &str) -> bool {
+    outformat == "h264" || outformat == "hevc" || outformat == "hevcmkv"
+}
+
+/// Whether this source extension may be read as audio or video at all.
+pub fn is_media_source(extension: &str) -> bool {
+    classify::transcodable_audio(extension) || classify::transcodable_video(extension)
+}
+
+/// The batch's exit code: one file passes its own code through verbatim, so an
+/// older client's "ffmpeg exited with code N" stays honest; a list reports 0 only
+/// if every file succeeded.
+pub fn multi_item_exit_code(codes: &[i32]) -> i32 {
+    if codes.is_empty() {
+        return -1
+    }
+    if codes.len() == 1 {
+        return codes[0]
+    }
+    for &code in codes {
+        if code != 0 {
+            return 1
+        }
+    }
+    0
+}
+
+/// Whether an argument vector already holds `value`.
+fn has_text(items: &[String], value: &str) -> bool {
+    for item in items {
+        if *item == value {
+            return true
+        }
+    }
+    false
+}
+
+/// Linear membership over a table of `&str`.
+fn holds(table: &[&str], value: &str) -> bool {
+    for &item in table {
+        if item == value {
+            return true
+        }
+    }
+    false
+}
+
+#[test]
+fn a_hidden_file_has_no_extension() {
+    let (stem, ext) = split_extension("/srv/a/.hidden")
+    assert(stem == "/srv/a/.hidden", "a leading dot is part of the name")
+    assert(ext.is_empty(), "and is not a separator")
+    let (stem2, ext2) = split_extension("/srv/a/photo.JPG")
+    assert(stem2 == "/srv/a/photo", "the stem is everything before the last dot")
+    assert(ext2 == "JPG", "the extension keeps its case")
+}
+
+#[test]
+fn the_scaled_width_keeps_the_ratio_and_stays_even() {
+    assert(scaled_width(1920, 1080, 720) == 1280, "16:9 at 720 is 1280 wide")
+    assert(scaled_width(1080, 1920, 720) == 400, "portrait narrows instead")
+    assert(scaled_width(1, 100000, 1080) == 2, "a strip never rounds to zero")
+    assert(scaled_width(0, 0, 0) == 2, "and a nonsense source is refused safely")
+}
+
+#[test]
+fn a_video_spec_validates_every_field() {
+    match video_output_spec("hevc", "1080", "18") {
+        Ok(spec) => {
+            assert(spec.vcodec == "libx265", "hevc is x265")
+            assert(spec.ext == "mp4", "in mp4")
+            assert(spec.is_mp4, "which needs faststart")
+            assert(spec.label == "hevc 1080 q18", "and the label names all three")
+            match spec.height {
+                Some(found) => assert(found == 1080, "the height is parsed")
+                None => assert(false, "1080 is a height")
+            }
+        }
+        Err(_) => assert(false, "a valid spec was refused")
+    }
+    match video_output_spec("hevcmkv", "original", "33") {
+        Ok(spec) => {
+            assert(spec.ext == "mkv", "the mkv variant")
+            assert(!spec.is_mp4, "which is not mp4")
+            assert(spec.height.is_none(), "original means no scaling")
+        }
+        Err(_) => assert(false, "a valid spec was refused")
+    }
+    assert(video_output_spec("gif", "1080", "18").is_err(), "an unknown format")
+    assert(video_output_spec("h264", "999", "18").is_err(), "an unlisted height")
+    assert(video_output_spec("h264", "1080", "5").is_err(), "an unlisted CRF")
+}
+
+#[test]
+fn an_audio_transcode_names_its_output_and_strips_video() {
+    match build_audio_transcode("mp3", "192k", true, "/srv/a.mov", "/srv/a") {
+        Ok((args, out)) => {
+            assert(out == "/srv/a - mp3 192k.mp3", "the output name is the contract")
+            assert(args[0] == "-i", "the input comes first")
+            assert(has_text(&args, "-vn"), "a video source is stripped")
+            assert(has_text(&args, "libmp3lame"), "the codec is chosen")
+            assert(args[args.len() - 1] == out, "and the output path ends the vector")
+        }
+        Err(_) => assert(false, "a valid audio transcode was refused")
+    }
+    assert(
+        build_audio_transcode("mp3", "1k", false, "/srv/a.wav", "/srv/a").is_err(),
+        "an unlisted bitrate is refused",
+    )
+    assert(
+        build_audio_transcode("flac", "192k", false, "/srv/a.wav", "/srv/a").is_err(),
+        "an unlisted format is refused",
+    )
+}
+
+#[test]
+fn an_image_convert_applies_orientation_before_resize() {
+    match build_image_convert("jpg", "1920", "85", "/srv/p.png", "/srv/p") {
+        Ok((args, out)) => {
+            assert(out == "/srv/p - 1920 q85.jpg", "the output name is the contract")
+            assert(args[0] == "/srv/p.png", "the source is first")
+            assert(args[1] == "-auto-orient", "orientation is applied first")
+            assert(has_text(&args, "-resize"), "a resolution resizes")
+            assert(has_text(&args, "1920x1920>"), "and only ever shrinks")
+            assert(has_text(&args, "-quality"), "a lossy format carries quality")
+        }
+        Err(_) => assert(false, "a valid image convert was refused")
+    }
+    match build_image_convert("png", "original", "85", "/srv/p.jpg", "/srv/p") {
+        Ok((args, out)) => {
+            assert(out == "/srv/p - original.png", "PNG drops the quality suffix")
+            assert(!has_text(&args, "-quality"), "and the option")
+            assert(!has_text(&args, "-resize"), "original means no resize")
+        }
+        Err(_) => assert(false, "a valid PNG convert was refused")
+    }
+    assert(
+        build_image_convert("gif", "1920", "85", "/x/y.png", "/x/y").is_err(),
+        "an unlisted format",
+    )
+    assert(
+        build_image_convert("jpg", "999", "85", "/x/y.png", "/x/y").is_err(),
+        "an unlisted height",
+    )
+    assert(
+        build_image_convert("jpg", "1920", "1", "/x/y.png", "/x/y").is_err(),
+        "an unlisted quality",
+    )
+}
+
+#[test]
+fn the_batch_exit_code_summarizes_without_lying_about_one_file() {
+    assert(multi_item_exit_code(&[]) == -1, "nothing ran")
+    assert(multi_item_exit_code(&[0]) == 0, "one success")
+    assert(multi_item_exit_code(&[137]) == 137, "one failure keeps its code")
+    assert(multi_item_exit_code(&[0, 0, 0]) == 0, "all succeeded")
+    assert(multi_item_exit_code(&[0, 1, 0]) == 1, "one failed")
+    assert(multi_item_exit_code(&[-1, 0]) == 1, "a refusal counts as failure")
+}

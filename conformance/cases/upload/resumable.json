@@ -1,0 +1,51 @@
+{
+  "fixture": "listing",
+  "config": {"writepassword": "w"},
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/upload/movie.bin/%2F",
+      "headers": {"Content-Range": "bytes 0-4/10", "X-Shiba-Upload-Id": "t1"},
+      "body": "01234",
+      "compare": ["status", "json", "headers:X-Shiba-Upload-Offset"]
+    },
+    {"fs": "/", "compare": ["listing"]},
+    {
+      "method": "HEAD",
+      "path": "/_fileapi/upload/movie.bin/%2F",
+      "headers": {"X-Shiba-Upload-Id": "t1", "X-Shiba-Upload-Length": "10"},
+      "compare": ["status", "headers:X-Shiba-Upload-Offset,Cache-Control"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/upload/movie.bin/%2F",
+      "headers": {"Content-Range": "bytes 7-9/10", "X-Shiba-Upload-Id": "t1"},
+      "body": "789",
+      "compare": ["status", "json", "headers:X-Shiba-Upload-Offset"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/upload/movie.bin/%2F",
+      "headers": {"Content-Range": "bytes 5-9/10", "X-Shiba-Upload-Id": "t1"},
+      "body": "56789",
+      "compare": ["status", "json", "headers:X-Shiba-Upload-Offset"]
+    },
+    {"fs": "/movie.bin", "compare": ["exists", "content"]},
+    {"fs": "/", "compare": ["listing"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/upload/movie.bin/%2F",
+      "headers": {"Content-Range": "bytes 0-9/*", "X-Shiba-Upload-Id": "t2"},
+      "body": "0123456789",
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/upload/movie.bin/%2F",
+      "headers": {"Content-Range": "bytes 0-4/10", "X-Shiba-Upload-Id": "a b"},
+      "body": "01234",
+      "compare": ["status", "json"]
+    }
+  ]
+}

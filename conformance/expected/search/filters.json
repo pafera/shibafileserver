@@ -1,0 +1,7 @@
+[
+  {"status": 200},
+  {"json_sorted": {"files": [{"filename": "/Ünïcode name.txt", "flags": 2, "modified": 1700000000, "size": 8}, {"filename": "/a.txt", "flags": 2, "modified": 1700000000, "size": 6}, {"filename": "/z10.txt", "flags": 2, "modified": 1700000000, "size": 4}, {"filename": "/z9.txt", "flags": 2, "modified": 1700000000, "size": 5}], "source": "walk", "truncated": false}, "status": 200},
+  {"json_sorted": {"files": [{"filename": "/b/c.jpg", "flags": 2, "modified": 1700000000, "size": 9}, {"filename": "/doc.pdf", "flags": 2, "modified": 1700000000, "size": 19}], "source": "walk", "truncated": false}, "status": 200},
+  {"json_sorted": {"files": [{"filename": "/Ünïcode name.txt", "flags": 2, "modified": 1700000000, "size": 8}, {"filename": "/a.txt", "flags": 2, "modified": 1700000000, "size": 6}, {"filename": "/b/c.jpg", "flags": 2, "modified": 1700000000, "size": 9}, {"filename": "/doc.pdf", "flags": 2, "modified": 1700000000, "size": 19}, {"filename": "/page.html", "flags": 2, "modified": 1700000000, "size": 29}, {"filename": "/upload.shiba-part", "flags": 2, "modified": 1700000000, "size": 8}, {"filename": "/z9.txt", "flags": 2, "modified": 1700000000, "size": 5}], "source": "walk", "truncated": false}, "status": 200},
+  {"json_sorted": {"files": [], "source": "walk", "truncated": false}, "status": 200}
+]

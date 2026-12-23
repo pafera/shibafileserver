@@ -1,0 +1,999 @@
+//! `POST /_fileapi/batchrename`: one pattern, many names.
+//!
+//! The plan is computed in full and shown before anything moves — the
+//! response's `r` line carries one row per input file whether the request was a
+//! preview or an apply — because a pattern that produces two files with one
+//! name must be refused before the first rename makes the tree half-renamed.
+//!
+//! Execution is all-or-nothing: a step that fails is rolled back, newest first,
+//! and the batch reports `1` rather than leaving the folder half-renamed. A
+//! swap (`a→b`, `b→a`) is ordered through temporary names, so the pair never
+//! collides with itself.
+use std::json
+
+use pkg::auth::scope
+use pkg::auth::scope::Principal
+use pkg::config::flags
+use pkg::features::page
+use pkg::fsops::names
+use pkg::fsops::naming
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::fsops::undo
+use pkg::httpcore::app::Context
+use pkg::httpcore::ndjson
+use pkg::httpcore::ndjson::Emitter
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::sys::fs
+use pkg::sys::rand
+use pkg::util::error::SfsError
+use pkg::util::percent
+
+/// The most files one batch may name.
+const MAX_BATCH: usize = 5000
+
+/// The most bytes a pattern or a replacement may hold.
+const MAX_PATTERN: usize = 512
+
+/// The widest zero-pad a template may ask for.
+const MAX_PADDING: usize = 12
+
+/// The longest name a filesystem accepts.
+const MAX_NAME_BYTES: usize = 255
+
+/// The prefix a temporary name carries, which every listing hides.
+const TEMP_PREFIX: &'static str = ".shiba-rename-"
+
+/// Every key a batch body may carry.
+const KNOWN_KEYS: [&'static str; 10] = [
+    "folder", "files", "mode", "scope", "find", "replace", "casing", "start", "padding", "preview",
+]
+
+/// One row of the plan, as the `r` line carries it.
+#[derive(Serialize)]
+pub struct Row {
+    pub from: String
+    pub problem: String
+    pub to: String
+}
+
+/// One rename to perform, in order.
+struct Step {
+    from: String
+    to: String
+}
+
+/// The body, after parsing and defaulting.
+struct BatchRequest {
+    folder: String
+    files: Vec<String>
+    mode: String
+    scope: String
+    find: String
+    replace: String
+    casing: String
+    start: usize
+    padding: usize
+    preview: bool
+    background: bool
+}
+
+/// `POST /_fileapi/batchrename`.
+pub fn batchrename(context: &Context, request: &mut Request) -> Response {
+    let parsed = parse_request(request).map_err(
+        fn(why) { ndjson::stream_refusal(context, &why.message) },
+    )?
+    let config = context.config()
+    if (config.flags & flags::DISABLE_RENAME) != 0 {
+        return ndjson::stream_refusal(context, "Rename is disabled by server configuration.")
+    }
+    if parsed.files.len() > MAX_BATCH {
+        return ndjson::stream_refusal(context, "Too many files in one batch (limit 5000)")
+    }
+    if parsed.find.len() > MAX_PATTERN || parsed.replace.len() > MAX_PATTERN {
+        return ndjson::stream_refusal(context, "Pattern is longer than 512 characters")
+    }
+    let serverroot = page::served_root(context, request)
+    let audience = request.principal.audience()
+    let principal = request.principal.clone()
+    let jobscope = serverroot.clone()
+    let background = parsed.background && !parsed.preview
+    let title = format("Renaming {} files", parsed.files.len())
+    let disallowed = string_list(&config.document, "disallowuploadtypes")
+    let work = Box::new(
+        move fn(emitter: Emitter) {
+            run(&emitter, &serverroot, config.flags, audience, &principal, parsed, &disallowed)
+        },
+    )
+    if background {
+        return ndjson::job_response(context, "batchrename", &title, Vec::new(), &jobscope, work)
+    }
+    ndjson::streaming_response(context, work)
+}
+
+/// Plans, reports and (unless previewing) applies the batch.
+fn run(
+    emitter: &Emitter,
+    serverroot: &str,
+    siteflags: i64,
+    audience: Audience,
+    principal: &Principal,
+    parsed: BatchRequest,
+    disallowed: &[String],
+) {
+    let Ok(folder) = percent::decode(&parsed.folder) else {
+        emitter.err("Invalid folder path encoding")
+        emitter.done(-1)
+        return
+    }
+    let folderpath = match resolve::for_write(serverroot, &folder, siteflags, audience) {
+        Ok(found) => found
+        Err(why) => {
+            emitter.err(&format("Could not rename in that folder: {}", why.message))
+            emitter.done(-1)
+            return
+        }
+    }
+    let isdir = match fs::stat(&folderpath) {
+        Ok(found) => found.is_dir()
+        Err(_) => false
+    }
+    if !isdir {
+        let shown = resolve::display_path(serverroot, &folderpath)
+        emitter.err(&format("{shown} is not a folder"))
+        emitter.done(-1)
+        return
+    }
+    let matcher = if parsed.mode == "regex" {
+        match regex::Regex::new(&parsed.find) {
+            Ok(found) => Some(found)
+            Err(why) => {
+                emitter.err(&format("Invalid pattern: {}", why.message()))
+                emitter.done(-1)
+                return
+            }
+        }
+    } else {
+        None
+    }
+    let existing = folder_keys(&folderpath)
+    let mut rows = plan_rows(&parsed, matcher.as_ref(), disallowed)
+    detect_collisions(&mut rows, &existing)
+    let problems = emit_plan(emitter, &rows, parsed.preview)
+    if parsed.preview {
+        emitter.done(0)
+        return
+    }
+    if problems > 0 {
+        emitter.err(
+            &format(
+                "{problems} of {} names cannot be used. Nothing was renamed — adjust the pattern and try again.",
+                rows.len(),
+            ),
+        )
+        emitter.done(-1)
+        return
+    }
+    let steps = order_steps(&rows)
+    if steps.is_empty() {
+        emitter.info("Nothing to rename")
+        emitter.done(0)
+        return
+    }
+    if let Some(code) = execute(emitter, &folderpath, &steps, serverroot, principal) {
+        emitter.done(code)
+    }
+}
+
+/// Emits the `r` and `s` lines, answering how many rows carry a problem.
+fn emit_plan(emitter: &Emitter, rows: &[Row], preview: bool) -> usize {
+    let mut values: Vec<json::Value> = Vec::new()
+    let mut planned: usize = 0
+    let mut problems: usize = 0
+    for row in rows {
+        values.push(row.to_json())
+        if row.problem.is_empty() {
+            if row.from != row.to {
+                planned += 1
+            }
+        } else {
+            problems += 1
+        }
+    }
+    emitter.results(&values)
+    let summary = json!({"planned": planned, "preview": preview, "problems": problems})
+    emitter.summary(&summary)
+    problems
+}
+
+/// One row per input file, in request order.
+fn plan_rows(
+    parsed: &BatchRequest,
+    matcher: Option<&regex::Regex>,
+    disallowed: &[String],
+) -> Vec<Row> {
+    let mut rows: Vec<Row> = Vec::new()
+    let mut index = 0
+    while index < parsed.files.len() {
+        let name = parsed.files[index].clone()
+        index += 1
+        if let Some(rule) = unsafe_name_problem(&name) {
+            rows.push(
+                Row {
+                    from: name,
+                    to: String::new(),
+                    problem: format("this is not a file in this folder — {rule}"),
+                },
+            )
+            continue
+        }
+        let (stem, ext) = naming::split_extension(&name)
+        let subject = match parsed.scope {
+            "extension" => ext.clone()
+            "whole" => name.clone()
+            _ => stem.clone()
+        }
+        let number = parsed.start + index - 1
+        let transformed = transform(&subject, parsed, matcher.clone(), &stem, &ext, number)
+        let cased = apply_casing(&transformed, &parsed.casing)
+        let target = reassemble(&name, &parsed.scope, &cased)
+        if parsed.scope == "stem" && cased.trim().is_empty() {
+            rows.push(
+                Row {
+                    from: name,
+                    to: target,
+                    problem: "the name would be left with only its extension, making it a hidden file",
+                },
+            )
+            continue
+        }
+        let problem = created_name_problem(&target, disallowed).unwrap_or_default()
+        rows.push(
+            Row {
+                from: name,
+                to: target,
+                problem,
+            },
+        )
+    }
+    rows
+}
+
+/// The transformed subject for one file, before casing and reassembly.
+fn transform(
+    subject: &str,
+    parsed: &BatchRequest,
+    matcher: Option<&regex::Regex>,
+    stem: &str,
+    ext: &str,
+    number: usize,
+) -> String {
+    match parsed.mode {
+        "template" => {
+            expand_template(&parsed.replace, stem, ext, number, parsed.padding)
+        }
+        "regex" => {
+            match matcher {
+                Some(found) => found.replace_all(subject, &parsed.replace)
+                None => subject.to_string()
+            }
+        }
+        _ => {
+            if parsed.find.is_empty() {
+                return subject.to_string()
+            }
+            subject.replace(parsed.find.as_str(), &parsed.replace)
+        }
+    }
+}
+
+/// `template` with `{name}`, `{ext}`, `{n}` and `{index}` filled in, in that
+/// order.
+fn expand_template(template: &str, stem: &str, ext: &str, number: usize, padding: usize) -> String {
+    let mut out = template.replace("{name}", stem)
+    out = out.replace("{ext}", ext)
+    let padded = pad_number(number, padding)
+    out = out.replace("{n}", &padded)
+    out = out.replace("{index}", &format("{number}"))
+    out
+}
+
+/// `value` zero-padded to `width` digits.
+fn pad_number(value: usize, width: usize) -> String {
+    let digits = format("{value}")
+    if digits.len() >= width {
+        return digits
+    }
+    let mut out = String::new()
+    let mut pad = width - digits.len()
+    while pad > 0 {
+        out.push('0')
+        pad -= 1
+    }
+    out.push_str(&digits)
+    out
+}
+
+/// The name split back together with its transformed part.
+fn reassemble(name: &str, scope: &str, transformed: &str) -> String {
+    let (stem, ext) = naming::split_extension(name)
+    match scope {
+        "whole" => transformed.to_string()
+        "extension" => {
+            if transformed.is_empty() {
+                stem
+            } else {
+                format("{stem}.{transformed}")
+            }
+        }
+        _ => {
+            if ext.is_empty() {
+                transformed.to_string()
+            } else {
+                format("{transformed}.{ext}")
+            }
+        }
+    }
+}
+
+/// The casing fold the request asked for.
+fn apply_casing(text: &str, casing: &str) -> String {
+    match casing {
+        "lower" => text.to_lowercase()
+        "upper" => text.to_uppercase()
+        "title" => title_case(text)
+        _ => text.to_string()
+    }
+}
+
+/// Upper-case the first letter of each word, lower-case the rest.
+///
+/// A word starts at the beginning and after a space, `_`, `-`, `.`, `(` or `[`.
+fn title_case(text: &str) -> String {
+    let mut out = String::new()
+    let mut at_start = true
+    for ch in text.chars() {
+        if ch == ' ' || ch == '_' || ch == '-' || ch == '.' || ch == '(' || ch == '[' {
+            out.push(ch)
+            at_start = true
+            continue
+        }
+        let piece = format("{ch}")
+        if at_start {
+            out.push_str(&piece.to_uppercase())
+        } else {
+            out.push_str(&piece.to_lowercase())
+        }
+        at_start = false
+    }
+    out
+}
+
+/// Why `name` cannot name a file in the folder, or `None` when it can.
+fn unsafe_name_problem(name: &str) -> Option<&'static str> {
+    if name.trim().is_empty() {
+        return Some("the name is empty")
+    }
+    if name.contains('/') || name.contains('\\') {
+        return Some("the name contains a path separator")
+    }
+    if name == "." || name == ".." {
+        return Some("the name is not a usable file name")
+    }
+    if name.contains('\0') {
+        return Some("the name contains a NUL character")
+    }
+    if name.len() > MAX_NAME_BYTES {
+        return Some("the name is longer than 255 bytes")
+    }
+    None
+}
+
+/// Why `name` cannot be a rename destination, or `None` when it can.
+fn created_name_problem(name: &str, disallowed: &[String]) -> Option<String> {
+    if let Some(rule) = unsafe_name_problem(name) {
+        return Some(rule.to_string())
+    }
+    if name.starts_with('-') {
+        return Some("the new name starts with a dash")
+    }
+    for ch in name.chars() {
+        let code = ch as u32
+        if code < 0x20 || code == 0x7f {
+            return Some("the new name contains a control character")
+        }
+    }
+    if names::is_reserved_name(name) {
+        return Some("the new name is reserved for the server's own files")
+    }
+    if let Some(_) = names::disallowed_type_error(name, disallowed) {
+        return Some("the new name is a file type this server does not accept")
+    }
+    None
+}
+
+/// Marks every row whose name or destination collides.
+fn detect_collisions(rows: &mut Vec<Row>, existing: &[String]) {
+    let total = rows.len()
+    let mut vacating: Vec<String> = Vec::new()
+    for index in 0..total {
+        let row = &rows[index]
+        if row.problem.is_empty() && row.from != row.to {
+            vacating.push(fold_name(&row.from))
+        }
+    }
+    // The same file named twice would be renamed twice, and the second step
+    // would look for a name the first one already moved away. Counted before
+    // anything is marked: marking one row would hide its twin from the count.
+    let mut repeated: Vec<bool> = Vec::new()
+    let mut duplicate: Vec<bool> = Vec::new()
+    for index in 0..total {
+        repeated.push(false)
+        duplicate.push(false)
+    }
+    for index in 0..total {
+        if !rows[index].problem.is_empty() {
+            continue
+        }
+        let key = fold_name(&rows[index].from)
+        let mut count = 0
+        for other in 0..total {
+            if rows[other].problem.is_empty() && fold_name(&rows[other].from) == key {
+                count += 1
+            }
+        }
+        repeated[index] = count > 1
+    }
+    for index in 0..total {
+        if repeated[index] {
+            rows[index].problem = "this file is listed more than once"
+        }
+    }
+    // Two rows that want the same name. A row that keeps its own name counts,
+    // because it occupies the name it asks for.
+    for index in 0..total {
+        if !rows[index].problem.is_empty() {
+            continue
+        }
+        let key = fold_name(&rows[index].to)
+        let mut count = 0
+        for other in 0..total {
+            if rows[other].problem.is_empty() && fold_name(&rows[other].to) == key {
+                count += 1
+            }
+        }
+        duplicate[index] = count > 1
+    }
+    for index in 0..total {
+        if duplicate[index] && rows[index].from != rows[index].to {
+            rows[index].problem = "two selected files would get this same name"
+        }
+    }
+    // A name that is already in the folder and is not being vacated.
+    for index in 0..total {
+        if !rows[index].problem.is_empty() || rows[index].from == rows[index].to {
+            continue
+        }
+        let key = fold_name(&rows[index].to)
+        if contains(vacating.as_slice(), &key) {
+            continue
+        }
+        if contains(existing, &key) {
+            rows[index].problem = "a file with this name is already here"
+        }
+    }
+}
+
+/// The order the renames must run in, temporaries first and last.
+fn order_steps(rows: &[Row]) -> Vec<Step> {
+    let mut usable: Vec<Step> = Vec::new()
+    for row in rows {
+        if !row.problem.is_empty() || row.from == row.to {
+            continue
+        }
+        usable.push(
+            Step {
+                from: row.from.clone(),
+                to: row.to.clone(),
+            },
+        )
+    }
+    let total = usable.len()
+    if total == 0 {
+        return usable
+    }
+    let mut fromkeys: Vec<String> = Vec::new()
+    let mut tokeys: Vec<String> = Vec::new()
+    let mut edge: Vec<Option<usize>> = Vec::new()
+    for index in 0..total {
+        fromkeys.push(fold_name(&usable[index].from))
+        tokeys.push(fold_name(&usable[index].to))
+        edge.push(None)
+    }
+    for index in 0..total {
+        for other in 0..total {
+            if other != index && fromkeys[other].as_str() == tokeys[index].as_str() {
+                edge[index] = Some(other)
+            }
+        }
+    }
+    let cyclic = find_cycles(&edge, total)
+    let order = dependency_order(&edge, &cyclic, total)
+    let mut steps: Vec<Step> = Vec::new()
+    let mut staged: Vec<(usize, String)> = Vec::new()
+    for index in 0..total {
+        if cyclic[index] {
+            let temp = format("{TEMP_PREFIX}{}-{index}", rand::hex_text(6))
+            steps.push(
+                Step {
+                    from: usable[index].from.clone(),
+                    to: temp.clone(),
+                },
+            )
+            staged.push((index, temp))
+        }
+    }
+    for index in 0..order.len() {
+        steps.push(
+            Step {
+                from: usable[order[index]].from.clone(),
+                to: usable[order[index]].to.clone(),
+            },
+        )
+    }
+    for item in &staged {
+        steps.push(
+            Step {
+                from: item.1.clone(),
+                to: usable[item.0].to.clone(),
+            },
+        )
+    }
+    steps
+}
+
+/// Which rows sit on a cycle of the wait-for graph.
+fn find_cycles(edge: &[Option<usize>], total: usize) -> Vec<bool> {
+    let mut state: Vec<u8> = Vec::new()
+    let mut cyclic: Vec<bool> = Vec::new()
+    for index in 0..total {
+        state.push(0)
+        cyclic.push(false)
+    }
+    for index in 0..total {
+        if state[index] != b'\0' {
+            continue
+        }
+        let mut path: Vec<usize> = Vec::new()
+        let mut at = index
+        loop {
+            if state[at] == b'\0' {
+                state[at] = 1
+                path.push(at)
+            } else if state[at] == 1 {
+                // A back edge: everything from `at` onward is on the cycle.
+                let mut start = 0
+                while start < path.len() {
+                    if path[start] == at {
+                        break
+                    }
+                    start += 1
+                }
+                for mark in start..path.len() {
+                    cyclic[path[mark]] = true
+                }
+                break
+            } else {
+                break
+            }
+            let Some(next) = edge[at] else {
+                break
+            }
+            at = next
+        }
+        for &item in &path {
+            state[item] = 2
+        }
+    }
+    cyclic
+}
+
+/// The rows outside every cycle, dependency before dependent.
+fn dependency_order(edge: &[Option<usize>], cyclic: &[bool], total: usize) -> Vec<usize> {
+    let mut state: Vec<u8> = Vec::new()
+    for index in 0..total {
+        state.push(0)
+    }
+    let mut order: Vec<usize> = Vec::new()
+    for index in 0..total {
+        if state[index] != b'\0' || cyclic[index] {
+            continue
+        }
+        let mut stack: Vec<(usize, bool)> = Vec::new()
+        stack.push((index, false))
+        while !stack.is_empty() {
+            let Some((node, expanded)) = stack.pop() else {
+                break
+            }
+            if expanded {
+                if state[node] == 1 {
+                    state[node] = 2
+                    order.push(node)
+                }
+                continue
+            }
+            if state[node] != b'\0' || cyclic[node] {
+                continue
+            }
+            state[node] = 1
+            stack.push((node, true))
+            if let Some(next) = edge[node] {
+                if !cyclic[next] && state[next] == b'\0' {
+                    stack.push((next, false))
+                }
+            }
+        }
+    }
+    order
+}
+
+/// Runs the steps, rolling back on the first failure.
+///
+/// `None` means the client went away: the work is rolled back and no `done`
+/// line is written, because nobody is listening for one.
+fn execute(
+    emitter: &Emitter,
+    folderpath: &str,
+    steps: &[Step],
+    root: &str,
+    principal: &Principal,
+) -> Option<i64> {
+    let total = steps.len()
+    let mut completed: Vec<usize> = Vec::new()
+    for index in 0..total {
+        if emitter.is_closed() {
+            rollback(emitter, folderpath, steps, &completed)
+            return None
+        }
+        let step = &steps[index]
+        if unsafe_name_problem(&step.from).is_some() || unsafe_name_problem(&step.to).is_some() ||
+            names::is_reserved_name(&step.to) {
+            emitter.err("Refusing a rename whose name is not a single file name")
+            rollback(emitter, folderpath, steps, &completed)
+            emitter.err(&format("{} of {total} renames failed", 1))
+            return Some(-1)
+        }
+        emitter.info(&format("[{}/{total}] Renaming {} → {}", index + 1, step.from, step.to))
+        let from = resolve::join(folderpath, &step.from)
+        let to = resolve::join(folderpath, &step.to)
+        match fs::rename_noreplace(&from, &to) {
+            Ok(_) => completed.push(index)
+            Err(why) => {
+                emitter.item_err(
+                    &step.from,
+                    io_code(&why),
+                    &format("Could not rename {}: {}", step.from, why.message()),
+                )
+                rollback(emitter, folderpath, steps, &completed)
+                emitter.err(&format("{} of {total} renames failed", 1))
+                return Some(-1)
+            }
+        }
+    }
+    let mut changed: Vec<String> = Vec::new()
+    for step in steps {
+        let from = resolve::join(folderpath, &step.from)
+        let to = resolve::join(folderpath, &step.to)
+        undo::record("rename", &from, &to)
+        if !step.to.starts_with(TEMP_PREFIX) {
+            changed.push(to)
+        }
+    }
+    scope::audit(principal, "renamed", &changed)
+    let _ = root
+    emitter.info(&format("Renamed {} file(s)", changed.len()))
+    Some(0)
+}
+
+/// Undoes the completed steps, newest first, answering how many came back.
+fn rollback(emitter: &Emitter, folderpath: &str, steps: &[Step], completed: &[usize]) -> usize {
+    let mut restored = 0
+    let mut at = completed.len()
+    while at > 0 {
+        at -= 1
+        let step = &steps[completed[at]]
+        let from = resolve::join(folderpath, &step.to)
+        let to = resolve::join(folderpath, &step.from)
+        match fs::rename_noreplace(&from, &to) {
+            Ok(_) => restored += 1
+            Err(why) => {
+                emitter.info(&format("Could not restore {}: {}", step.from, why.message()))
+            }
+        }
+    }
+    if restored > 0 {
+        emitter.info(&format("Rolled back {restored} completed rename(s)"))
+    }
+    restored
+}
+
+/// The error slug an I/O failure answers with.
+fn io_code(why: &std::io::Error) -> &'static str {
+    match why.kind() {
+        std::io::ErrorKind::AlreadyExists => "destination-exists"
+        std::io::ErrorKind::NotFound => "not-found"
+        _ => "io-failed"
+    }
+}
+
+/// The folded names of the folder's entries.
+fn folder_keys(folderpath: &str) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new()
+    let Ok(found) = fs::read_dir(folderpath) else {
+        return keys
+    }
+    for item in &found {
+        if let Ok(name) = String::from_utf8(item.name.clone()) {
+            keys.push(fold_name(&name))
+        }
+    }
+    keys
+}
+
+/// The key names collide under: the volume is assumed to fold case.
+fn fold_name(name: &str) -> String {
+    std::normalize::fold_name(name)
+}
+
+/// Whether `values` holds `key`.
+fn contains(values: &[String], key: &str) -> bool {
+    for value in values {
+        if *value == key {
+            return true
+        }
+    }
+    false
+}
+
+/// The body, after parsing and defaulting.
+fn parse_request(request: &mut Request) -> Result<BatchRequest, SfsError> {
+    let body = request.read_json_default()?
+    let Some(object) = body.as_object() else {
+        return Err(
+            SfsError::new("invalid-request", "the request body was empty, too large, or unreadable"),
+        )
+    }
+    for (key, _value) in object.iter() {
+        if key == "csrf_token" {
+            continue
+        }
+        let mut named = false
+        for &known_key in &KNOWN_KEYS {
+            if known_key == key {
+                named = true
+            }
+        }
+        if !named {
+            return Err(SfsError::new("invalid-request", format("unknown field `{key}`")))
+        }
+    }
+    let mode = variant(&body, "mode", "replace", &["replace", "regex", "template"])?
+    let scope = variant(&body, "scope", "stem", &["stem", "extension", "whole"])?
+    let casing = variant(&body, "casing", "none", &["none", "lower", "upper", "title"])?
+    let mut start = int_field(&body, "start")
+    if start < 1 {
+        start = 1
+    }
+    let mut padding = int_field(&body, "padding")
+    if padding < 1 {
+        padding = 1
+    }
+    if padding > MAX_PADDING as i64 {
+        padding = MAX_PADDING as i64
+    }
+    Ok(
+        BatchRequest {
+            folder: text_field(&body, "folder"),
+            files: string_list(&body, "files"),
+            mode,
+            scope,
+            find: text_field(&body, "find"),
+            replace: text_field(&body, "replace"),
+            casing,
+            start: usize::try_from(start)?,
+            padding: usize::try_from(padding)?,
+            preview: int_field(&body, "preview") != 0,
+            background: int_field(&body, "background") != 0,
+        },
+    )
+}
+
+/// A field constrained to `allowed`, or `fallback` when absent.
+fn variant(body: &json::Value, name: &str, fallback: &str, allowed: &[&str]) -> Result<
+    String,
+    SfsError,
+> {
+    let text = text_field(body, name)
+    if text.is_empty() {
+        return Ok(fallback.to_string())
+    }
+    for &item in allowed {
+        if item == text {
+            return Ok(text)
+        }
+    }
+    Err(SfsError::new("invalid-request", format("unknown variant `{text}` for `{name}`")))
+}
+
+/// A string field of `body`, or the empty string when it is absent.
+fn text_field(body: &json::Value, name: &str) -> String {
+    match body.get(name) {
+        Some(found) => {
+            match found.as_str() {
+                Some(text) => text.to_string()
+                None => String::new()
+            }
+        }
+        None => String::new()
+    }
+}
+
+/// An integer field of `body`, or 0.
+fn int_field(body: &json::Value, name: &str) -> i64 {
+    match body.get(name) {
+        Some(found) => {
+            found.as_i64().unwrap_or(0)
+        }
+        None => 0
+    }
+}
+
+/// A list-of-strings field of `body`, skipping entries that are not strings.
+fn string_list(body: &json::Value, name: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    let Some(found) = body.get(name) else {
+        return out
+    }
+    let Some(items) = found.as_array() else {
+        return out
+    }
+    for item in items {
+        if let Some(text) = item.as_str() {
+            if !text.is_empty() {
+                out.push(text.to_string())
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn a_template_fills_the_name_the_extension_and_the_number() {
+    assert(expand_template("{name}-{n}", "photo", "jpg", 7, 3) == "photo-007", "the padded number")
+    assert(
+        expand_template("{index}.{ext}", "a", "txt", 12, 1) == "12.txt",
+        "an unpadded index and the extension",
+    )
+}
+
+#[test]
+fn casing_folds_the_whole_name() {
+    assert(apply_casing("Hello World", "lower") == "hello world", "lower")
+    assert(apply_casing("Hello", "upper") == "HELLO", "upper")
+    assert(
+        apply_casing("hello big_world-again", "title") == "Hello Big_World-Again",
+        "each word starts upper",
+    )
+}
+
+#[test]
+fn a_name_that_is_not_one_plain_file_is_refused_with_its_rule() {
+    let cases: [(&'static str, &'static str); 5] = [
+        ("", "the name is empty"),
+        ("a/b", "the name contains a path separator"),
+        ("..", "the name is not a usable file name"),
+        ("a\0b", "the name contains a NUL character"),
+        ("ok.txt", ""),
+    ]
+    for &(name, want) in &cases {
+        match unsafe_name_problem(name) {
+            Some(rule) => assert(rule == want, "the rule for this name")
+            None => assert(want == "", "this name is usable")
+        }
+    }
+}
+
+#[test]
+fn two_files_wanting_one_name_are_both_refused() {
+    let mut rows: Vec<Row> = Vec::new()
+    rows.push(
+        Row {
+            from: "a.txt",
+            to: "same.txt",
+            problem: String::new(),
+        },
+    )
+    rows.push(
+        Row {
+            from: "b.txt",
+            to: "same.txt",
+            problem: String::new(),
+        },
+    )
+    detect_collisions(&mut rows, &Vec::new())
+    assert(rows[0].problem == "two selected files would get this same name", "the first")
+    assert(rows[1].problem == "two selected files would get this same name", "the second")
+}
+
+#[test]
+fn a_swap_is_ordered_through_temporaries() {
+    let mut rows: Vec<Row> = Vec::new()
+    rows.push(
+        Row {
+            from: "a.txt",
+            to: "b.txt",
+            problem: String::new(),
+        },
+    )
+    rows.push(
+        Row {
+            from: "b.txt",
+            to: "a.txt",
+            problem: String::new(),
+        },
+    )
+    detect_collisions(&mut rows, &Vec::new())
+    let steps = order_steps(&rows)
+    assert(steps.len() == 4, "two staged and two final renames")
+    assert(steps[0].to.starts_with(TEMP_PREFIX), "a staged name first")
+    assert(steps[1].to.starts_with(TEMP_PREFIX), "both staged names first")
+    assert(steps[2].from.starts_with(TEMP_PREFIX), "the finals follow")
+    assert(steps[3].from.starts_with(TEMP_PREFIX), "the finals follow")
+}
+
+#[test]
+fn a_chain_runs_the_vacating_rename_first() {
+    let mut rows: Vec<Row> = Vec::new()
+    rows.push(
+        Row {
+            from: "a.txt",
+            to: "b.txt",
+            problem: String::new(),
+        },
+    )
+    rows.push(
+        Row {
+            from: "b.txt",
+            to: "c.txt",
+            problem: String::new(),
+        },
+    )
+    // `c.txt` does not exist, so only the second row is free to run.
+    detect_collisions(&mut rows, &Vec::new())
+    assert(rows[0].problem.is_empty(), "a vacates its own destination")
+    assert(rows[1].problem.is_empty(), "b moves to a free name")
+    let steps = order_steps(&rows)
+    assert(steps.len() == 2, "no temporaries are needed")
+    assert(steps[0].from == "b.txt", "the vacating rename runs first")
+    assert(steps[1].from == "a.txt", "then the one that wanted its name")
+}
+
+#[test]
+fn a_name_already_in_the_folder_is_refused() {
+    let mut rows: Vec<Row> = Vec::new()
+    rows.push(
+        Row {
+            from: "a.txt",
+            to: "taken.txt",
+            problem: String::new(),
+        },
+    )
+    let mut existing: Vec<String> = Vec::new()
+    existing.push("taken.txt")
+    detect_collisions(&mut rows, &existing)
+    assert(
+        rows[0].problem == "a file with this name is already here",
+        "the destination is occupied",
+    )
+}

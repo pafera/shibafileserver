@@ -1,0 +1,380 @@
+//! Download shaping: token buckets, one for the server and one per body.
+//!
+//! Three keys, all bytes per second, all `0` for unlimited:
+//!
+//! * `maxdownloadrate` — every download body on the server combined;
+//! * `maxdownloadrateperconn` — each download body on its own;
+//! * `shapeloopback` — shape loopback clients too.
+//!
+//! Loopback is exempt by default because a rate limit there throttles the
+//! server's own tools (a `shibac` fetch, a local backup) against a cap written
+//! for the network. Nothing is buffered: a chunk is held only until its bytes
+//! are paid for, then released, so a shaped download still streams. Headers are
+//! untouched, which is what keeps `Content-Length` and the
+//! `Content-Encoding: identity` that stops a compressor from buffering the body.
+use std::json
+use std::sync::Arc
+use std::sync::Mutex
+use std::thread
+use std::time::Duration
+
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::BodyStream
+use pkg::httpcore::response::BytesStream
+use pkg::httpcore::response::Response
+use pkg::httpcore::response::ResponseBody
+use pkg::sys::time
+use pkg::util::error::SfsError
+
+/// Longest single sleep. A rate this slow should still notice a disconnect
+/// promptly, and a chunk's cost is paid in instalments rather than one sleep
+/// long enough to look like a hang.
+const MAX_SLEEP_NS: u64 = 250_000_000
+
+/// The shaping configuration.
+#[derive(Deserialize, Default)]
+#[json(lenient)]
+pub struct Limits {
+    /// Every download body combined, bytes/s.
+    #[json(rename = "maxdownloadrate", with = "std::json::via_i64")]
+    pub download: u64
+    /// Each download body, bytes/s.
+    #[json(rename = "maxdownloadrateperconn", with = "std::json::via_i64")]
+    pub per_conn: u64
+    /// Shape loopback clients too.
+    #[json(rename = "shapeloopback", with = "positive")]
+    pub shape_loopback: bool
+}
+
+/// `shapeloopback` is a number, shaped when above zero.
+mod positive {
+    use std::json
+
+    pub fn to_json(value: &bool) -> json::Value {
+        json::Value::from(*value)
+    }
+
+    pub fn from_json(value: &json::Value) -> Result<bool, json::JsonError> {
+        match value.as_i64() {
+            Some(number) => Ok(number > 0)
+            None => Err(json::JsonError::of("expected an integer"))
+        }
+    }
+}
+
+impl Limits {
+    /// Reads the three keys; a negative value reads as `0`, which is unlimited.
+    pub fn from_config(document: &json::Value) -> Limits {
+        Limits::from_json(document).unwrap_or_default()
+    }
+    /// Whether any download would be shaped at all.
+    pub fn shapes_downloads(&self) -> bool {
+        self.download > 0 || self.per_conn > 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The bucket
+// ---------------------------------------------------------------------------
+/// A token bucket, in bytes.
+///
+/// "Reserve" semantics: [`Bucket::reserve`] always takes the bytes, waiting
+/// until they have been earned. A body therefore never runs faster than the
+/// rate averaged over its whole length, even if it started with a full bucket.
+pub struct Bucket {
+    tokens: f64
+    filled: i64
+    rate: u64
+    burst: f64
+}
+
+impl Bucket {
+    /// A bucket that starts full, holding one second of allowance.
+    ///
+    /// One second is the whole burst: enough that the first chunk leaves
+    /// without a stall, small enough that a burst cannot outrun the average by
+    /// more than a second's worth.
+    pub fn new(rate: u64) -> Bucket {
+        Bucket {
+            tokens: rate as f64,
+            filled: i64::saturating_from(time::now_ns()),
+            rate,
+            burst: rate as f64,
+        }
+    }
+    /// Refills for the time since the last call, capped at the burst.
+    fn fill(&mut self) {
+        let now = i64::saturating_from(time::now_ns())
+        let elapsed = now - self.filled
+        if elapsed <= 0 {
+            return
+        }
+        self.filled = now
+        let earned = elapsed as f64 / 1_000_000_000.0 * self.rate as f64
+        let total = self.tokens + earned
+        self.tokens = if total < self.burst {
+            total
+        } else {
+            self.burst
+        }
+    }
+    /// Takes `bytes`, sleeping until they are paid for.
+    pub fn reserve(&mut self, bytes: u64) {
+        if self.rate == 0 || bytes == 0 {
+            return
+        }
+        self.fill()
+        self.tokens -= bytes as f64
+        while self.tokens < 0.0 {
+            let owed = -self.tokens
+            let wait_ns = (owed / self.rate as f64 * 1_000_000_000.0) as u64
+            thread::sleep(
+                Duration::from_nanos(
+                    if wait_ns < MAX_SLEEP_NS {
+                        wait_ns
+                    } else {
+                        MAX_SLEEP_NS
+                    },
+                ),
+            )
+            self.fill()
+        }
+    }
+}
+
+static SERVER_BUCKET: Mutex<Option<(u64, Arc<Mutex<Bucket>>)>> = Mutex::new(None)
+
+/// The server-wide bucket, made on first use at `rate` and replaced when the
+/// configured rate changes.
+fn server_bucket(rate: u64) -> Arc<Mutex<Bucket>> {
+    let mut slot = SERVER_BUCKET.lock()
+    if let Some(found) = &*slot {
+        if found.0 == rate {
+            return Arc::clone(&found.1)
+        }
+    }
+    let made = Arc::new(Mutex::new(Bucket::new(rate)))
+    *slot = Some((rate, Arc::clone(&made)))
+    made
+}
+
+/// Forgets the server-wide bucket, so a new rate starts from full.
+pub fn reset_for_test() {
+    *SERVER_BUCKET.lock() = None
+}
+
+// ---------------------------------------------------------------------------
+// The body
+// ---------------------------------------------------------------------------
+/// A body whose chunks are paid for before they are released.
+pub struct Throttled {
+    inner: Box<dyn BodyStream + Send>
+    /// The server-wide bucket, shared by every body.
+    global: Option<Arc<Mutex<Bucket>>>
+    /// This body's own bucket.
+    own: Option<Bucket>
+}
+
+impl BodyStream for Throttled {
+    fn next_chunk(&mut self, out: &mut Vec<u8>) -> Result<bool, SfsError> {
+        let more = self.inner.next_chunk(out)?
+        let bytes = out.len() as u64
+        if bytes > 0 {
+            if let Some(shared) = &self.global {
+                // Held across the sleep on purpose: that is what a
+                // server-wide cap means — every body draws from one purse,
+                // so a second body waits for the first one's bytes.
+                let mut bucket = shared.lock()
+                bucket.reserve(bytes)
+            }
+            if let Some(bucket) = &mut self.own {
+                bucket.reserve(bytes)
+            }
+        }
+        Ok(more)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wiring
+// ---------------------------------------------------------------------------
+/// True when `peer` is a loopback address.
+///
+/// Only the shapes this server actually sees are recognized: the request line
+/// carries `ip:port`, so the port is dropped before the comparison.
+fn is_loopback(peer: &str) -> bool {
+    let host = match peer.rfind(':') {
+        Some(at) => &peer[..at]
+        None => peer
+    }
+    let host = host.trim_start_matches('[').trim_end_matches(']')
+    if host == "::1" || host == "localhost" {
+        return true
+    }
+    host.starts_with("127.")
+}
+
+/// Wraps `response`'s body so it leaves at the configured rate.
+///
+/// A response with no body, or with shaping off, is returned untouched — the
+/// common case must not allocate a bucket.
+pub fn shape(document: &json::Value, request: &Request, response: Response) -> Response {
+    let limits = Limits::from_config(document)
+    if !limits.shapes_downloads() {
+        return response
+    }
+    if !limits.shape_loopback && is_loopback(&request.peer) {
+        return response
+    }
+    let global = if limits.download > 0 {
+        Some(server_bucket(limits.download))
+    } else {
+        None
+    }
+    let per_body = if limits.per_conn > 0 {
+        Some(Bucket::new(limits.per_conn))
+    } else {
+        None
+    }
+    let mut shaped = response
+    let body = match shaped.body {
+        ResponseBody::Empty => ResponseBody::Empty
+        ResponseBody::Bytes(data) => {
+            let len = data.len() as u64
+            ResponseBody::SizedStream(
+                Box::new(
+                    Throttled {
+                        inner: Box::new(BytesStream::new(data)),
+                        global,
+                        own: per_body,
+                    },
+                ),
+                len,
+            )
+        }
+        ResponseBody::Stream(inner) => {
+            ResponseBody::Stream(
+                Box::new(
+                    Throttled {
+                        inner,
+                        global,
+                        own: per_body,
+                    },
+                ),
+            )
+        }
+        ResponseBody::SizedStream(inner, len) => {
+            ResponseBody::SizedStream(
+                Box::new(
+                    Throttled {
+                        inner,
+                        global,
+                        own: per_body,
+                    },
+                ),
+                len,
+            )
+        }
+    }
+    shaped.body = body
+    shaped
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+fn limits_of(text: &str) -> Limits {
+    let document = json::parse(text).unwrap_or(json::Value::Null)
+    Limits::from_config(&document)
+}
+
+#[test]
+fn an_unset_rate_shapes_nothing() {
+    let limits = limits_of("{}")
+    assert(limits.download == 0, "no server rate")
+    assert(limits.per_conn == 0, "no per-body rate")
+    assert(!limits.shapes_downloads(), "nothing to shape")
+}
+
+#[test]
+fn a_negative_rate_reads_as_unlimited() {
+    let limits = limits_of("{\"maxdownloadrate\":-5,\"maxdownloadrateperconn\":-1}")
+    assert(limits.download == 0, "negative is unlimited")
+    assert(limits.per_conn == 0, "negative is unlimited")
+}
+
+#[test]
+fn the_three_keys_are_read() {
+    let limits = limits_of(
+        "{\"maxdownloadrate\":1000,\"maxdownloadrateperconn\":250,\"shapeloopback\":1}",
+    )
+    assert(limits.download == 1000, "the server rate")
+    assert(limits.per_conn == 250, "the per-body rate")
+    assert(limits.shape_loopback, "loopback is shaped")
+}
+
+#[test]
+fn a_bucket_starts_full_and_pays_back_over_time() {
+    let mut bucket = Bucket::new(1000)
+    // A full bucket hands out a second's allowance at once.
+    bucket.reserve(1000)
+    assert(bucket.tokens <= 0.0, "the first second is spent")
+    // Pretending two seconds passed refills to the burst, not beyond it.
+    bucket.filled -= 2_000_000_000
+    bucket.fill()
+    assert(bucket.tokens == 1000.0, "the burst is one second's worth")
+}
+
+#[test]
+fn a_bucket_with_no_rate_never_waits() {
+    let mut bucket = Bucket::new(0)
+    bucket.tokens = -1.0
+    bucket.reserve(1_000_000)
+    assert(bucket.tokens == -1.0, "an unlimited bucket is untouched")
+}
+
+#[test]
+fn loopback_is_recognized() {
+    assert(is_loopback("127.0.0.1:5000"), "ipv4 loopback")
+    assert(is_loopback("[::1]:5000"), "ipv6 loopback")
+    assert(is_loopback("localhost:80"), "the name")
+    assert(!is_loopback("192.168.1.5:5000"), "a lan address is not loopback")
+}
+
+#[test]
+fn each_key_is_read() {
+    let cases: [(&str, u64, u64, bool); 11] = [
+        ("{}", 0, 0, false),
+        (
+            "{\"maxdownloadrate\":\"5\",\"maxdownloadrateperconn\":null,\"shapeloopback\":\"1\"}",
+            0,
+            0,
+            false,
+        ),
+        (
+            "{\"maxdownloadrate\":-5,\"maxdownloadrateperconn\":-1,\"shapeloopback\":-1}",
+            0,
+            0,
+            false,
+        ),
+        (
+            "{\"maxdownloadrate\":18446744073709551615,\"maxdownloadrateperconn\":9223372036854775807}",
+            0,
+            9223372036854775807,
+            false,
+        ),
+        ("{\"maxdownloadrate\":7.0,\"maxdownloadrateperconn\":1.5}", 0, 0, false),
+        ("{\"shapeloopback\":true}", 0, 0, false),
+        ("{\"shapeloopback\":2}", 0, 0, true),
+        ("{\"shapeloopback\":18446744073709551615}", 0, 0, false),
+        ("[1]", 0, 0, false),
+        ("null", 0, 0, false),
+        ("5", 0, 0, false),
+    ]
+    for case in &cases {
+        let limits = limits_of(case.0)
+        assert(limits.download == case.1, case.0)
+        assert(limits.per_conn == case.2, case.0)
+        assert(limits.shape_loopback == case.3, case.0)
+    }
+}

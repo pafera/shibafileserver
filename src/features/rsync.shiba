@@ -1,0 +1,314 @@
+//! `POST /_fileapi/rsync` and its CORS preflight.
+//!
+//! Admin-only, and the refusal is a stream line rather than an HTTP error
+//! because the browser reads the stream: a 403 with an empty body would show up
+//! as a transfer that silently did nothing.
+use std::json
+
+use pkg::auth::scope::AccessLevel
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::httpcore::app::Context
+use pkg::httpcore::ndjson
+use pkg::httpcore::ndjson::Emitter
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::peers::rsync
+
+/// Every key the body may carry.
+const KNOWN_KEYS: [&'static str; 14] = [
+    "tohost",
+    "toip",
+    "toport",
+    "password",
+    "filepath",
+    "filepaths",
+    "deletefiles",
+    "sourceonly",
+    "autosyncminutes",
+    "scheme",
+    "csrf_token",
+    "path",
+    "dirname",
+    "foldername",
+]
+
+/// The `filepath` spellings, in the order PaferaFileServer's aliases resolve.
+const PATH_KEYS: [&'static str; 5] = ["filepath", "dirname", "foldername", "filename", "path"]
+
+#[derive(Deserialize)]
+#[json(lenient)]
+struct RsyncRequest {
+    tohost: String
+    toip: String
+    toport: String
+    password: String
+    /// Replaced by `filepaths` or the first `PATH_KEYS` spelling, read by
+    /// hand: their errors name the key.
+    filepaths: Vec<String>
+    deletefiles: i64
+    sourceonly: i64
+    autosyncminutes: i64
+}
+
+fn parse_request(body: &json::Value) -> Result<RsyncRequest, String> {
+    let Some(object) = body.as_object() else {
+        return Err("the request body was empty, too large, or unreadable")
+    }
+    let mut known = 0
+    let mut index = 0
+    while index < KNOWN_KEYS.len() {
+        if object.contains_key(KNOWN_KEYS[index]) {
+            known += 1
+        }
+        index += 1
+    }
+    if object.len() > known {
+        return Err("the request body names a field this endpoint does not take")
+    }
+    let mut filepaths: Vec<String> = Vec::new()
+    if let Some(value) = object.get("filepaths") {
+        let Some(rows) = value.as_array() else {
+            return Err("invalid type for `filepaths`: expected an array")
+        }
+        for row in rows {
+            let Some(text) = row.as_str() else {
+                return Err("invalid type for `filepaths`: expected strings")
+            }
+            if !text.is_empty() {
+                filepaths.push(text.to_string())
+            }
+        }
+    }
+    if filepaths.len() == 0 {
+        index = 0
+        while index < PATH_KEYS.len() {
+            let name = PATH_KEYS[index]
+            index += 1
+            if let Some(value) = object.get(name) {
+                let Some(text) = value.as_str() else {
+                    return Err(format("invalid type for `{name}`: expected a string"))
+                }
+                if !text.is_empty() {
+                    filepaths.push(text.to_string())
+                }
+                break
+            }
+        }
+    }
+    let mut parsed: RsyncRequest = json::from_value(body).map_err(
+        fn(why) { why.message().to_string() },
+    )?
+    parsed.filepaths = filepaths
+    Ok(parsed)
+}
+
+/// The headers a cross-origin peer-send preflight needs.
+fn apply_cors(context: &Context, response: &mut Response) {
+    let config = context.config()
+    if config.cors_origin.is_empty() {
+        return
+    }
+    response.set_header("Access-Control-Allow-Origin", &config.cors_origin)
+    response.set_header(
+        "Access-Control-Allow-Headers",
+        "Content-Type, X-Shiba-Password, X-CSRF-Token",
+    )
+    response.set_header("Vary", "Origin")
+}
+
+/// `OPTIONS /_fileapi/rsync`: the preflight a browser sends before a
+/// cross-origin peer send.
+pub fn rsync_options(context: &Context, _request: &mut Request) -> Response {
+    let mut response = Response::text(200, "{}")
+    response.set_header("Content-Type", "application/json")
+    apply_cors(context, &mut response)
+    response
+}
+
+/// One rsync run's shared state.
+struct Run {
+    serverroot: String
+    server: rsync::Server
+    password: String
+    deletefiles: i64
+    sourceonly: i64
+    disablesshkeycheck: bool
+    siteflags: i64
+}
+
+/// Hands one path to rsync, answering its exit code.
+fn rsync_one(emitter: &Emitter, run: &Run, frompath: &str) -> i64 {
+    let Some(decoded) = rsync::decode_path(frompath) else {
+        emitter.err(&format("Invalid path encoding for {frompath}"))
+        emitter.done(-1)
+        return -1
+    }
+    let audience = Audience::Served
+    let Some(source) = resolve::read_with_flags(
+        &run.serverroot,
+        &decoded,
+        run.siteflags,
+        audience,
+    ) else {
+        emitter.err(&format("Could not find {frompath}"))
+        emitter.done(-1)
+        return -1
+    }
+    let todir = rsync::todir_of(&decoded)
+    if todir != "/" && !rsync::create_remote_folder(emitter, &run.server, &run.password, &todir) {
+        return -1
+    }
+    if let Some(message) = rsync::peer_fields_error(
+        &run.server.rsyncuser,
+        &run.server.serverroot,
+        run.server.rsyncport,
+    ) {
+        emitter.err(&message)
+        emitter.done(-1)
+        return -1
+    }
+    if rsync::contains_shell_metacharacter(&todir) {
+        emitter.err(
+            &format(
+                "Refusing rsync: destination folder name \"{todir}\" contains a character not safe to send to a remote shell",
+            ),
+        )
+        emitter.done(-1)
+        return -1
+    }
+    if run.sourceonly != 0 {
+        emitter.info(
+            &format(
+                "🧹 Source-only mode — excluding {} build/cache patterns",
+                rsync::SOURCE_ONLY_EXCLUDES.len(),
+            ),
+        )
+    }
+    let mut command = rsync::build_command(
+        &source,
+        &todir,
+        run.deletefiles,
+        run.sourceonly,
+        run.disablesshkeycheck,
+        &run.server,
+    )
+    emitter.run_command("rsync", &mut command) as i64
+}
+
+/// `POST /_fileapi/rsync`.
+pub fn rsync_files(context: &Context, request: &mut Request) -> Response {
+    let admin = request.principal.allows(&AccessLevel::Admin)
+    let body = request.read_json_default()?
+    let parsed = parse_request(&body).or_code("invalid-request")?
+    let serverroot = page_root(context, request)
+    let siteflags = context.config().flags
+    let config = context.config()
+    let disablesshkeycheck = (config.flags & pkg::config::flags::DISABLE_SSH_KEYCHECK) != 0
+    let work = Box::new(
+        move fn(emitter: Emitter) {
+            if !admin {
+                emitter.err("Rsync requires login. Please log in first.")
+                emitter.done(-1)
+                return
+            }
+            if parsed.tohost.is_empty() || parsed.filepaths.len() == 0 ||
+                parsed.password.is_empty() {
+                emitter.err("Missing params")
+                emitter.done(-1)
+                return
+            }
+            let Some(server) = rsync::resolve_target(
+                &emitter,
+                &parsed.tohost,
+                &parsed.toip,
+                &parsed.toport,
+                &parsed.password,
+            ) else {
+                return
+            }
+            let run = Run {
+                serverroot: serverroot.clone(),
+                server,
+                password: parsed.password.clone(),
+                deletefiles: parsed.deletefiles,
+                sourceonly: parsed.sourceonly,
+                disablesshkeycheck,
+                siteflags,
+            }
+            let mut codes: Vec<i64> = Vec::new()
+            for (index, filepath) in parsed.filepaths.iter().enumerate() {
+                if emitter.is_closed() {
+                    emitter.info("⛔ Cancelled — remaining paths skipped")
+                    emitter.done(-2)
+                    return
+                }
+                let frompath = filepath.clone()
+                emitter.file_start(index, &frompath)
+                let code = rsync_one(&emitter, &run, &frompath)
+                emitter.file_done(index, &frompath, code)
+                codes.push(code)
+            }
+            emitter.done(pkg::peers::send::multi_item_exit_code(&codes))
+        },
+    )
+    ndjson::streaming_response(context, work)
+}
+
+/// The root this request's paths resolve under.
+fn page_root(context: &Context, request: &Request) -> String {
+    pkg::features::page::served_root(context, request)
+}
+
+#[test]
+fn a_list_wins_over_the_single_spelling() {
+    let Ok(body) = json::parse(
+        "{\"tohost\":\"box\",\"password\":\"p\",\"filepath\":\"/a\",\"filepaths\":[\"/b\"]}",
+    ) else {
+        panic("the fixture should parse")
+    }
+    match parse_request(&body) {
+        Ok(parsed) => {
+            assert_eq(parsed.filepaths.len(), 1)
+            assert_eq(parsed.filepaths[0].as_str(), "/b")
+            assert_eq(parsed.tohost.as_str(), "box")
+        }
+        Err(why) => panic(&why)
+    }
+}
+
+#[test]
+fn each_key_is_read_or_refused() {
+    let cases: [(&str, &str); 6] = [
+        ("{}", "|||||0|0|0"),
+        (
+            "{\"tohost\":1,\"toip\":null,\"toport\":[],\"password\":\"p\",\"filepath\":\"/a\",\"deletefiles\":\"1\",\"sourceonly\":-1,\"autosyncminutes\":2.0}",
+            "|||p|/a|0|-1|0",
+        ),
+        (
+            "{\"tohost\":\"h\",\"toip\":\"i\",\"toport\":\"3\",\"filepaths\":[\"/a\",\"\",\"/b\"],\"deletefiles\":1}",
+            "h|i|3||/a,/b|1|0|0",
+        ),
+        ("{\"filepaths\":[1],\"tohost\":2}", "invalid type for `filepaths`: expected strings"),
+        ("{\"dirname\":false}", "invalid type for `dirname`: expected a string"),
+        ("5", "the request body was empty, too large, or unreadable"),
+    ]
+    for case in &cases {
+        let body = json::from_str::<json::Value>(case.0).unwrap()
+        let got = match parse_request(&body) {
+            Ok(found) => format(
+                "{}|{}|{}|{}|{}|{}|{}|{}",
+                found.tohost,
+                found.toip,
+                found.toport,
+                found.password,
+                found.filepaths.join(","),
+                found.deletefiles,
+                found.sourceonly,
+                found.autosyncminutes,
+            )
+            Err(why) => why
+        }
+        assert_eq(got.as_str(), case.1)
+    }
+}

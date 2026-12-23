@@ -1,0 +1,93 @@
+//! The error type every layer of the server returns.
+//!
+//! The slug is the contract: the HTTP status is derived from it in one place,
+//! [`status_for`], rather than chosen at each call site where the two would
+//! drift apart.
+/// A refusal a handler can return without unwinding.
+#[derive(Debug)]
+pub struct SfsError {
+    pub code: &'static str
+    pub message: String
+}
+
+impl From<std::num::TryFromIntError> for SfsError {
+    fn from(why: std::num::TryFromIntError) -> SfsError {
+        SfsError::new(UNSPECIFIED, why.to_string())
+    }
+}
+
+impl SfsError {
+    pub fn new(code: &'static str, message: String) -> SfsError {
+        SfsError {
+            code,
+            message,
+        }
+    }
+    /// The status this error answers with.
+    pub fn status(&self) -> u16 {
+        status_for(self.code)
+    }
+    /// A path that does not exist, or sits in a hidden subtree.
+    pub fn not_found() -> SfsError {
+        SfsError {
+            code: "not-found",
+            message: "Not found",
+        }
+    }
+    /// An operation the server refuses for this input, with its detail.
+    pub fn unsupported(detail: &str) -> SfsError {
+        SfsError {
+            code: "unsupported",
+            message: format("Unsupported: {detail}"),
+        }
+    }
+    /// A request that exceeds a configured size or count ceiling.
+    pub fn too_large(detail: &str) -> SfsError {
+        SfsError {
+            code: "too-large",
+            message: format("Too large: {detail}"),
+        }
+    }
+    /// A request whose shape the server will not accept.
+    pub fn invalid_request(detail: &str) -> SfsError {
+        SfsError {
+            code: "invalid-request",
+            message: format("Invalid request: {detail}"),
+        }
+    }
+}
+
+/// The code for a failure with no better slug, which answers 400.
+pub const UNSPECIFIED: &str = "unspecified"
+
+/// The HTTP status a response carrying `code` answers with.
+///
+/// `unspecified` maps to 400 rather than 500: these are refusals of a request,
+/// not the server falling over, and a 500 would tell a monitor the wrong thing
+/// about a caller's mistake. An unknown slug is 400 for the same reason.
+pub fn status_for(code: &str) -> u16 {
+    match code {
+        "not-found" => 404
+        "permission-denied" => 403
+        "feature-disabled" => 403
+        "csrf-invalid" => 403
+        "bad-credentials" => 401
+        "rate-limited" => 429
+        "method-not-allowed" => 405
+        "destination-exists" => 409
+        "file-changed" => 409
+        "too-large" => 413
+        "quota-exceeded" => 507
+        "unsupported" => 422
+        "invalid-path" => 400
+        "invalid-request" => 400
+        "io-failed" => 500
+        _ => 400
+    }
+}
+
+/// The only code for which retrying the identical request could plausibly
+/// succeed; the UI offers a retry for exactly these.
+pub fn is_retryable(code: &str) -> bool {
+    code == "io-failed"
+}

@@ -1,0 +1,10 @@
+[
+  {"body": "{\"code\":\"not-found\",\"errors\":[\"/_fileapi/nope not found\"]}", "status": 404},
+  {"body": "{\"code\":\"not-found\",\"errors\":[\"/_fileapi/nope not found\"]}", "status": 404},
+  {"status": 200},
+  {},
+  {"body": "{\"code\":\"method-not-allowed\",\"errors\":[\"PUT is not allowed on /_fileapi/version\"]}", "status": 405},
+  {"body": "{\"code\":\"method-not-allowed\",\"errors\":[\"DELETE is not allowed on /_fileapi/version\"]}", "status": 405},
+  {"body": "{\"code\":\"not-found\",\"errors\":[\"/_fileapi/nope not found\"]}", "status": 404},
+  {}
+]

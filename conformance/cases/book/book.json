@@ -1,0 +1,45 @@
+{
+  "fixture": "archive",
+  "steps": [
+    {"page": true, "path": "/", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/bookinfo",
+      "json": {"filepath": "/book.cbz"},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/bookinfo",
+      "json": {"filepath": "/book.epub"},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/bookinfo",
+      "json": {"filepath": "/notes.txt"},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/bookinfo",
+      "json": {"filepath": "/missing.cbz"},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "GET",
+      "path": "/_fileapi/bookentry?path=%2Fbook.cbz&entry=page1.png",
+      "compare": ["status", "headers:Content-Type,Cache-Control", "body"]
+    },
+    {
+      "method": "GET",
+      "path": "/_fileapi/bookentry?path=%2Fbook.epub&entry=OEBPS%2Fch1.xhtml",
+      "compare": ["status", "headers:Content-Type", "body"]
+    },
+    {
+      "method": "GET",
+      "path": "/_fileapi/bookentry?path=%2Fbook.epub&entry=OEBPS%2Fstyle.css",
+      "compare": ["status", "body"]
+    }
+  ]
+}

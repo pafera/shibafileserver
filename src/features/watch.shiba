@@ -1,0 +1,643 @@
+//! Live directory updates over Server-Sent Events.
+//!
+//! `GET /_fileapi/watch?path=…` streams `ready` and `changed` frames for one
+//! directory. One watcher (`std::fs::Watcher`: inotify, kqueue) per physical
+//! directory, shared by every tab watching it. An event only wakes it: the
+//! fingerprint of the immediate children decides whether anything changed, so
+//! a staging file's growth stays silent and a lost event (the watcher reports
+//! overflow as an event for the root) costs one extra fingerprint. When the
+//! watcher cannot start or fails, the thread polls the fingerprint instead.
+//! SSE rather than NDJSON because `EventSource` reconnects on its own, which
+//! is the whole failure mode this covers.
+use std::json
+use std::sync::Arc
+use std::sync::Condvar
+use std::sync::Mutex
+use std::sync::atomic::AtomicBool
+use std::sync::atomic::AtomicU64
+use std::thread
+use std::time::Duration
+use std::time::Instant
+
+use pkg::features::page
+use pkg::fsops::resolve
+use pkg::fsops::upload::PART_SUFFIX
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::BodyStream
+use pkg::httpcore::response::Response
+use pkg::sys::fs
+use pkg::sys::time
+use pkg::util::error::SfsError
+use pkg::util::fnv
+use pkg::util::percent
+
+/// Quiet time after an event before the directory is re-fingerprinted.
+const DEBOUNCE_MS: u64 = 150
+
+/// The longest a steady stream of events may defer that.
+const MAX_BATCH_MS: u64 = 1000
+
+/// How often an idle watcher thread checks it is still wanted and its
+/// directory still exists.
+const IDLE_MS: u64 = 1000
+
+/// The fallback poll: how often a directory is re-fingerprinted.
+const POLL_SECS: u64 = 2
+
+/// How often the full per-entry fingerprint runs whether or not the
+/// directory's own stamp moved.
+const FULL_SWEEP_SECS: u64 = 10
+
+/// How long a stream runs before ending itself; `EventSource` reconnects.
+const MAX_SECS: u64 = 30 * 60
+
+/// How often an SSE comment goes out when nothing has changed.
+const KEEPALIVE_SECS: u64 = 20
+
+/// Ceiling on concurrently open streams for the whole process.
+const MAX_WATCHERS: u64 = 64
+
+const NANOS_PER_SEC: u64 = 1000000000
+
+/// One tab's mailbox: a state word and the condvar the stream sleeps on.
+///
+/// `std` here has no broadcast channel, and a bounded one per subscriber would
+/// block the poller behind its slowest reader. A state word cannot: the newest
+/// change wins, which is what a client re-listing the folder needs anyway.
+struct Subscriber {
+    /// 0 nothing, 1 changed, 2 gone.
+    state: Mutex<i64>
+    wake: Condvar
+}
+
+/// One directory's watcher thread and the subscribers it feeds.
+struct Poller {
+    path: String
+    subscribers: Mutex<Vec<Arc<Subscriber>>>
+    alive: AtomicBool
+}
+
+static POLLERS: Mutex<Vec<Arc<Poller>>> = Mutex::new(Vec::new())
+
+static WATCHERS: AtomicU64 = AtomicU64::new(0)
+
+// ---------------------------------------------------------------------------
+/// A fingerprint of `dir`'s immediate children: name, size, mtime and whether
+/// it is a directory, combined commutatively so a reordering of `read_dir` is
+/// not a change.
+///
+/// An in-flight upload's staging file is not content: it appears when the
+/// transfer starts and grows for its whole duration, so fingerprinting it would
+/// fire an event on every poll and churn the listing the client is showing.
+/// Only the rename that publishes it is a change. A *directory* named like one
+/// is user content and stays.
+///
+/// `None` means the directory could not be read, which the poller reports as
+/// "gone" rather than as "unchanged".
+pub fn fingerprint(dir: &str) -> Option<u64> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return None
+    }
+    let mut combined: u64 = 0
+    let mut count: u64 = 0
+    for entry in &entries {
+        let Ok(name) = std::str::from_utf8(&entry.name) else {
+            continue
+        }
+        let mut hashed: Vec<u8> = Vec::with_capacity(entry.name.len() + 24)
+        hashed.extend_from_slice(&entry.name)
+        let full = resolve::join(dir, name)
+        if let Ok(meta) = fs::lstat(&full) {
+            if !meta.is_dir() && name.ends_with(PART_SUFFIX) {
+                continue
+            }
+            hashed.extend_from_slice(&meta.len().to_le_bytes())
+            hashed.extend_from_slice(&fs::mtime_secs(&meta).to_le_bytes())
+            hashed.push(
+                if meta.is_dir() {
+                    1
+                } else {
+                    0
+                },
+            )
+        }
+        combined = combined.wrapping_add(std::hash::fnv1a(&hashed))
+        count += 1
+    }
+    // Folded in so that swapping two entries of identical size and mtime —
+    // which addition alone cannot distinguish — still differs from adding one
+    // and removing another.
+    let mut tail: Vec<u8> = Vec::with_capacity(16)
+    tail.extend_from_slice(&combined.to_le_bytes())
+    tail.extend_from_slice(&count.to_le_bytes())
+    Some(std::hash::fnv1a(&tail))
+}
+
+/// The directory's own modification time in nanoseconds, or −1.
+///
+/// This is the cheap half of the poll: one `stat`, whatever the directory
+/// contains. Nanoseconds because a create and a delete inside one second are
+/// indistinguishable at second resolution.
+fn directory_stamp(dir: &str) -> i64 {
+    let Ok(meta) = fs::stat(dir) else {
+        return -1
+    }
+    let span = meta.modified().duration_since_epoch()
+    i64::saturating_from(span.as_secs()) * NANOS_PER_SEC as i64 + span.subsec_nanos() as i64
+}
+
+// ---------------------------------------------------------------------------
+/// Joins (or starts) the one poller for `path`, and adds `subscriber` to it.
+fn subscribe(path: &str) -> (Arc<Poller>, Arc<Subscriber>) {
+    let subscriber = Arc::new(
+        Subscriber {
+            state: Mutex::new(0),
+            wake: Condvar::new(),
+        },
+    )
+    let mut registry = POLLERS.lock()
+    for index in 0..registry.len() {
+        if (*registry)[index].path == path {
+            let poller = Arc::clone(&(*registry)[index])
+            (*poller).subscribers.lock().push(Arc::clone(&subscriber))
+            return (poller, subscriber)
+        }
+    }
+    let poller = Arc::new(
+        Poller {
+            path: path.to_string(),
+            subscribers: Mutex::new(Vec::new()),
+            alive: AtomicBool::new(true),
+        },
+    )
+    (*poller).subscribers.lock().push(Arc::clone(&subscriber))
+    registry.push(Arc::clone(&poller))
+    // Watching starts before the baseline fingerprint, so a change landing
+    // between the two is seen either way.
+    let watcher = std::fs::Watcher::new(path, false).ok()
+    let baseline = fingerprint(path)
+    let spawned = Arc::clone(&poller)
+    let _ = thread::spawn(move fn() -> () { run(spawned, watcher, baseline) })
+    (poller, subscriber)
+}
+
+/// Drops `subscriber` from `poller`, and retires the poller once nobody is
+/// left. Taking the registry lock first, then the subscriber list, is the one
+/// order every caller uses.
+fn unsubscribe(poller: &Arc<Poller>, subscriber: &Arc<Subscriber>) {
+    let mut registry = POLLERS.lock()
+    let mut subscribers = (*poller).subscribers.lock()
+    let mut index = 0
+    while index < subscribers.len() {
+        if Arc::ptr_eq(&(*subscribers)[index], subscriber) {
+            let _ = subscribers.remove(index)
+            break
+        }
+        index += 1
+    }
+    if subscribers.len() > 0 {
+        return
+    }
+    retire_locked(&mut *registry, poller)
+}
+
+/// Marks `poller` dead and drops it from `registry`, which the caller holds.
+fn retire_locked(registry: &mut Vec<Arc<Poller>>, poller: &Arc<Poller>) {
+    poller.alive.store(false)
+    let mut index = 0
+    while index < registry.len() {
+        if Arc::ptr_eq(&registry[index], poller) {
+            let _ = registry.remove(index)
+            return
+        }
+        index += 1
+    }
+}
+
+/// Tells every subscriber of `poller` that the directory changed.
+fn notify_all(poller: &Arc<Poller>, exists: bool) {
+    let subscribers = (*poller).subscribers.lock()
+    for index in 0..subscribers.len() {
+        let subscriber = &(*subscribers)[index]
+        {
+            let mut state = subscriber.state.lock()
+            *state = if exists {
+                1
+            } else {
+                2
+            }
+        }
+        subscriber.wake.notify_all()
+    }
+}
+
+/// Whether `event` is an upload's staging file coming or going, which is not
+/// content (see [`fingerprint`]). A directory named like one is content.
+fn is_staging(event: &std::fs::Event) -> bool {
+    let Some(name) = event.path.file_name() else {
+        return false
+    }
+    if !name.ends_with(PART_SUFFIX) {
+        return false
+    }
+    match fs::lstat(event.path.as_str()) {
+        Ok(meta) => !meta.is_dir()
+        Err(_) => false
+    }
+}
+
+/// Runs one directory's thread: the watcher while it works, then the poll.
+fn run(poller: Arc<Poller>, watcher: Option<std::fs::Watcher>, baseline: Option<u64>) {
+    let mut previous = baseline
+    if let Some(mut live) = watcher {
+        if watch_loop(&poller, &mut live, &mut previous) {
+            return
+        }
+    }
+    poll_loop(poller, previous)
+}
+
+/// Tells the subscribers `current` is the new state; retires the poller when
+/// the directory is gone. Returns whether the thread is done.
+fn publish(poller: &Arc<Poller>, previous: &mut Option<u64>, current: Option<u64>) -> bool {
+    if current == *previous {
+        return false
+    }
+    *previous = current.clone()
+    let exists = current.is_some()
+    notify_all(poller, exists)
+    if !exists {
+        // Nothing further will change about it, and every subscriber has
+        // been told.
+        let mut registry = POLLERS.lock()
+        retire_locked(&mut *registry, poller)
+    }
+    !exists
+}
+
+/// Event-driven loop. Returns true when the poller is retired, false when the
+/// watcher failed and the poll must take over.
+fn watch_loop(
+    poller: &Arc<Poller>,
+    watcher: &mut std::fs::Watcher,
+    previous: &mut Option<u64>,
+) -> bool {
+    let path = (*poller).path.clone()
+    loop {
+        if !(*poller).alive.load() {
+            return true
+        }
+        let content = match watcher.recv_timeout(Duration::from_millis(IDLE_MS)) {
+            Ok(Some(event)) => !is_staging(&event)
+            // Quiet: only a vanished directory is news.
+            Ok(None) => directory_stamp(&path) < 0
+            Err(_) => return false
+        }
+        if !content {
+            continue
+        }
+        // Coalesce a burst (a copy, an unpack) into one fingerprint.
+        let started = Instant::now()
+        while started.elapsed() < Duration::from_millis(MAX_BATCH_MS) {
+            match watcher.recv_timeout(Duration::from_millis(DEBOUNCE_MS)) {
+                Ok(Some(_)) => {}
+                Ok(None) => break
+                Err(_) => return false
+            }
+        }
+        if publish(poller, previous, fingerprint(&path)) {
+            return true
+        }
+    }
+}
+
+/// The fallback: re-fingerprint on a timer, until nobody is watching the
+/// directory or it disappears.
+fn poll_loop(poller: Arc<Poller>, baseline: Option<u64>) {
+    let path = (*poller).path.clone()
+    let mut previous = baseline
+    let mut previous_stamp = directory_stamp(&path)
+    let mut since_sweep: u64 = 0
+    loop {
+        thread::sleep(Duration::from_secs(POLL_SECS))
+        if !(*poller).alive.load() {
+            return
+        }
+        since_sweep += POLL_SECS
+        let stamp = directory_stamp(&path)
+        // A create, a delete and a rename all restamp the parent; an in-place
+        // write does not, so the full sweep still runs periodically.
+        let must_sweep = stamp != previous_stamp || stamp < 0 || since_sweep >= FULL_SWEEP_SECS
+        if !must_sweep {
+            continue
+        }
+        previous_stamp = stamp
+        since_sweep = 0
+        if publish(&poller, &mut previous, fingerprint(&path)) {
+            return
+        }
+    }
+}
+
+/// Claims one of the `MAX_WATCHERS` slots, or reports that there is none.
+fn claim_slot() -> bool {
+    loop {
+        let current = WATCHERS.load()
+        if current >= MAX_WATCHERS {
+            return false
+        }
+        let Ok(_) = WATCHERS.compare_exchange(current, current + 1) else {
+            continue
+        }
+        return true
+    }
+}
+
+// ---------------------------------------------------------------------------
+/// The response body: one SSE frame per chunk.
+pub struct WatchStream {
+    poller: Arc<Poller>
+    subscriber: Arc<Subscriber>
+    clientpath: String
+    deadline_ns: u64
+    keepalive_ns: u64
+    sent_ready: bool
+    finished: bool
+}
+
+impl WatchStream {
+    fn frame(out: &mut Vec<u8>, event: &str, data: &json::Value) {
+        out.extend_from_slice(
+            format("event: {event}\ndata: {}\n\n", json::to_string(data)).as_bytes(),
+        )
+    }
+}
+
+impl BodyStream for WatchStream {
+    fn next_chunk(&mut self, out: &mut Vec<u8>) -> Result<bool, SfsError> {
+        if self.finished {
+            return Ok(false)
+        }
+        if !self.sent_ready {
+            self.sent_ready = true
+            let data = json!({"path": &self.clientpath})
+            WatchStream::frame(out, "ready", &data)
+            return Ok(true)
+        }
+        loop {
+            let now = time::now_ns()
+            if now >= self.deadline_ns {
+                self.finished = true
+                return Ok(false)
+            }
+            let mut state = self.subscriber.state.lock()
+            if *state != 0 {
+                let kind = *state
+                *state = 0
+                if kind == 2 {
+                    self.finished = true
+                }
+                let data = json!({"exists": kind == 1, "path": &self.clientpath})
+                WatchStream::frame(out, "changed", &data)
+                return Ok(true)
+            }
+            if now >= self.keepalive_ns {
+                self.keepalive_ns = now + KEEPALIVE_SECS * NANOS_PER_SEC
+                out.extend_from_slice(b":\n\n")
+                return Ok(true)
+            }
+            // A comment frame keeps the connection alive through proxies and
+            // sleeping radios without being an event the client interprets.
+            let wait = self.keepalive_ns - now
+            let _ = self.subscriber.wake.wait_timeout(&mut state, Duration::from_nanos(wait))
+        }
+    }
+}
+
+impl Drop for WatchStream {
+    /// Frees the slot and retires the poller, however the stream ended.
+    fn drop(&mut self) {
+        unsubscribe(&self.poller, &self.subscriber)
+        let _ = WATCHERS.fetch_sub(1)
+    }
+}
+
+// ---------------------------------------------------------------------------
+/// The requested path, under any of its aliases.
+fn requested_path(request: &Request) -> String {
+    let names: [&'static str; 5] = ["path", "dirname", "foldername", "filename", "filepath"]
+    for &name in &names {
+        if let Some(found) = request.query_param(name) {
+            return found
+        }
+    }
+    "/"
+}
+
+/// `GET /_fileapi/watch`.
+///
+/// READ-gated through `may_read`, exactly like the listing it mirrors: knowing
+/// that a folder changed is knowledge about the folder. Every refusal is a bare
+/// status.
+pub fn watchfolder(context: &Context, request: &mut Request) -> Response {
+    if !page::may_read(context, request) {
+        return Response::new(403)
+    }
+    let clientpath = requested_path(request)
+    // The query is decoded twice, so a value that is still escaped after one
+    // decode is resolved as its second.
+    let Ok(decoded) = percent::decode(&clientpath) else {
+        return Response::new(400)
+    }
+    let serverroot = page::served_root(context, request)
+    let siteflags = context.config().flags
+    let audience = request.principal.audience()
+    let Some(fullpath) = resolve::read_with_flags(&serverroot, &decoded, siteflags, audience) else {
+        return Response::new(404)
+    }
+    let is_dir = match fs::stat(&fullpath) {
+        Ok(meta) => meta.is_dir()
+        Err(_) => false
+    }
+    if !is_dir {
+        return Response::new(404)
+    }
+    if !claim_slot() {
+        return Response::new(503)
+    }
+    let (poller, subscriber) = subscribe(&fullpath)
+    let now = time::now_ns()
+    let stream = WatchStream {
+        poller,
+        subscriber,
+        clientpath,
+        deadline_ns: now + MAX_SECS * NANOS_PER_SEC,
+        keepalive_ns: now + KEEPALIVE_SECS * NANOS_PER_SEC,
+        sent_ready: false,
+        finished: false,
+    }
+    let mut response = Response::stream(200, Box::new(stream))
+    response.set_header("Content-Type", "text/event-stream")
+    response.set_header("Cache-Control", "no-store")
+    // A reverse proxy that buffers would hold every event until the buffer
+    // fills, turning a live stream into a late batch.
+    response.set_header("X-Accel-Buffering", "no")
+    response.set_header("Content-Encoding", "identity")
+    response
+}
+
+// ---------------------------------------------------------------------------
+/// A fresh directory under the temp dir, canonicalized after it exists.
+fn scratch(tag: &str) -> String {
+    let base = format(
+        "{}",
+        std::fs::TempDir::with_prefix(&format("sfs-watch-{tag}-")).unwrap().keep(),
+    )
+    resolve::display_root(&base)
+}
+
+#[test]
+fn an_unchanged_directory_fingerprints_the_same_way_twice() {
+    let dir = scratch("stable")
+    assert(fs::write_file(&format("{dir}/a.txt"), b"one", 420).is_ok(), "a file")
+    assert(fs::write_file(&format("{dir}/b.txt"), b"two", 420).is_ok(), "another")
+    let first = fingerprint(&dir)
+    let second = fingerprint(&dir)
+    assert(first == second, "an unchanged directory must not report a change")
+}
+
+#[test]
+fn creating_deleting_and_renaming_all_register() {
+    let dir = scratch("shape")
+    assert(fs::write_file(&format("{dir}/a.txt"), b"one", 420).is_ok(), "a file")
+    let base = fingerprint(&dir)
+    assert(fs::write_file(&format("{dir}/b.txt"), b"two", 420).is_ok(), "created")
+    let created = fingerprint(&dir)
+    assert(base != created, "a new file must register")
+    assert(fs::rename(&format("{dir}/b.txt"), &format("{dir}/c.txt")).is_ok(), "rename")
+    let renamed = fingerprint(&dir)
+    assert(created != renamed, "a rename must register")
+    assert(fs::unlink(&format("{dir}/c.txt")).is_ok(), "delete")
+    assert(base == fingerprint(&dir), "removing the addition returns to the baseline")
+}
+
+#[test]
+fn a_content_change_registers() {
+    let dir = scratch("content")
+    assert(fs::write_file(&format("{dir}/a.txt"), b"short", 420).is_ok(), "a file")
+    let before = fingerprint(&dir)
+    assert(fs::write_file(&format("{dir}/a.txt"), b"considerably longer", 420).is_ok(), "a write")
+    assert(before != fingerprint(&dir), "a write must register")
+}
+
+#[test]
+fn a_staging_file_does_not_register_until_it_is_published() {
+    let dir = scratch("staging")
+    assert(fs::write_file(&format("{dir}/a.txt"), b"one", 420).is_ok(), "a file")
+    let base = fingerprint(&dir)
+    let staged = format("{dir}/movie.mp4.17a3f9{PART_SUFFIX}")
+    assert(fs::write_file(&staged, b"the first half", 420).is_ok(), "staged")
+    assert(base == fingerprint(&dir), "creating a staging file must not register")
+    assert(fs::write_file(&staged, b"the whole movie, now longer", 420).is_ok(), "grown")
+    assert(base == fingerprint(&dir), "staging growth must not register")
+    assert(fs::rename(&staged, &format("{dir}/movie.mp4")).is_ok(), "publish")
+    assert(base != fingerprint(&dir), "publishing the file must register")
+}
+
+#[test]
+fn a_staging_named_directory_still_registers() {
+    let dir = scratch("stagedir")
+    let before = fingerprint(&dir)
+    assert(fs::mkdir(&format("{dir}/assets{PART_SUFFIX}"), 493).is_ok(), "a folder")
+    assert(before != fingerprint(&dir), "a directory is not staging")
+}
+
+#[test]
+fn a_change_below_the_immediate_children_is_not_reported() {
+    let dir = scratch("deep")
+    assert(fs::mkdir_all(&format("{dir}/sub/deeper")).is_ok(), "a tree")
+    let before = fingerprint(&dir)
+    assert(
+        fs::write_file(&format("{dir}/sub/deeper/buried.txt"), b"far away", 420).is_ok(),
+        "a deep write",
+    )
+    assert(before == fingerprint(&dir), "nothing recursive")
+}
+
+#[test]
+fn a_missing_directory_has_no_fingerprint_or_stamp() {
+    let dir = scratch("missing")
+    assert(fs::remove_tree(&dir).is_ok(), "remove it")
+    assert(fingerprint(&dir).is_none(), "no fingerprint")
+    assert(directory_stamp(&dir) == -1, "no stamp")
+}
+
+#[test]
+fn two_watchers_of_one_directory_share_one_poller() {
+    let dir = scratch("shared")
+    let before = POLLERS.lock().len()
+    let (first, one) = subscribe(&dir)
+    let (second, two) = subscribe(&dir)
+    assert(Arc::ptr_eq(&first, &second), "one poller per directory")
+    assert(POLLERS.lock().len() == before + 1, "one registry entry")
+    unsubscribe(&first, &one)
+    assert(POLLERS.lock().len() == before + 1, "the poller outlives one watcher")
+    unsubscribe(&second, &two)
+    assert(POLLERS.lock().len() == before, "the last watcher retires it")
+}
+
+#[test]
+fn a_change_reaches_every_subscriber_of_a_poller() {
+    let dir = scratch("notify")
+    let (poller, one) = subscribe(&dir)
+    let (_, two) = subscribe(&dir)
+    notify_all(&poller, true)
+    assert(*one.state.lock() == 1, "the first subscriber was told")
+    assert(*two.state.lock() == 1, "and so was the second")
+    unsubscribe(&poller, &one)
+    unsubscribe(&poller, &two)
+}
+
+/// The state word once it moves, or 0 after `millis`.
+fn await_state(subscriber: &Arc<Subscriber>, millis: u64) -> i64 {
+    let mut state = subscriber.state.lock()
+    let mut waited: u64 = 0
+    while *state == 0 && waited < millis {
+        let _ = subscriber.wake.wait_timeout(&mut state, Duration::from_millis(20))
+        waited += 20
+    }
+    *state
+}
+
+#[test]
+fn a_created_file_reaches_a_subscriber_before_the_poll_interval() {
+    let dir = scratch("event")
+    let (poller, subscriber) = subscribe(&dir)
+    let started = Instant::now()
+    assert(fs::write_file(&format("{dir}/a.txt"), b"one", 420).is_ok(), "a file")
+    assert(await_state(&subscriber, 1000) == 1, "a create is reported within a second")
+    assert(started.elapsed() < Duration::from_secs(POLL_SECS), "without waiting out a poll")
+    unsubscribe(&poller, &subscriber)
+}
+
+#[test]
+fn a_staging_file_is_silent_until_it_is_published() {
+    let dir = scratch("event-staging")
+    let (poller, subscriber) = subscribe(&dir)
+    let staged = format("{dir}/movie.mp4.17a3f9{PART_SUFFIX}")
+    assert(fs::write_file(&staged, b"the first half", 420).is_ok(), "staged")
+    assert(await_state(&subscriber, 600) == 0, "a staging file is not a change")
+    assert(fs::rename(&staged, &format("{dir}/movie.mp4")).is_ok(), "publish")
+    assert(await_state(&subscriber, 1000) == 1, "the publishing rename is")
+    unsubscribe(&poller, &subscriber)
+}
+
+#[test]
+fn a_removed_directory_tells_its_subscribers_it_is_gone() {
+    let dir = scratch("event-gone")
+    let (poller, subscriber) = subscribe(&dir)
+    assert(fs::remove_tree(&dir).is_ok(), "remove it")
+    assert(await_state(&subscriber, 3000) == 2, "gone")
+    unsubscribe(&poller, &subscriber)
+}

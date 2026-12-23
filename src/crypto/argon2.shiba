@@ -1,0 +1,40 @@
+//! Password hashing.
+//!
+//! A stored value that starts `$argon2` is a PHC string and is verified with
+//! the parameters it names; anything else is a not-yet-migrated plaintext and
+//! is compared in constant time. An empty stored value or an empty candidate
+//! matches nothing, which is what stops "no password is set" from reading as
+//! "the empty password is set".
+use pkg::crypto
+use pkg::sys
+
+/// Bytes of salt a fresh hash gets.
+const SALT_BYTES: usize = 16
+
+/// The PHC string of `password`: Argon2id, version 19, 19 MiB, two passes,
+/// one lane, a 32-byte tag, a fresh random salt. `None` for an empty
+/// password, which is not a credential.
+pub fn hash_password(password: &str) -> Option<String> {
+    if password.is_empty() {
+        return None
+    }
+    let salt = sys::rand::bytes(SALT_BYTES)
+    Some(argon2::hash_encoded(password.as_bytes(), &salt, &argon2::Params::defaults()))
+}
+
+/// Whether `candidate` is the password `stored` was made from.
+pub fn password_matches(stored: &str, candidate: &str) -> bool {
+    if stored.is_empty() || candidate.is_empty() {
+        return false
+    }
+    if stored.starts_with("$argon2") {
+        return argon2::verify_encoded(stored, candidate.as_bytes()).unwrap_or(false)
+    }
+    crypto::ct_eq(stored.as_bytes(), candidate.as_bytes())
+}
+
+/// Whether `stored` is a PHC string rather than a plaintext awaiting
+/// migration.
+pub fn is_hashed(stored: &str) -> bool {
+    stored.starts_with("$argon2")
+}

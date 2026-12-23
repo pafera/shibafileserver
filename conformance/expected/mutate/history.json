@@ -1,0 +1,18 @@
+[
+  {"status": 200},
+  {"json": {"entries": []}, "status": 200},
+  {"lines": [{"l": "[1/1] Deleting /a.txt…", "t": "i"}, {"l": "✅ Deleted 1 file(s)", "t": "i"}, {"c": 0, "t": "d"}], "status": 200},
+  {"json": null, "status": 200},
+  {"lines": [{"l": "Undo entry not found or already undone", "t": "x"}, {"c": -1, "t": "d"}], "status": 200},
+  {"json": null, "status": 200},
+  {"json": null, "status": 200},
+  {"lines": [{"l": "[1/1] Moving /z9.txt…", "t": "i"}, {"l": "✅ Moved 1 file(s)", "t": "i"}, {"c": 0, "t": "d"}], "status": 200},
+  {"json": null, "status": 200},
+  {"lines": [{"l": "[1/1] Renaming /z10.txt…", "t": "i"}, {"l": "✅ Renamed 1 file(s)", "t": "i"}, {"c": 0, "t": "d"}], "status": 200},
+  {"json": null, "status": 200},
+  {"lines": [{"l": "[1/1] Duplicating /ten.txt…", "t": "i"}, {"l": "✅ Duplicated 1 file(s)", "t": "i"}, {"c": 0, "t": "d"}], "status": 200},
+  {"json": null, "status": 200},
+  {"status": 200},
+  {"lines": [{"l": "Moving /ten (Copy).txt to the trash", "t": "i"}, {"l": "Undo completed", "t": "i"}, {"c": 0, "t": "d"}], "status": 200},
+  {"json": null, "status": 200}
+]

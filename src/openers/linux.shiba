@@ -1,0 +1,553 @@
+//! The Linux "Open with" backend: XDG `.desktop` entries and `xdg-open`.
+//!
+//! The scan reads the desktop-entry set from every XDG data directory plus the
+//! Flatpak and Snap export directories, keeps only `[Desktop Entry]` groups
+//! that are a runnable `Type=Application`, and dedupes by file name so a user
+//! override wins over the system copy.
+//!
+//! Launching parses `Exec` and substitutes the field codes itself rather than
+//! handing the string to a shell: a `.desktop` file is attacker-controllable
+//! text, and `Exec` is not a shell command.
+use std::json
+use std::sync::Mutex
+use std::time::Duration
+
+use pkg::media::tools
+use pkg::openers
+use pkg::openers::AppEntry
+use pkg::sys::fs
+use pkg::sys::time
+
+/// How long a scan is trusted before the cache will look at whether the
+/// application directories changed.
+const APP_SCAN_TTL_SECS: i64 = 300
+
+/// How deep the icon search walks.
+const ICON_DEPTH: usize = 6
+
+/// How long one `xdg-mime` may take.
+const TOOL_TIMEOUT_SECS: u64 = 5
+
+/// One desktop entry, with what the match and the launch need.
+struct DesktopEntry {
+    name: String
+    path: String
+    exec: String
+    icon: String
+    mimes: Vec<String>
+}
+
+/// The memo: `(stamp, checked at, entries)`.
+static SCAN: Mutex<Vec<(i64, i64, Vec<DesktopEntry>)>> = Mutex::new(Vec::new())
+
+/// The icon memo: `(reference, resolved path)`.
+static ICONS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new())
+
+/// The directories desktop entries are read from.
+fn search_dirs() -> Vec<String> {
+    let mut dirs: Vec<String> = Vec::new()
+    let home = std::env::var("HOME").unwrap_or("/root")
+    if let Ok(found) = std::env::var("XDG_DATA_HOME") {
+        if !found.is_empty() {
+            dirs.push(format("{found}/applications"))
+        }
+    }
+    dirs.push(format("{home}/.local/share/applications"))
+    let data_dirs = match std::env::var("XDG_DATA_DIRS") {
+        Ok(found) => {
+            if found.is_empty() {
+                "/usr/local/share:/usr/share".to_string()
+            } else {
+                found
+            }
+        }
+        Err(_) => "/usr/local/share:/usr/share"
+    }
+    for part in data_dirs.split(':') {
+        if !part.is_empty() {
+            dirs.push(format("{part}/applications"))
+        }
+    }
+    dirs.push("/var/lib/flatpak/exports/share/applications")
+    dirs.push(format("{home}/.local/share/flatpak/exports/share/applications"))
+    dirs.push("/var/lib/snapd/desktop/applications")
+    dirs
+}
+
+/// Every runnable desktop entry, from the cache when the stamp has not moved.
+fn scan_entries() -> Vec<DesktopEntry> {
+    let dirs = search_dirs()
+    let now = time::now_unix()
+    let stamp = stamp_of(&dirs)
+    {
+        let cache = SCAN.lock()
+        let slot = &*cache
+        if !slot.is_empty() {
+            if now - slot[0].1 < APP_SCAN_TTL_SECS {
+                return copy_entries(&slot[0].2)
+            }
+            if slot[0].0 == stamp {
+                drop(cache)
+                let mut cache = SCAN.lock()
+                let slot = &mut *cache
+                slot[0].1 = now
+                return copy_entries(&slot[0].2)
+            }
+        }
+    }
+    let entries = build_entries(&dirs)
+    let mut cache = SCAN.lock()
+    let slot = &mut *cache
+    slot.clear()
+    slot.push((stamp, now, copy_entries(&entries)))
+    entries
+}
+
+/// One number summarising every search directory's mtime.
+fn stamp_of(dirs: &[String]) -> i64 {
+    let parts = openers::directory_stamp(dirs)
+    let mut total: i64 = 0
+    for part in parts {
+        total = total.wrapping_mul(31).wrapping_add(part)
+    }
+    total
+}
+
+fn copy_entries(entries: &[DesktopEntry]) -> Vec<DesktopEntry> {
+    let mut out: Vec<DesktopEntry> = Vec::new()
+    for entry in entries {
+        out.push(
+            DesktopEntry {
+                name: entry.name.clone(),
+                path: entry.path.clone(),
+                exec: entry.exec.clone(),
+                icon: entry.icon.clone(),
+                mimes: entry.mimes.clone(),
+            },
+        )
+    }
+    out
+}
+
+/// The scan itself, deduped by file name with the user's copy winning.
+fn build_entries(dirs: &[String]) -> Vec<DesktopEntry> {
+    let mut entries: Vec<DesktopEntry> = Vec::new()
+    let mut seen: Vec<String> = Vec::new()
+    for dir in dirs {
+        for path in walk_desktop_files(dir, 0) {
+            let name = file_name(&path)
+            if seen.contains(&name) {
+                continue
+            }
+            seen.push(name)
+            if let Some(found) = parse_desktop_entry(&path) {
+                entries.push(found)
+            }
+        }
+    }
+    entries
+}
+
+/// Every `.desktop` file under `dir`, to `ICON_DEPTH` levels.
+fn walk_desktop_files(dir: &str, depth: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    if depth > ICON_DEPTH {
+        return out
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return out
+    }
+    for entry in entries {
+        let path = format("{dir}/{}", String::from_utf8_lossy(&entry.name))
+        if entry.kind == 2 {
+            let deeper = walk_desktop_files(&path, depth + 1)
+            for found in deeper {
+                out.push(found)
+            }
+            continue
+        }
+        if path.ends_with(".desktop") {
+            out.push(path)
+        }
+    }
+    out
+}
+
+/// The last path component.
+fn file_name(path: &str) -> String {
+    match path.rfind('/') {
+        Some(at) => String::from(&path[at + 1..])
+        None => path.to_string()
+    }
+}
+
+/// A `.desktop` file, when it is a runnable application.
+fn parse_desktop_entry(path: &str) -> Option<DesktopEntry> {
+    let Ok(bytes) = fs::read_file(path) else {
+        return None
+    }
+    let text = String::from_utf8_lossy(&bytes)
+    let mut in_group = false
+    let mut kind = String::new()
+    let mut name = String::new()
+    let mut exec = String::new()
+    let mut icon = String::new()
+    let mut mimes: Vec<String> = Vec::new()
+    let mut hidden = false
+    let mut no_display = false
+    let mut try_exec = String::new()
+    for line in text.split('\n') {
+        let trimmed = line.trim()
+        if trimmed.starts_with('[') {
+            in_group = trimmed == "[Desktop Entry]"
+            continue
+        }
+        if !in_group || trimmed.starts_with('#') {
+            continue
+        }
+        let Some(at) = trimmed.find('=') else {
+            continue
+        }
+        let key = &trimmed[..at]
+        let value = &trimmed[at + 1..]
+        match key {
+            "Type" => kind = value.to_string()
+            "Name" => name = value.to_string()
+            "Exec" => exec = value.to_string()
+            "Icon" => icon = value.to_string()
+            "NoDisplay" => no_display = value == "true"
+            "Hidden" => hidden = value == "true"
+            "TryExec" => try_exec = value.to_string()
+            "MimeType" => {
+                for part in value.split(';') {
+                    let one = part.trim()
+                    if !one.is_empty() {
+                        mimes.push(one.to_string())
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if kind != "Application" || name.is_empty() || exec.is_empty() {
+        return None
+    }
+    if hidden || no_display {
+        return None
+    }
+    // A `TryExec` naming a program that is not there means the entry's own
+    // author says it cannot run.
+    if !try_exec.is_empty() && !tools::on_path(&try_exec) {
+        return None
+    }
+    Some(
+        DesktopEntry {
+            name,
+            path: path.to_string(),
+            exec,
+            icon,
+            mimes,
+        },
+    )
+}
+
+/// The MIME type `xdg-mime` reports for `path`.
+fn detect_mime(path: &str) -> Option<String> {
+    let args: Vec<&str> = Vec::from(&["query", "filetype", path])
+    let output = tools::run_bounded("xdg-mime", &args, Duration::from_secs(TOOL_TIMEOUT_SECS))?
+    let text = String::from_utf8_lossy(&output.0)
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return None
+    }
+    Some(trimmed.to_string())
+}
+
+/// Entries whose `MimeType` names `file`'s type.
+pub fn matched_apps_impl(file: &str) -> Vec<AppEntry> {
+    let mime = detect_mime(file)
+    let mut entries: Vec<AppEntry> = Vec::new()
+    let Some(wanted) = mime else {
+        return entries
+    }
+    for entry in scan_entries() {
+        for claimed in &entry.mimes {
+            if claimed.as_str() == wanted.as_str() {
+                entries.push(to_app_entry(&entry))
+            }
+        }
+    }
+    openers::sort_by_title(&mut entries)
+    entries
+}
+
+/// Every runnable entry on the system.
+pub fn all_apps_impl() -> Vec<AppEntry> {
+    let mut entries: Vec<AppEntry> = Vec::new()
+    for entry in scan_entries() {
+        entries.push(to_app_entry(&entry))
+    }
+    openers::sort_by_title(&mut entries)
+    entries
+}
+
+fn to_app_entry(entry: &DesktopEntry) -> AppEntry {
+    let icon = if entry.icon.is_empty() {
+        None
+    } else {
+        Some(entry.icon.clone())
+    }
+    AppEntry {
+        title: entry.name.clone(),
+        id: entry.path.clone(),
+        icon,
+    }
+}
+
+/// `xdg-open <files>` — the platform's default handler.
+pub fn launch_default(files: &[String]) -> Result<(), String> {
+    openers::spawn_silent("xdg-open", files)
+}
+
+/// Launches the desktop entry at `id` with `files`.
+pub fn launch_app_impl(id: &str, files: &[String]) -> Result<(), String> {
+    let Some(entry) = parse_desktop_entry(id) else {
+        return Err("That application could not be read")
+    }
+    let argv = expand_exec(&entry.exec, files)
+    if argv.is_empty() {
+        return Err("That application names no program to run")
+    }
+    let mut command = std::process::Command::new(&argv[0])
+    for index in 1..argv.len() {
+        command.arg(&argv[index])
+    }
+    match command.spawn() {
+        Ok(_) => Ok(())
+        Err(why) => {
+            Err(format("Could not start {}: {why}", argv[0]))
+        }
+    }
+}
+
+/// Substitutes the `Exec` field codes, which is what a desktop launcher does.
+///
+/// `%f`/`%u` take the first file, `%F`/`%U` take them all, `%d %D %n %N %v %m
+/// %i %c %k` are dropped, and `%%` is a literal `%`. An entry with no field code
+/// gets the files appended.
+fn expand_exec(exec: &str, files: &[String]) -> Vec<String> {
+    let words = split_exec(exec)
+    let mut out: Vec<String> = Vec::new()
+    let mut used_files = false
+    for word in words {
+        // A word that is nothing but the all-files code becomes one argument
+        // PER file, which is what a desktop launcher does; embedded in other
+        // text it can only be joined.
+        if word == "%F" || word == "%U" {
+            for file in files {
+                out.push(file.clone())
+                used_files = true
+            }
+            continue
+        }
+        let mut expanded = String::new()
+        let chars: Vec<char> = word.chars().collect()
+        let mut index = 0
+        while index < chars.len() {
+            let ch = chars[index]
+            if ch != '%' || index + 1 >= chars.len() {
+                expanded.push(ch)
+                index += 1
+                continue
+            }
+            let code = chars[index + 1]
+            index += 2
+            if code == '%' {
+                expanded.push('%')
+            } else if code == 'f' || code == 'u' {
+                if let Some(found) = files.first() {
+                    expanded.push_str(found)
+                    used_files = true
+                }
+            } else if code == 'F' || code == 'U' {
+                let mut first = true
+                for file in files {
+                    if !first {
+                        expanded.push(' ')
+                    }
+                    expanded.push_str(file)
+                    first = false
+                    used_files = true
+                }
+            } else if code == 'd' || code == 'D' || code == 'n' || code == 'N' || code == 'v' ||
+                code == 'm' ||
+                code == 'i' ||
+                code == 'c' ||
+                code == 'k' {
+                // Dropped: deprecated, or metadata the launcher would supply.
+            } else {
+                expanded.push('%')
+                expanded.push(code)
+            }
+        }
+        if !expanded.is_empty() {
+            out.push(expanded)
+        }
+    }
+    if !used_files {
+        for file in files {
+            out.push(file.clone())
+        }
+    }
+    out
+}
+
+/// Splits an `Exec` value on spaces, honouring double quotes.
+fn split_exec(exec: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    let mut current = String::new()
+    let mut quoted = false
+    for ch in exec.chars() {
+        if ch == '"' {
+            quoted = !quoted
+            continue
+        }
+        if ch == ' ' && !quoted {
+            if !current.is_empty() {
+                out.push(current.clone())
+                current = String::new()
+            }
+            continue
+        }
+        current.push(ch)
+    }
+    if !current.is_empty() {
+        out.push(current)
+    }
+    out
+}
+
+/// Where icons may be read from.
+fn icon_search_roots() -> Vec<String> {
+    let mut roots: Vec<String> = Vec::new()
+    let home = std::env::var("HOME").unwrap_or("/root")
+    roots.push(format("{home}/.local/share/icons"))
+    roots.push(format("{home}/.icons"))
+    roots.push("/usr/local/share/icons")
+    roots.push("/usr/share/icons")
+    roots.push("/usr/share/pixmaps")
+    roots
+}
+
+/// Resolves an `Icon=` reference to a file under an icon root.
+///
+/// An absolute reference is refused: the value comes from a `.desktop` file, and
+/// honouring an absolute path would let one name any file on the host for this
+/// server to serve.
+pub fn resolve_icon_impl(iconref: &str) -> Option<String> {
+    if iconref.is_empty() || iconref.starts_with('/') {
+        return None
+    }
+    {
+        let cache = ICONS.lock()
+        let slot = &*cache
+        for item in slot {
+            let reference = item.0.as_str()
+            let path = item.1.as_str()
+            if reference == iconref && fs::exists(path) {
+                return Some(path.to_string())
+            }
+        }
+    }
+    let roots = icon_search_roots()
+    let mut found: Option<String> = None
+    for root in &roots {
+        if let Some(hit) = find_icon(root, iconref, 0) {
+            found = Some(hit)
+        }
+        if found.is_some() {
+            break
+        }
+    }
+    let path = found?
+    if !openers::canonical_under_roots(&path, &roots) {
+        return None
+    }
+    let mut cache = ICONS.lock()
+    let slot = &mut *cache
+    slot.clear()
+    slot.push((iconref.to_string(), path.clone()))
+    Some(path)
+}
+
+/// The first `<dir>/…/<name>.{png,svg,xpm}` under `dir`.
+fn find_icon(dir: &str, name: &str, depth: usize) -> Option<String> {
+    if depth > ICON_DEPTH {
+        return None
+    }
+    for suffix in [".png", ".svg", ".xpm"] {
+        let candidate = format("{dir}/{name}{suffix}")
+        if fs::exists(&candidate) {
+            return Some(candidate)
+        }
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return None
+    }
+    for entry in entries {
+        if entry.kind != 2 {
+            continue
+        }
+        let deeper = format("{dir}/{}", String::from_utf8_lossy(&entry.name))
+        if let Some(hit) = find_icon(&deeper, name, depth + 1) {
+            return Some(hit)
+        }
+    }
+    None
+}
+
+#[test]
+fn the_first_file_code_takes_the_first_file() {
+    let files: Vec<String> = vec!["/a.txt", "/b.txt"]
+    let argv = expand_exec("gedit %f", &files)
+    assert(argv.len() == 2, "program plus one file")
+    assert(argv[1] == "/a.txt", "the first one")
+}
+
+#[test]
+fn the_capital_file_code_takes_them_all() {
+    let files: Vec<String> = vec!["/a.txt", "/b.txt"]
+    let argv = expand_exec("eog %F", &files)
+    assert(argv.len() == 3, "program plus both files")
+    assert(argv[2] == "/b.txt", "the second one")
+}
+
+#[test]
+fn an_entry_with_no_field_code_gets_the_files_appended() {
+    let files: Vec<String> = vec!["/a.txt"]
+    let argv = expand_exec("myapp --open", &files)
+    assert(argv.len() == 3, "program, its own argument, then the file")
+    assert(argv[2] == "/a.txt", "appended rather than dropped")
+}
+
+#[test]
+fn a_literal_percent_survives() {
+    let files: Vec<String> = Vec::new()
+    let argv = expand_exec("myapp 100%%", &files)
+    assert(argv[1] == "100%", "%% is one percent sign")
+}
+
+#[test]
+fn a_quoted_exec_argument_stays_one_word() {
+    let argv = split_exec("\"/opt/My App/bin/run\" --flag")
+    assert(argv.len() == 2, "the quoted path is one word")
+    assert(argv[0] == "/opt/My App/bin/run", "with its space intact")
+}
+
+#[test]
+fn an_absolute_icon_reference_is_refused() {
+    assert(
+        resolve_icon_impl("/etc/passwd").is_none(),
+        "a desktop entry may not name any file on the host",
+    )
+}

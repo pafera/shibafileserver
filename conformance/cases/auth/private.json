@@ -1,0 +1,13 @@
+{
+  "fixture": "basic",
+  "config": {"writepassword": "w"},
+  "steps": [
+    {"method": "POST", "path": "/_fileapi/getfolders", "json": {"dirname": "/"},
+     "compare": ["status"]},
+    {"method": "GET", "path": "/a.txt", "compare": ["status"]},
+    {"method": "POST", "path": "/_fileapi/getfolders", "json": {"dirname": "/"},
+     "headers": {"X-Shiba-Password": "w"}, "compare": ["status"]},
+    {"method": "POST", "path": "/_fileapi/getfolders", "json": {"dirname": "/"},
+     "headers": {"X-Shiba-Password": "nope"}, "compare": ["status"]}
+  ]
+}

@@ -1,0 +1,372 @@
+//! `open`, `openwith` and `appicon`.
+//!
+//! All three launch programs on the host with the server's own privileges, so
+//! the gate is the strictest in the server: SHELL tier, unscoped, and only from
+//! loopback. A forwarding header disqualifies the request even when the peer is
+//! loopback — a same-host reverse proxy delivers every remote client from
+//! loopback, so the header is the only evidence that the caller is not sitting
+//! at the machine.
+use std::json
+
+use pkg::auth::scope::AccessLevel
+use pkg::config::paths
+use pkg::features::page
+use pkg::fsops::resolve
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::openers
+use pkg::sys::fs
+use pkg::util::percent
+
+/// Extensions the host OS runs, or hands to an interpreter, rather than opening
+/// as a document. Compared lowercased.
+///
+/// The list covers all three platforms at once: a file the browser opens is one
+/// the server hands to `open`/`xdg-open`, and a `.desktop`, `.sh` or `.exe`
+/// reaching that is code execution with the server's privileges.
+const LAUNCHER_EXTENSIONS: [&str; 84] = [
+    "app",
+    "command",
+    "terminal",
+    "tool",
+    "scpt",
+    "scptd",
+    "applescript",
+    "workflow",
+    "action",
+    "pkg",
+    "mpkg",
+    "dmg",
+    "fileloc",
+    "webloc",
+    "inetloc",
+    "jar",
+    "prefpane",
+    "saver",
+    "kext",
+    "osax",
+    "plugin",
+    "bundle",
+    "shortcut",
+    "itermcolors",
+    "sh",
+    "bash",
+    "zsh",
+    "csh",
+    "tcsh",
+    "ksh",
+    "fish",
+    "run",
+    "bin",
+    "desktop",
+    "appimage",
+    "deb",
+    "rpm",
+    "flatpakref",
+    "snap",
+    "bat",
+    "cmd",
+    "exe",
+    "com",
+    "scr",
+    "pif",
+    "msi",
+    "msp",
+    "mst",
+    "msc",
+    "cpl",
+    "hta",
+    "lnk",
+    "url",
+    "vbs",
+    "vbe",
+    "jse",
+    "wsf",
+    "wsh",
+    "ps1",
+    "psm1",
+    "psd1",
+    "reg",
+    "inf",
+    "scf",
+    "gadget",
+    "application",
+    "appref-ms",
+    "library-ms",
+    "settingcontent-ms",
+    "search-ms",
+    "searchconnector-ms",
+    "chm",
+    "jnlp",
+    "diagcab",
+    "msix",
+    "appx",
+    "appxbundle",
+    "msixbundle",
+    "xbap",
+    "xll",
+    "website",
+    "js",
+    "py",
+    "pyw",
+]
+
+/// Whether this request came from the machine itself.
+///
+/// A forwarding header means a proxy hop, so the answer is no however local the
+/// peer address looks.
+fn is_local(request: &Request) -> bool {
+    if page::carries_forwarding_headers(request) {
+        return false
+    }
+    page::is_loopback_peer(&request.peer)
+}
+
+/// Whether the caller is an unscoped SHELL login.
+fn may_launch(context: &Context, request: &Request) -> bool {
+    if !request.principal.allows(&AccessLevel::Shell) {
+        return false
+    }
+    !request.principal.is_confined(&context.serverroot())
+}
+
+/// A text field from the body, or the empty string.
+fn text_of(body: &json::Value, key: &str) -> String {
+    let Some(value) = body.get(key) else {
+        return String::new()
+    }
+    match value.as_str() {
+        Some(text) => text.to_string()
+        None => String::new()
+    }
+}
+
+/// The `files` array of a body, as raw (still-encoded) strings.
+fn files_of(body: &json::Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    let Some(value) = body.get("files") else {
+        return out
+    }
+    let Some(items) = value.as_array() else {
+        return out
+    }
+    for item in items {
+        if let Some(text) = item.as_str() {
+            out.push(text.to_string())
+        }
+    }
+    out
+}
+
+/// Whether `path` is something the OS would execute when opened.
+fn is_launcher_file(path: &str) -> bool {
+    let name = match paths::last_separator(&path) {
+        Some(at) => &path[at + 1..]
+        None => path
+    }
+    let lowered = name.to_lowercase()
+    // Windows ignores trailing dots and spaces: `x.bat. ` is `x.bat`.
+    let trimmed = lowered.trim_end_matches('.')
+    let trimmed = trimmed.trim_end_matches(' ')
+    let Some(at) = trimmed.rfind('.') else {
+        // An extensionless file with an execute bit opens in a terminal.
+        return is_executable(path)
+    }
+    let extension = &trimmed[at + 1..]
+    for &launcher_extension in &LAUNCHER_EXTENSIONS {
+        if launcher_extension == extension {
+            return true
+        }
+    }
+    is_executable(path)
+}
+
+/// Whether `path` carries any execute bit.
+fn is_executable(path: &str) -> bool {
+    let Ok(meta) = fs::stat(path) else {
+        return false
+    }
+    if !meta.is_file() {
+        return false
+    }
+    std::fs::is_executable(path)
+}
+
+/// `POST /_fileapi/openwith`: the applications that can open the first of
+/// `files`, then every other installed application.
+pub fn openwith(context: &Context, request: &mut Request) -> Response {
+    if !may_launch(context, request) {
+        return Response::error("permission-denied", "Open With requires an unscoped shell login.")
+    }
+    if !is_local(request) {
+        return Response::error("unspecified", "Open With is only available from the local machine.")
+    }
+    let body = request.read_json_default()?
+    let serverroot = page::served_root(context, request)
+    let audience = request.principal.audience()
+    let flags = context.config().flags
+    let files = files_of(&body)
+    let (fullpaths, _errors) = resolve::resolve_file_paths(&serverroot, &files, flags, audience)
+    let mut matched: Vec<openers::AppEntry> = Vec::new()
+    let mut others: Vec<openers::AppEntry> = Vec::new()
+    match fullpaths.first() {
+        Some(first) => {
+            let (found, rest) = openers::discover_matched_and_others(first)
+            matched = found
+            others = rest
+        }
+        None => {
+            matched.push(openers::default_entry())
+        }
+    }
+    let mut matched_json: Vec<json::Value> = Vec::new()
+    for entry in &matched {
+        matched_json.push(openers::to_json(entry))
+    }
+    let mut others_json: Vec<json::Value> = Vec::new()
+    for entry in &others {
+        others_json.push(openers::to_json(entry))
+    }
+    let object = json!({"status": "ok", "matched": matched_json, "others": others_json})
+    Response::json(200, &object)
+}
+
+/// `POST /_fileapi/open`: launch `id` with `files`.
+pub fn open(context: &Context, request: &mut Request) -> Response {
+    if !may_launch(context, request) {
+        return Response::error("permission-denied", "Open requires an unscoped shell login.")
+    }
+    if !is_local(request) {
+        return Response::error("unspecified", "Open is only available from the local machine.")
+    }
+    let body = request.read_json_default()?
+    let id = text_of(&body, "id")
+    let files = files_of(&body)
+    if id.is_empty() || files.is_empty() {
+        return Response::error("invalid-request", "Missing params")
+    }
+    let setdefault = match body.get("setdefault") {
+        Some(value) => value.as_bool().unwrap_or(false)
+        None => false
+    }
+    if setdefault &&
+        (request.principal.is_confined(&context.serverroot()) ||
+            !request.principal.allows(&AccessLevel::Admin)) {
+        return Response::error(
+            "permission-denied",
+            "Setting a server-wide default app requires an unscoped admin login.",
+        )
+    }
+    let serverroot = page::served_root(context, request)
+    let audience = request.principal.audience()
+    let flags = context.config().flags
+    let (fullpaths, mut errors) = resolve::resolve_file_paths(&serverroot, &files, flags, audience)
+    if fullpaths.is_empty() {
+        if errors.is_empty() {
+            errors.push("No valid files supplied")
+        }
+        return errors_response(&errors)
+    }
+    for path in &fullpaths {
+        if is_launcher_file(path) {
+            return Response::error(
+                "permission-denied",
+                &format(
+                    "{} is a program or launcher and cannot be opened from the browser.",
+                    resolve::display_path(&serverroot, path),
+                ),
+            )
+        }
+    }
+    // The id must name one of the entries the scan actually found, or the
+    // launcher would be handed an arbitrary path.
+    if let Some(first) = fullpaths.first() {
+        let (matched, others) = openers::discover_matched_and_others(first)
+        if !openers::scan_contains_id(&id, &matched, &others) {
+            return Response::error("not-found", "Unknown application id")
+        }
+    }
+    let launched = match id {
+        "default" => openers::launch_default(&fullpaths)
+        _ => openers::launch_app(&id, &fullpaths)
+    }
+    if let Err(why) = launched {
+        errors.push(why)
+    }
+    if !errors.is_empty() {
+        return errors_response(&errors)
+    }
+    Response::ok_empty()
+}
+
+/// A body listing several failures, in the `errors` shape.
+fn errors_response(errors: &[String]) -> Response {
+    let mut values: Vec<json::Value> = Vec::new()
+    for message in errors {
+        values.push(json::Value::text(message))
+    }
+    let mut body = "{\"code\":\"unspecified\",\"errors\":".to_string()
+    body.push_str(&json::to_string(&json::Value::array(values)))
+    body.push_str("}")
+    let mut response = Response::text(400, &body)
+    response.set_header("Content-Type", "application/json")
+    response
+}
+
+/// `GET /_fileapi/appicon?ref=…`: the icon file for one application.
+///
+/// Every failure is a 404 with an empty body, deliberately: this route is
+/// reachable from an `<img>` tag, and a JSON error in an image element is noise
+/// in a console rather than information anyone can act on.
+pub fn appicon(context: &Context, request: &mut Request) -> Response {
+    if !request.principal.allows(&AccessLevel::Shell) || !is_local(request) {
+        return Response::new(404)
+    }
+    let mut reference = String::new()
+    for pair in request.query.split('&') {
+        let Some(at) = pair.find('=') else {
+            continue
+        }
+        if &pair[..at] == "ref" {
+            reference = percent::decode(&pair[at + 1..]).unwrap_or_default()
+            break
+        }
+    }
+    if reference.is_empty() {
+        return Response::new(404)
+    }
+    let Some(path) = openers::resolve_icon(&reference) else {
+        return Response::new(404)
+    }
+    let Ok(bytes) = fs::read_file(&path) else {
+        return Response::new(404)
+    }
+    let mut response = Response::bytes(200, bytes)
+    response.set_header("Content-Type", mime::first_or_octet_stream(&path))
+    response.set_header("X-Content-Type-Options", "nosniff")
+    response.set_header("Cache-Control", "public, max-age=86400")
+    response
+}
+
+#[test]
+fn a_launcher_extension_is_refused_case_insensitively() {
+    assert(is_launcher_file("/tmp/x.SH"), "a shell script is a program")
+    assert(is_launcher_file("/tmp/y.desktop"), "and so is a desktop entry")
+    assert(is_launcher_file("/tmp/z.Bat"), "and a batch file")
+    assert(!is_launcher_file("/tmp/photo.jpg"), "an image is not")
+    assert(!is_launcher_file("/tmp/notes.txt"), "nor is a text file")
+}
+
+#[test]
+fn a_trailing_dot_does_not_hide_an_extension() {
+    // Windows ignores trailing dots and spaces, so `x.bat. ` is `x.bat`.
+    assert(is_launcher_file("/tmp/x.bat."), "the trailing dot is not part of the name")
+}
+
+#[test]
+fn an_empty_body_names_nothing() {
+    let body = json::parse("{}").unwrap()
+    assert(files_of(&body).is_empty(), "no files")
+    assert(text_of(&body, "id").is_empty(), "and no id")
+}

@@ -1,0 +1,15 @@
+{
+  "fixture": "basic",
+  "config": {"writepassword": "w", "adminpassword": "a", "shellpassword": "s"},
+  "steps": [
+    {"method": "GET", "path": "/_fileapi/getconfig", "compare": ["status"]},
+    {"login": "a", "compare": ["status", "json"]},
+    {"method": "GET", "path": "/_fileapi/getconfig",
+     "compare": ["status"], "ignore": ["/configtext", "/commandline", "/health"]},
+    {"logout": true, "compare": ["status", "json"]},
+    {"login": "s", "compare": ["status", "json"]},
+    {"method": "POST", "path": "/_fileapi/setflags", "json": {"showhiddenfiles": 1},
+     "compare": ["status", "json"]},
+    {"logout": true, "compare": ["status", "json"]}
+  ]
+}

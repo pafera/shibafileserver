@@ -1,0 +1,1145 @@
+//! Photo metadata and the tag store: `/_fileapi/photometa`, `/_fileapi/phototags`
+//! and `/_fileapi/settags`.
+//!
+//! Two questions, one module because they are the same page's data. `photometa`
+//! reads what a camera wrote into the file (EXIF plus the header's dimensions);
+//! the tag endpoints read and write what a *user* said about it (tags, stars,
+//! display rotation).
+//!
+//! The write half lives on its own route. The policy table records one access
+//! tier and one CSRF posture per route, so an endpoint that both reads and
+//! writes cannot be described by one row: `phototags` is READ and CSRF-exempt,
+//! `settags` is WRITE and requires the token. Two routes, one dispatcher.
+use std::json
+use std::sync::Mutex
+use std::sync::atomic::AtomicBool
+
+use pkg::auth::scope
+use pkg::config::paths
+use pkg::config::persist
+use pkg::features::page
+use pkg::fsops::names
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::fsops::trash
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::sys::fs
+use pkg::sys::time
+use pkg::util::imagesize
+use pkg::util::log
+use pkg::util::percent
+use pkg::util::text_items
+
+/// How many photos one `photometa` request may name.
+///
+/// Each one opens a file and walks its EXIF, so this is the difference between
+/// a gallery load and an unbounded read.
+const MAX_EXIF_BATCH: usize = 512
+
+/// The tag sidecar, in the config directory.
+pub const TAGS_FILE: &str = "shibafileservertags.cfg"
+
+/// Longest tag, after normalization.
+const MAX_TAG_LENGTH: usize = 48
+
+/// Most tags one file may carry.
+const MAX_TAGS_PER_FILE: usize = 32
+
+/// Ceiling on tagged files, so the sidecar cannot grow without bound.
+const MAX_TAGGED_FILES: usize = 100_000
+
+// ===========================================================================
+// photometa
+// ===========================================================================
+/// What a photo's file says about itself; an unknown `taken`/`lat`/`lon` is
+/// `null`.
+#[derive(Serialize)]
+struct PhotoMeta {
+    taken: Option<i64>
+    lat: Option<f64>
+    lon: Option<f64>
+    camera: String
+    #[json(rename = "w")]
+    width: u32
+    #[json(rename = "h")]
+    height: u32
+}
+
+/// The metadata of one photo: header dimensions first, then EXIF.
+///
+/// The orientation tag is applied here, not left to the caller: a portrait
+/// phone photo is stored landscape with orientation 6, and every consumer of
+/// these numbers wants the shape the photo is *shown* in.
+fn read_photo_meta(path: &str) -> PhotoMeta {
+    let mut width: u32 = 0
+    let mut height: u32 = 0
+    if let Some((w, h)) = imagesize::read_image_size(path) {
+        width = w
+        height = h
+    }
+    let mut meta = PhotoMeta {
+        taken: None,
+        lat: None,
+        lon: None,
+        camera: String::new(),
+        width,
+        height,
+    }
+    if let Some(found) = exif::read(path) {
+        meta.taken = found.taken_at.clone()
+        meta.lat = found.gps.as_ref().map(fn(g) { g.lat })
+        meta.lon = found.gps.as_ref().map(fn(g) { g.lon })
+        let mut camera = found.make.trim().to_string()
+        let model = found.model.trim()
+        if !model.is_empty() {
+            if !camera.is_empty() {
+                camera.push(' ')
+            }
+            camera.push_str(model)
+        }
+        meta.camera = camera
+        if found.swaps_axes() && meta.width > 0 && meta.height > 0 {
+            let w = meta.width
+            meta.width = meta.height
+            meta.height = w
+        }
+    }
+    meta
+}
+
+/// `POST /_fileapi/photometa`.
+pub fn photometa(context: &Context, request: &mut Request) -> Response {
+    let body = request.read_json_default()?
+    let mut folder = String::new()
+    let mut files: Vec<String> = Vec::new()
+    let Some(members) = body.as_object() else {
+        return Response::error("invalid-request", "Invalid request: expected a map")
+    }
+    for (key, value) in members.iter() {
+        let known = key == "folder" || key == "files" || key == "csrf_token"
+        if !known {
+            return Response::error(
+                "invalid-request",
+                &format("Invalid request: unknown field `{key}`"),
+            )
+        }
+    }
+    folder = text_of(&body, "folder")
+    files = strings_of(&body, "files")
+    if !page::may_read(context, request) {
+        return Response::error("permission-denied", "Please log in first")
+    }
+    if files.len() > MAX_EXIF_BATCH {
+        return Response::error(
+            "too-large",
+            &format("Too many files in one request (limit {MAX_EXIF_BATCH})"),
+        )
+    }
+    let serverroot = page::served_root(context, request)
+    let audience = request.principal.audience()
+    let mut photos = json::Object::new()
+    for named in &files {
+        let Ok(decoded) = percent::decode(named) else {
+            continue
+        }
+        let Some(path) = resolve::strict(&serverroot, &decoded, audience) else {
+            continue
+        }
+        let meta = read_photo_meta(&path)
+        photos.insert(named.clone(), meta.to_json())
+    }
+    let answer = json!({"photos": photos})
+    // `folder` is accepted for symmetry with the tag endpoints and unused: the
+    // file names already carry their folders, and a second source of truth for
+    // "where" is a second thing that can disagree.
+    let _ = folder
+    Response::json(200, &answer)
+}
+
+// ===========================================================================
+// The tag store
+// ===========================================================================
+/// One file's tags, stars and rotation.
+#[derive(Serialize, Deserialize)]
+#[json(lenient)]
+struct PhotoTags {
+    #[json(with = "text_items", skip_if = "no_tags")]
+    tags: Vec<String>
+    #[json(skip_if = "is_zero")]
+    rating: i64
+    #[json(skip_if = "is_zero")]
+    rotation: i64
+}
+
+fn no_tags(tags: &Vec<String>) -> bool {
+    tags.is_empty()
+}
+
+fn is_zero(number: &i64) -> bool {
+    *number == 0
+}
+
+impl PhotoTags {
+    fn empty() -> PhotoTags {
+        PhotoTags {
+            tags: Vec::new(),
+            rating: 0,
+            rotation: 0,
+        }
+    }
+    /// True when there is nothing worth persisting, so the record is a
+    /// deletion rather than a row of nothing.
+    fn is_empty(&self) -> bool {
+        self.tags.is_empty() && self.rating == 0 && self.rotation == 0
+    }
+    fn read(value: &json::Value) -> PhotoTags {
+        json::from_value(value).unwrap_or_else(fn(_) { PhotoTags::empty() })
+    }
+}
+
+struct Entry {
+    key: String
+    record: json::Value
+}
+
+struct Store {
+    entries: Vec<Entry>
+    loaded: bool
+}
+
+static STORE: Mutex<Store> = Mutex::new(
+    Store {
+        entries: Vec::new(),
+        loaded: false,
+    },
+)
+
+static DIRTY: AtomicBool = AtomicBool::new(false)
+
+static REGISTERED: Mutex<bool> = Mutex::new(false)
+
+fn ensure_loaded(store: &mut Store) {
+    if store.loaded {
+        return
+    }
+    store.loaded = true
+    let path = paths::state_path(TAGS_FILE)
+    let value = persist::load_value("tags", &path)
+    if let Some(found) = value.get("tags") {
+        if let Some(members) = found.as_object() {
+            for (key, record) in members.iter() {
+                store.entries.push(
+                    Entry {
+                        key: key.clone(),
+                        record: record.clone(),
+                    },
+                )
+            }
+        }
+    }
+}
+
+fn find(store: &Store, key: &str) -> Option<usize> {
+    for (index, entry) in store.entries.iter().enumerate() {
+        if entry.key == key {
+            return Some(index)
+        }
+    }
+    None
+}
+
+fn mark_dirty() {
+    DIRTY.store(true)
+    let mut registered = REGISTERED.lock()
+    if !*registered {
+        *registered = true
+        persist::register(flush)
+    }
+}
+
+/// Writes the sidecar when it changed.
+pub fn flush(_force: bool) {
+    let dirty = DIRTY.swap(false)
+    if !dirty {
+        return
+    }
+    let mut tags = json::Object::new()
+    {
+        let mut store = STORE.lock()
+        ensure_loaded(&mut store)
+        for entry in &store.entries {
+            tags.insert(entry.key.clone(), entry.record.clone())
+        }
+    }
+    let document = json!({"tags": tags})
+    let path = paths::state_path(TAGS_FILE)
+    let payload = persist::encode(&document, true)
+    if let Err(why) = paths::write_atomic(&path, payload.as_bytes()) {
+        DIRTY.store(true)
+        log::write_line(&format("[tags] could not write {path}: {}", why.message()))
+    }
+}
+
+/// The store key for `path`, relative to the global root.
+fn tag_key(globalroot: &str, path: &str) -> Option<String> {
+    trash::manifest_key(path, globalroot)
+}
+
+/// Reads one file's record.
+fn read_record(globalroot: &str, path: &str) -> Option<json::Value> {
+    let key = tag_key(globalroot, path)?
+    let mut store = STORE.lock()
+    ensure_loaded(&mut store)
+    match find(&store, &key) {
+        Some(at) => Some(store.entries[at].record.clone())
+        None => None
+    }
+}
+
+/// Writes one file's record, or deletes it when the record is empty.
+fn write_record(globalroot: &str, path: &str, record: &PhotoTags) -> bool {
+    let Some(key) = tag_key(globalroot, path) else {
+        return false
+    }
+    let value = record.to_json()
+    {
+        let mut store = STORE.lock()
+        ensure_loaded(&mut store)
+        match find(&store, &key) {
+            Some(at) => {
+                if record.is_empty() {
+                    let _ = store.entries.remove(at)
+                } else {
+                    store.entries[at].record = value
+                }
+            }
+            None => {
+                if record.is_empty() {
+                    return false
+                }
+                store.entries.push(
+                    Entry {
+                        key,
+                        record: value,
+                    },
+                )
+            }
+        }
+    }
+    mark_dirty()
+    true
+}
+
+/// Every record under `prefix` (a store key ending in `/`), in key order.
+fn records_under(prefix: &str) -> Vec<(String, json::Value)> {
+    let mut out: Vec<(String, json::Value)> = Vec::new()
+    let mut store = STORE.lock()
+    ensure_loaded(&mut store)
+    for entry in &store.entries {
+        if entry.key.starts_with(prefix) {
+            out.push((entry.key.clone(), entry.record.clone()))
+        }
+    }
+    out
+}
+
+/// Drops records whose file no longer exists.
+///
+/// Nothing hooks the mutation handlers, so a stale record is retired the next
+/// time its folder is read — which is the whole of this store's rename story.
+fn forget_keys(keys: &[String]) {
+    if keys.is_empty() {
+        return
+    }
+    {
+        let mut store = STORE.lock()
+        ensure_loaded(&mut store)
+        for key in keys {
+            if let Some(at) = find(&store, key) {
+                let _ = store.entries.remove(at)
+            }
+        }
+    }
+    mark_dirty()
+}
+
+/// How many records the store holds. For a test that must not see another's.
+pub fn record_count() -> usize {
+    let mut store = STORE.lock()
+    ensure_loaded(&mut store)
+    store.entries.len()
+}
+
+/// Forgets every loaded record. For a test that must not see another's state.
+pub fn reset_for_test() {
+    let mut store = STORE.lock()
+    store.entries.clear()
+    store.loaded = true
+}
+
+// ===========================================================================
+// Tag normalization
+// ===========================================================================
+/// One spelling per tag: control characters become spaces, runs of whitespace
+/// collapse, the result is lowercased and trimmed.
+///
+/// Without this, "Beach Day" and "beach  day" are two tags that look like one,
+/// and the filter misses photos for a reason nobody can see.
+pub fn normalize_tag(raw: &str) -> Option<String> {
+    let mut spaced = String::new()
+    for ch in raw.chars() {
+        if ch.is_control() || ch == '\t' || ch == '\n' || ch == '\r' {
+            spaced.push(' ')
+        } else {
+            spaced.push(ch)
+        }
+    }
+    let mut collapsed = String::new()
+    let mut last_space = true
+    for ch in spaced.chars() {
+        if ch == ' ' {
+            if !last_space {
+                collapsed.push(' ')
+            }
+            last_space = true
+        } else {
+            collapsed.push(ch)
+            last_space = false
+        }
+    }
+    let trimmed = collapsed.trim().to_lowercase()
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_TAG_LENGTH {
+        return None
+    }
+    Some(trimmed)
+}
+
+/// Stars, 0–5. Out-of-range input clamps rather than failing: a rating is a
+/// hint, and refusing the whole request over it loses the tags too.
+pub fn clamp_rating(value: i64) -> i64 {
+    if value < 0 {
+        return 0
+    }
+    if value > 5 {
+        return 5
+    }
+    value
+}
+
+/// A display rotation snapped to a quarter turn, in 0..360.
+pub fn normalize_rotation(value: i64) -> i64 {
+    let mut turns = value % 360
+    if turns < 0 {
+        turns += 360
+    }
+    turns / 90 * 90
+}
+
+/// Applies one `set` to a record, answering the result and how many tags were
+/// dropped for lack of room.
+///
+/// Removals run before additions, so a request that both removes and adds the
+/// same tag ends with it present — which is the only order that makes "replace
+/// the tag set" expressible.
+pub fn apply_edit(
+    existing: &PhotoTags,
+    add: &[String],
+    remove: &[String],
+    rating: Option<i64>,
+    rotation: Option<i64>,
+) -> (PhotoTags, usize) {
+    let mut tags: Vec<String> = Vec::new()
+    for tag in &existing.tags {
+        let mut already = false
+        for kept in &tags {
+            if kept == tag {
+                already = true
+            }
+        }
+        if !already {
+            tags.push(tag.clone())
+        }
+    }
+    let mut kept: Vec<String> = Vec::new()
+    for tag in &tags {
+        let mut dropped = false
+        for gone in remove {
+            if gone == tag {
+                dropped = true
+            }
+        }
+        if !dropped {
+            kept.push(tag.clone())
+        }
+    }
+    let mut skipped = 0
+    for tag in add {
+        let mut present = false
+        for known in &kept {
+            if known == tag {
+                present = true
+            }
+        }
+        if present {
+            continue
+        }
+        if kept.len() >= MAX_TAGS_PER_FILE {
+            skipped += 1
+            continue
+        }
+        kept.push(tag.clone())
+    }
+    kept.sort_by(fn(a, b) { a.cmp(b) })
+    let mut result = PhotoTags {
+        tags: kept,
+        rating: existing.rating,
+        rotation: existing.rotation,
+    }
+    if let Some(found) = rating {
+        result.rating = clamp_rating(found)
+    }
+    if let Some(found) = rotation {
+        result.rotation = normalize_rotation(found)
+    }
+    (result, skipped)
+}
+
+// ===========================================================================
+// The tag endpoints
+// ===========================================================================
+/// `POST /_fileapi/phototags` — the reading half.
+pub fn phototags(context: &Context, request: &mut Request) -> Response {
+    dispatch(context, request, false)
+}
+
+/// `POST /_fileapi/settags` — the writing half.
+pub fn settags(context: &Context, request: &mut Request) -> Response {
+    dispatch(context, request, true)
+}
+
+/// The request body, parsed once for both routes.
+///
+/// A present-but-wrong rating or rotation is refused rather than ignored:
+/// silently leaving the stars alone after a `rating: "five"` is a request that
+/// half succeeded.
+#[derive(Deserialize)]
+#[json(lenient)]
+struct TagRequest {
+    action: String
+    #[json(with = "text_items")]
+    files: Vec<String>
+    #[json(with = "text_items")]
+    addtags: Vec<String>
+    #[json(with = "text_items")]
+    removetags: Vec<String>
+    #[json(with = "number", error = "`rating` is not a number")]
+    rating: Option<i64>
+    #[json(with = "number", error = "`rotation` is not a number")]
+    rotation: Option<i64>
+    folder: String
+    topath: String
+}
+
+/// An integer, `null` included in what is refused.
+mod number {
+    use std::json
+
+    pub fn to_json(value: &Option<i64>) -> json::Value {
+        value.to_json()
+    }
+
+    pub fn from_json(value: &json::Value) -> Result<Option<i64>, json::JsonError> {
+        match value.as_i64() {
+            Some(found) => Ok(Some(found))
+            None => Err(json::JsonError::of("not a number"))
+        }
+    }
+}
+
+fn parse_tag_request(value: &json::Value) -> Result<TagRequest, String> {
+    let Some(members) = value.as_object() else {
+        return Err("expected a map")
+    }
+    for (key, _value) in members.iter() {
+        let known = key == "action" || key == "files" || key == "addtags" || key == "removetags" ||
+            key == "rating" ||
+            key == "rotation" ||
+            key == "folder" ||
+            key == "topath" ||
+            key == "csrf_token"
+        if !known {
+            return Err(format("unknown field `{key}`"))
+        }
+    }
+    json::from_value(value).map_err(fn(why) { why.message().to_string() })
+}
+
+fn dispatch(context: &Context, request: &mut Request, writing: bool) -> Response {
+    let body = request.read_json_default()?
+    let parsed = match parse_tag_request(&body) {
+        Ok(found) => found
+        Err(message) => {
+            return Response::error("invalid-request", &format("Invalid request: {message}"))
+        }
+    }
+    let is_write_action = parsed.action == "set" || parsed.action == "retag"
+    if is_write_action && !writing {
+        // Said out loud rather than served: the read route is CSRF-exempt, and
+        // an exempt route that also writes is how a cross-site form assigns
+        // tags.
+        return Response::error("invalid-request", "Tag changes go to /_fileapi/settags")
+    }
+    if !is_write_action && writing {
+        // The write route requires a token the read one does not; answering a
+        // read here would make the stricter route the way to read tags.
+        return Response::error("invalid-request", "Reads go to /_fileapi/phototags")
+    }
+    let allowed = if writing {
+        page::can_write(request)
+    } else {
+        page::may_read(context, request)
+    }
+    if !allowed {
+        return Response::error("permission-denied", "Please log in first")
+    }
+    let serverroot = page::served_root(context, request)
+    let globalroot = resolve::display_root(&context.serverroot())
+    let audience = request.principal.audience()
+    if parsed.action == "get" || parsed.action == "set" {
+        let mut targets: Vec<(String, String)> = Vec::new()
+        for named in &parsed.files {
+            let Ok(decoded) = percent::decode(named) else {
+                continue
+            }
+            if let Some(path) = resolve::strict(&serverroot, &decoded, audience) {
+                targets.push((named.clone(), path))
+            }
+        }
+        if parsed.action == "get" {
+            let mut photos = json::Object::new()
+            let mut at = 0
+            while at < targets.len() {
+                if let Some(record) = read_record(&globalroot, &targets[at].1) {
+                    photos.insert(targets[at].0.clone(), record)
+                }
+                at += 1
+            }
+            let answer = json!({"photos": photos})
+            return Response::json(200, &answer)
+        }
+        return apply_set(context, request, &parsed, &targets, &globalroot)
+    }
+    if parsed.action == "folder" {
+        return folder_tags(&parsed, &serverroot, &globalroot, audience)
+    }
+    if parsed.action == "alltags" {
+        return all_tags(&parsed, &serverroot, &globalroot, audience)
+    }
+    if parsed.action == "retag" {
+        return retag(&parsed, &serverroot, &globalroot, audience)
+    }
+    Response::error(
+        "invalid-request",
+        &format(
+            "Unknown tag action \"{}\". Expected get, set, folder, alltags or retag.",
+            parsed.action,
+        ),
+    )
+}
+
+/// `set`: apply the edit to every named file.
+fn apply_set(
+    context: &Context,
+    request: &Request,
+    parsed: &TagRequest,
+    targets: &[(String, String)],
+    globalroot: &str,
+) -> Response {
+    let mut add: Vec<String> = Vec::new()
+    for raw in &parsed.addtags {
+        if let Some(found) = normalize_tag(raw) {
+            let mut present = false
+            for known in &add {
+                if known.as_str() == found.as_str() {
+                    present = true
+                }
+            }
+            if !present {
+                add.push(found)
+            }
+        }
+    }
+    let mut remove: Vec<String> = Vec::new()
+    for raw in &parsed.removetags {
+        if let Some(found) = normalize_tag(raw) {
+            remove.push(found)
+        }
+    }
+    let mut updated = json::Object::new()
+    let mut skippedtags = 0
+    let mut refused = 0
+    let mut touched: Vec<String> = Vec::new()
+    let mut at = 0
+    while at < targets.len() {
+        let path = targets[at].1.clone()
+        let named = targets[at].0.clone()
+        let existing = match read_record(globalroot, &path) {
+            Some(found) => PhotoTags::read(&found)
+            None => PhotoTags::empty()
+        }
+        let (result, skipped) = apply_edit(
+            &existing,
+            &add,
+            &remove,
+            parsed.rating.clone(),
+            parsed.rotation.clone(),
+        )
+        skippedtags += skipped
+        let full = record_count() >= MAX_TAGGED_FILES
+        let exists = match read_record(globalroot, &path) {
+            Some(_) => true
+            None => false
+        }
+        if full && !exists && !result.is_empty() {
+            refused += 1
+            continue
+        }
+        write_record(globalroot, &path, &result)
+        touched.push(path.clone())
+        updated.insert(named.clone(), result.to_json())
+        at += 1
+    }
+    flush(true)
+    if !touched.is_empty() {
+        scope::audit(&request.principal, "tagged", &touched)
+    }
+    let _ = context
+    if refused > 0 {
+        return Response::error(
+            "too-large",
+            &format(
+                "The tag store is full ({MAX_TAGGED_FILES} files) — {refused} file(s) were not tagged.",
+            ),
+        )
+    }
+    let answer = json!({"photos": updated, "skippedtags": i64::saturating_from(skippedtags)})
+    Response::json(200, &answer)
+}
+
+/// `folder`: every record for the direct children of one folder.
+fn folder_tags(
+    parsed: &TagRequest,
+    serverroot: &str,
+    globalroot: &str,
+    audience: Audience,
+) -> Response {
+    let Ok(decoded) = percent::decode(&parsed.folder) else {
+        return Response::error("invalid-request", "Invalid folder path encoding")
+    }
+    let Some(folder) = resolve::strict(serverroot, &decoded, audience) else {
+        return Response::error("not-found", "Could not find that folder")
+    }
+    let Some(key) = tag_key(globalroot, &folder) else {
+        let answer = json!({"photos": json!({})})
+        return Response::json(200, &answer)
+    }
+    // A trailing separator, so `/photos` does not also match `/photos-old`.
+    let prefix = if key == "/" {
+        "/".to_string()
+    } else {
+        format("{key}/")
+    }
+    let mut photos = json::Object::new()
+    let mut missing: Vec<String> = Vec::new()
+    let records = records_under(&prefix)
+    let mut at = 0
+    while at < records.len() {
+        let entrykey = records[at].0.clone()
+        let record = records[at].1.clone()
+        let name = &entrykey[prefix.len()..]
+        // Direct children only.
+        if name.contains('/') {
+            continue
+        }
+        if names::is_soft_deleted(name) {
+            continue
+        }
+        if !fs::exists(&resolve::join(&folder, name)) {
+            missing.push(entrykey.clone())
+            continue
+        }
+        photos.insert(name.to_string(), record)
+        at += 1
+    }
+    forget_keys(&missing)
+    let answer = json!({"photos": photos})
+    Response::json(200, &answer)
+}
+
+/// `alltags`: every tag in use under a folder, with counts.
+fn all_tags(
+    parsed: &TagRequest,
+    serverroot: &str,
+    globalroot: &str,
+    audience: Audience,
+) -> Response {
+    let decoded = percent::decode(&parsed.folder).unwrap_or("/")
+    // An unresolvable folder answers nothing: falling back to `/` would list
+    // every account's tags to a scoped caller.
+    let Some(folder) = resolve::strict(serverroot, &decoded, audience) else {
+        let answer = json!({"tags": json!({})})
+        return Response::json(200, &answer)
+    }
+    let Some(key) = tag_key(globalroot, &folder) else {
+        let answer = json!({"tags": json!({})})
+        return Response::json(200, &answer)
+    }
+    let prefix = if key == "/" {
+        "/".to_string()
+    } else {
+        format("{key}/")
+    }
+    let mut counts: Vec<(String, i64)> = Vec::new()
+    let records = records_under(&prefix)
+    let mut at = 0
+    while at < records.len() {
+        let key = records[at].0.clone()
+        let record = records[at].1.clone()
+        if key.contains(".deleted") || key.contains(".shiba-part") {
+            at += 1
+            continue
+        }
+        for tag in strings_of(&record, "tags") {
+            let mut seen = false
+            for index in 0..counts.len() {
+                if counts[index].0.as_str() == tag.as_str() {
+                    counts[index].1 += 1
+                    seen = true
+                    break
+                }
+            }
+            if !seen {
+                counts.push((tag, 1))
+            }
+        }
+    }
+    counts.sort_by(fn(a, b) { a.0.cmp(&b.0) })
+    let mut tags = json::Object::new()
+    for count in &counts {
+        tags.insert(count.0.clone(), count.1.to_json())
+    }
+    let answer = json!({"tags": tags})
+    Response::json(200, &answer)
+}
+
+/// `retag`: move one record to a new path, after a client-side rename.
+fn retag(parsed: &TagRequest, serverroot: &str, globalroot: &str, audience: Audience) -> Response {
+    if parsed.files.len() != 1 {
+        return Response::error("invalid-request", "retag needs exactly one source path in files")
+    }
+    let Ok(source) = percent::decode(&parsed.files[0]) else {
+        return Response::error("invalid-request", "Invalid source path encoding")
+    }
+    // After a real rename the source no longer exists, so it resolves as a new
+    // path rather than through the read resolver.
+    let from = resolve::new_for_write(serverroot, &source, audience)?
+    let Ok(decoded) = percent::decode(&parsed.topath) else {
+        return Response::error("invalid-request", "Invalid destination path encoding")
+    }
+    let Some(to) = resolve::strict(serverroot, &decoded, audience) else {
+        return Response::error("not-found", "Could not find the destination")
+    }
+    let Some(fromkey) = tag_key(globalroot, &from) else {
+        return Response::error("invalid-path", "Both paths must be under the server root")
+    }
+    let Some(tokey) = tag_key(globalroot, &to) else {
+        return Response::error("invalid-path", "Both paths must be under the server root")
+    }
+    let moved = {
+        let mut store = STORE.lock()
+        ensure_loaded(&mut store)
+        let found = match find(&store, &fromkey) {
+            Some(at) => Some(store.entries.remove(at))
+            None => None
+        }
+        match found {
+            Some(entry) => {
+                store.entries.push(
+                    Entry {
+                        key: tokey,
+                        record: entry.record,
+                    },
+                )
+                true
+            }
+            None => false
+        }
+    }
+    if moved {
+        mark_dirty()
+        flush(true)
+    }
+    let answer = json!({"moved": 1})
+    Response::json(200, &answer)
+}
+
+// ===========================================================================
+// Small JSON helpers
+// ===========================================================================
+fn text_of(value: &json::Value, key: &str) -> String {
+    match value.get(key) {
+        Some(found) => {
+            match found.as_str() {
+                Some(text) => text.to_string()
+                None => String::new()
+            }
+        }
+        None => String::new()
+    }
+}
+
+fn strings_of(value: &json::Value, key: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    if let Some(found) = value.get(key) {
+        if let Some(items) = found.as_array() {
+            for item in items {
+                if let Some(text) = item.as_str() {
+                    out.push(text.to_string())
+                }
+            }
+        }
+    }
+    out
+}
+
+// ===========================================================================
+// Tests
+// ===========================================================================
+fn scratch(tag: &str) -> String {
+    let base = format("{}", std::fs::TempDir::with_prefix(&format("sfs-{tag}-")).unwrap().keep())
+    resolve::display_root(&base)
+}
+
+fn tagged(tags: &[&str], rating: i64) -> PhotoTags {
+    let mut out: Vec<String> = Vec::new()
+    for tag in tags {
+        out.push(String::from(*tag))
+    }
+    PhotoTags {
+        tags: out,
+        rating,
+        rotation: 0,
+    }
+}
+
+#[test]
+fn a_tag_has_one_spelling() {
+    assert(normalize_tag("Beach Day") == Some("beach day".to_string()), "case")
+    assert(normalize_tag("  BEACH   day ") == Some("beach day".to_string()), "spacing")
+    assert(normalize_tag("beach\tday") == Some("beach day".to_string()), "a tab is a space")
+    assert(normalize_tag("beach\nday") == Some("beach day".to_string()), "a newline is a space")
+}
+
+#[test]
+fn an_empty_or_oversized_tag_is_refused() {
+    assert(normalize_tag("").is_none(), "empty")
+    assert(normalize_tag("   ").is_none(), "blank")
+    assert(normalize_tag("\n\t").is_none(), "control only")
+    let mut long = String::new()
+    for index in 0..MAX_TAG_LENGTH + 1 {
+        long.push('x')
+    }
+    assert(normalize_tag(&long).is_none(), "too long")
+}
+
+#[test]
+fn a_rating_clamps_and_a_rotation_snaps() {
+    assert(clamp_rating(-3) == 0, "below zero")
+    assert(clamp_rating(4) == 4, "in range")
+    assert(clamp_rating(99) == 5, "above five")
+    assert(normalize_rotation(0) == 0, "none")
+    assert(normalize_rotation(360) == 0, "a full turn is none")
+    assert(normalize_rotation(-90) == 270, "a left turn wraps")
+    assert(normalize_rotation(91) == 90, "off-grid snaps down")
+}
+
+#[test]
+fn an_edit_leaves_the_other_fields_alone() {
+    let existing = tagged(&["beach"], 4)
+    let (after_tag, skipped) = apply_edit(&existing, &["dog"], &[], None, None)
+    assert(skipped == 0, "nothing dropped")
+    assert(after_tag.rating == 4, "the stars survive a tag")
+    assert(after_tag.tags.len() == 2, "both tags")
+    let (after_rating, _) = apply_edit(&existing, &[], &[], Some(2), None)
+    assert(after_rating.rating == 2, "the new rating")
+    assert(after_rating.tags.len() == 1, "the tags survive a rating")
+}
+
+#[test]
+fn a_removed_tag_that_is_also_added_survives() {
+    let existing = tagged(&["beach"], 0)
+    let (result, _) = apply_edit(&existing, &["beach"], &["beach"], None, None)
+    assert(result.tags.len() == 1, "removals run first")
+}
+
+#[test]
+fn a_record_that_clears_is_empty_and_a_record_round_trips() {
+    let cleared = PhotoTags::empty()
+    assert(cleared.is_empty(), "nothing to store")
+    let record = tagged(&["beach", "dog"], 3)
+    let back = PhotoTags::read(&record.to_json())
+    assert(back.tags.len() == 2, "both tags")
+    assert(back.rating == 3, "the rating")
+    assert(back.rotation == 0, "no rotation")
+}
+
+#[test]
+fn the_store_keeps_a_record_and_deletes_an_empty_one() {
+    reset_for_test()
+    let root = scratch("tags-store")
+    let path = format("{root}/a.jpg")
+    assert(fs::write_file(&path, b"x", 420).is_ok(), "a file")
+    assert(write_record(&root, &path, &tagged(&["beach"], 2)), "stored")
+    assert(record_count() == 1, "one record")
+    match read_record(&root, &path) {
+        Some(found) => {
+            assert(PhotoTags::read(&found).rating == 2, "the rating came back")
+        }
+        None => assert(false, "the record is there")
+    }
+    assert(write_record(&root, &path, &PhotoTags::empty()), "cleared")
+    assert(record_count() == 0, "an empty record is a deletion")
+    assert(read_record(&root, &path).is_none(), "gone")
+}
+
+#[test]
+fn a_path_outside_the_root_has_no_tag_key() {
+    reset_for_test()
+    let root = scratch("tags-outside")
+    assert(!write_record(&root, "/etc/hostname", &tagged(&["x"], 1)), "nothing to key it by")
+    assert(record_count() == 0, "the store stayed empty")
+}
+
+#[test]
+fn a_body_names_its_action_and_its_files() {
+    assert(parse_tag_request(&json::Value::int(1)).is_err(), "a scalar is not a request")
+    let object = json!({"action": "get", "files": ["/a.jpg"], "rating": 3})
+    let Ok(parsed) = parse_tag_request(&object) else {
+        assert(false, "a well-formed request parses")
+        return
+    }
+    assert(parsed.action == "get", "the action")
+    assert(parsed.files.len() == 1, "one file")
+    assert(parsed.rating == Some(3), "the rating")
+}
+
+#[test]
+fn a_rating_that_is_not_a_number_is_refused() {
+    let object = json!({"action": "set", "rating": "five"})
+    assert(
+        parse_tag_request(&object).is_err(),
+        "a request that half applies is worse than a refusal",
+    )
+}
+
+#[test]
+fn photo_meta_swaps_a_quarter_turned_photo() {
+    // A 4x2 image whose EXIF says orientation 6 (90° clockwise) is shown 2x4.
+    let root = scratch("photos-meta")
+    let mut png: Vec<u8> = Vec::new()
+    png.extend_from_slice(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    png.extend_from_slice(&[0, 0, 0, 13])
+    png.extend_from_slice(b"IHDR")
+    png.extend_from_slice(&[0, 0, 0, 4])
+    png.extend_from_slice(&[0, 0, 0, 2])
+    png.extend_from_slice(&[8, 2, 0, 0, 0])
+    let path = format("{root}/a.png")
+    assert(fs::write_file(&path, &png, 420).is_ok(), "a png")
+    let meta = read_photo_meta(&path)
+    assert(meta.width == 4, "stored width")
+    assert(meta.height == 2, "stored height")
+    assert(meta.taken.is_none(), "no exif, no date")
+}
+
+#[test]
+fn a_mistyped_tag_record_reads_as_empty() {
+    let odd = PhotoTags::read(&json!({"tags": ["a", 1, null, "b"], "rating": "5", "rotation": -90}))
+    assert(odd.tags.len() == 2 && odd.tags[1] == "b", "non-strings dropped")
+    assert(odd.rating == 0 && odd.rotation == -90, "mistyped and negative")
+    let other = PhotoTags::read(&json!({"tags": "a", "rating": 2.0, "rotation": null}))
+    assert(other.tags.len() == 0 && other.rating == 0 && other.rotation == 0, "non-array, a float")
+    let none = PhotoTags::read(&json!([1, 2]))
+    assert(none.tags.len() == 0 && none.rating == 0 && none.rotation == 0, "not an object")
+    assert(PhotoTags::read(&json!({})).is_empty(), "missing")
+}
+
+#[test]
+fn each_tag_request_key_is_read_or_refused() {
+    let cases: [(&str, &str); 10] = [
+        ("{}", "||||-|-||"),
+        (
+            "{\"action\":5,\"files\":[\"a\",1,\"b\"],\"addtags\":\"x\",\"removetags\":[null],\"folder\":[],\"topath\":null}",
+            "|a,b|||-|-||",
+        ),
+        (
+            "{\"action\":\"set\",\"addtags\":[\"x\"],\"rating\":-1,\"rotation\":90,\"folder\":\"/f\",\"topath\":\"/t\"}",
+            "set||x||-1|90|/f|/t",
+        ),
+        ("{\"rating\":null}", "`rating` is not a number"),
+        ("{\"rating\":\"5\",\"rotation\":\"x\"}", "`rating` is not a number"),
+        ("{\"rotation\":1.5}", "`rotation` is not a number"),
+        ("{\"rotation\":90.0}", "`rotation` is not a number"),
+        ("{\"rotation\":null,\"rating\":2}", "`rotation` is not a number"),
+        ("{\"bogus\":1}", "unknown field `bogus`"),
+        ("[]", "expected a map"),
+    ]
+    for case in &cases {
+        let body = json::from_str::<json::Value>(case.0).unwrap()
+        let got = match parse_tag_request(&body) {
+            Ok(found) => {
+                let rating = match found.rating {
+                    Some(n) => format("{n}")
+                    None => "-"
+                }
+                let rotation = match found.rotation {
+                    Some(n) => format("{n}")
+                    None => "-"
+                }
+                format(
+                    "{}|{}|{}|{}|{rating}|{rotation}|{}|{}",
+                    found.action,
+                    found.files.join(","),
+                    found.addtags.join(","),
+                    found.removetags.join(","),
+                    found.folder,
+                    found.topath,
+                )
+            }
+            Err(why) => why
+        }
+        assert_eq(got.as_str(), case.1)
+    }
+}
+
+#[test]
+fn a_tag_record_leaves_out_what_is_empty() {
+    let cases: [(Vec<String>, i64, i64, &str); 7] = [
+        (Vec::new(), 0, 0, "{}"),
+        (vec!["a".to_string(), "b\"c".to_string()], 0, 0, "{\"tags\":[\"a\",\"b\\\"c\"]}"),
+        (Vec::new(), 5, 0, "{\"rating\":5}"),
+        (Vec::new(), 0, -90, "{\"rotation\":-90}"),
+        (Vec::new(), 0, 270, "{\"rotation\":270}"),
+        (vec!["".to_string()], 3, 90, "{\"tags\":[\"\"],\"rating\":3,\"rotation\":90}"),
+        (Vec::new(), -1, 9223372036854775807, "{\"rating\":-1,\"rotation\":9223372036854775807}"),
+    ]
+    for case in &cases {
+        let record = PhotoTags {
+            tags: case.0.clone(),
+            rating: case.1,
+            rotation: case.2,
+        }
+        assert_eq(json::to_string(&record.to_json()).as_str(), case.3)
+    }
+}

@@ -1,0 +1,407 @@
+//! The configuration layer's own tests: resolution, atomic writes, the
+//! envelope, the flag and key tables, and the CLI's judgement of an argument.
+use std::env
+use std::fs
+use std::fs::Permissions
+use std::json
+use std::sync::Mutex
+
+use pkg::cli
+use pkg::config::flags
+use pkg::config::keys
+use pkg::config::load
+use pkg::config::logging
+use pkg::config::paths
+use pkg::config::persist
+use pkg::sys::rand
+use pkg::sys::time
+
+/// Serialises the tests that reassign the process-global config directory.
+static DIR_LOCK: Mutex<()> = Mutex::new(())
+
+/// A fresh directory under the system temp dir.
+fn scratch() -> String {
+    format("{}", std::fs::TempDir::with_prefix("sfs-test-").unwrap().keep())
+}
+
+fn write(path: &str, text: &str) {
+    if let Err(why) = fs::write(path, text) {
+        assert(false, &format("could not write {path}: {}", why.message()))
+    }
+}
+
+#[test]
+fn an_explicit_directory_is_taken_as_it_is() {
+    let dir = scratch()
+    let resolved = paths::resolve_from(
+        &paths::Sources {
+            explicit: Some(dir.clone()),
+            cwd: "/nonexistent-cwd",
+            exe_dir: None,
+            xdg: None,
+            doctor: false,
+        },
+    )
+    assert(resolved.dir == dir, "the explicit directory wins")
+    assert(resolved.mainname == paths::MAIN_CONFIG_FILE, "the default file name is kept")
+    assert(resolved.origin == paths::Origin::Explicit, "the origin is explicit")
+}
+
+#[test]
+fn a_config_file_path_splits_into_dir_and_name() {
+    let dir = scratch()
+    let path = paths::join(&dir, "myconf.cfg")
+    let (found_dir, name) = paths::split_explicit(&path)
+    assert(found_dir == dir, "the parent is the directory")
+    match name {
+        Some(found) => assert(found == "myconf.cfg", "the file name is kept")
+        None => assert(false, "a renamed config file is recorded")
+    }
+}
+
+#[test]
+fn the_default_config_name_is_not_an_override() {
+    let dir = scratch()
+    let path = paths::join(&dir, paths::MAIN_CONFIG_FILE)
+    let (_found_dir, name) = paths::split_explicit(&path)
+    assert(name.is_none(), "the default name is not recorded as an override")
+}
+
+#[test]
+fn a_path_without_an_extension_is_a_directory() {
+    let dir = scratch()
+    let path = paths::join(&dir, "state")
+    let (found_dir, name) = paths::split_explicit(&path)
+    assert(found_dir == path, "an extensionless path is the directory itself")
+    assert(name.is_none(), "and names no file")
+}
+
+#[test]
+fn the_working_directory_wins_when_it_has_a_config() {
+    let dir = scratch()
+    write(&paths::join(&dir, paths::MAIN_CONFIG_FILE), "{}")
+    let resolved = paths::resolve_from(
+        &paths::Sources {
+            explicit: None,
+            cwd: dir.clone(),
+            exe_dir: Some("/nonexistent-exe"),
+            xdg: Some("/nonexistent-xdg"),
+            doctor: false,
+        },
+    )
+    assert(resolved.dir == dir, "an existing config pins the directory")
+    assert(
+        resolved.origin == paths::Origin::WorkingDirectory,
+        "the origin is the working directory",
+    )
+}
+
+#[test]
+fn a_first_run_stays_in_the_working_directory() {
+    let dir = scratch()
+    let resolved = paths::resolve_from(
+        &paths::Sources {
+            explicit: None,
+            cwd: dir.clone(),
+            exe_dir: Some("/nonexistent-exe"),
+            xdg: Some("/nonexistent-xdg"),
+            doctor: false,
+        },
+    )
+    assert(resolved.dir == dir, "a first run creates its state where it was started")
+    assert(resolved.origin == paths::Origin::FirstRun, "the origin is a first run")
+}
+
+#[test]
+fn the_executable_directory_is_a_candidate() {
+    let exe = scratch()
+    let cwd = scratch()
+    write(&paths::join(&exe, paths::MAIN_CONFIG_FILE), "{}")
+    let resolved = paths::resolve_from(
+        &paths::Sources {
+            explicit: None,
+            cwd,
+            exe_dir: Some(exe.clone()),
+            xdg: None,
+            doctor: false,
+        },
+    )
+    assert(resolved.dir == exe, "the portable layout is found")
+    assert(resolved.origin == paths::Origin::ExecutableDirectory, "the origin is the executable")
+}
+
+#[test]
+fn a_state_file_is_written_owner_only() {
+    let dir = scratch()
+    let path = paths::join(&dir, "state.cfg")
+    if let Err(why) = paths::write_atomic(&path, b"{\"v\":1}") {
+        assert(false, &format("write failed: {}", why.message()))
+    }
+    let Ok(meta) = fs::metadata(path.as_str()) else {
+        assert(false, "the state file exists")
+        return
+    }
+    assert((meta.permissions().mode() & 0o777) == 0o600, "state files are 0600")
+    let text = fs::read_to_string(path.as_str()).unwrap_or_default()
+    assert(text == "{\"v\":1}", "the contents are the contents")
+}
+
+#[test]
+fn the_tightening_pass_repairs_a_readable_state_file() {
+    let dir = scratch()
+    let path = paths::join(&dir, paths::MAIN_CONFIG_FILE)
+    write(&path, "{}")
+    match fs::set_permissions(path.as_str(), Permissions::from_mode(0o644)) {
+        Ok(_) => {}
+        Err(_) => {}
+    }
+    paths::tighten_state_files_in(&dir)
+    let Ok(meta) = fs::metadata(path.as_str()) else {
+        assert(false, "the file still exists")
+        return
+    }
+    assert((meta.permissions().mode() & 0o777) == 0o600, "a world-readable state file is tightened")
+}
+
+#[test]
+fn a_stale_staging_file_is_swept_and_a_fresh_one_is_kept() {
+    let dir = scratch()
+    let stale = format("{}.tmp.1.1", paths::join(&dir, paths::MAIN_CONFIG_FILE))
+    write(&stale, "old")
+    if let Ok(file) = fs::File::open(stale.as_str()) {
+        match file.set_modified(time::from_unix(time::now_unix() - 600)) {
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    let fresh = format("{}.tmp.2.2", paths::join(&dir, paths::MAIN_CONFIG_FILE))
+    write(&fresh, "new")
+    paths::sweep_stale_staging(&dir)
+    assert(!fs::exists(stale.as_str()), "a staging file a crash left is removed")
+    assert(fs::exists(fresh.as_str()), "a staging file a live writer owns is kept")
+}
+
+#[test]
+fn the_envelope_round_trips() {
+    let object = json!({"path": "/a b"})
+    let value = object
+    let encoded = persist::encode(&value, false)
+    assert(encoded.contains("\"v\":1"), "the version is stamped")
+    let Ok(decoded) = json::parse(&encoded) else {
+        assert(false, "the envelope parses")
+        return
+    }
+    match decoded.get("data") {
+        Some(data) => assert(data.get_str("path") == Some("/a b"), "the data survives")
+        None => assert(false, "the envelope has data")
+    }
+}
+
+#[test]
+fn a_legacy_bare_value_is_read() {
+    let dir = scratch()
+    let path = paths::join(&dir, "legacy.cfg")
+    write(&path, "{\"favorites\":[\"/x\"]}")
+    let value = persist::load_value("test", &path)
+    match value.get_array("favorites") {
+        Some(items) => assert(items.len() == 1, "the bare value is the store")
+        None => assert(false, "the legacy document loads")
+    }
+}
+
+#[test]
+fn a_corrupt_state_file_is_moved_aside() {
+    let dir = scratch()
+    let path = paths::join(&dir, "broken.cfg")
+    write(&path, "{not json")
+    let value = persist::load_value("test", &path)
+    assert(value.is_object(), "a corrupt file starts empty")
+    assert(!fs::exists(path.as_str()), "the corrupt file is moved aside")
+    let mut quarantined = 0
+    let Ok(entries) = fs::read_dir(dir.as_str()) else {
+        return
+    }
+    for entry in entries {
+        if let Ok(found) = entry {
+            if found.file_name().to_string_lossy().to_string().starts_with("broken.cfg.corrupt-") {
+                quarantined += 1
+            }
+        }
+    }
+    assert(quarantined == 1, "exactly one quarantined copy")
+}
+
+#[test]
+fn a_newer_envelope_is_not_downgraded() {
+    let dir = scratch()
+    let path = paths::join(&dir, "newer.cfg")
+    write(&path, "{\"v\":9,\"data\":{\"x\":1}}")
+    let value = persist::load_value("test", &path)
+    assert(value.is_object() && value.get("x").is_none(), "a newer file starts empty")
+    assert(!fs::exists(path.as_str()), "and is moved aside")
+}
+
+#[test]
+fn every_flag_bit_is_distinct() {
+    for (index, &flag) in flags::FLAGS.iter().enumerate() {
+        for other in index + 1..flags::FLAGS.len() {
+            assert(flag.1 != flags::FLAGS[other].1, "two flags share a bit")
+        }
+    }
+}
+
+#[test]
+fn the_flag_aggregate_reads_every_truthy_spelling() {
+    let object = json!({
+        "disabledelete": true,
+        "disablemove": 1,
+        "disablecopy": "true",
+        "disablerename": false,
+    })
+    let document = object
+    let bits = flags::aggregate(&document)
+    assert(flags::is_on(bits, flags::DISABLE_DELETE), "true turns a flag on")
+    assert(flags::is_on(bits, flags::DISABLE_MOVE), "a non-zero number turns a flag on")
+    assert(flags::is_on(bits, flags::DISABLE_COPY), "the string true turns a flag on")
+    assert(!flags::is_on(bits, flags::DISABLE_RENAME), "false leaves a flag off")
+}
+
+#[test]
+fn a_flag_name_finds_its_bit() {
+    match flags::bit_of("noopen") {
+        Some(bit) => assert(bit == flags::DISABLE_AUTO_OPEN, "noopen is the auto-open bit")
+        None => assert(false, "noopen is a flag")
+    }
+    assert(flags::bit_of("notaflag").is_none(), "an unknown name has no bit")
+}
+
+#[test]
+fn the_key_table_knows_its_keys() {
+    match keys::kind_of("port") {
+        Some(kind) => {
+            assert(
+                match kind {
+                    keys::Kind::Number => true
+                    _ => false
+                },
+                "port is a number",
+            )
+        }
+        None => assert(false, "port is a key")
+    }
+    assert(keys::kind_of("bogus").is_none(), "an unknown key is unknown")
+}
+
+#[test]
+fn a_list_argument_is_comma_separated() {
+    match keys::parse_cli_value(keys::Kind::List, "rsync, ssh ,,scp") {
+        Some(value) => {
+            match value.as_array() {
+                Some(items) => {
+                    assert(items.len() == 3, "empty parts are dropped")
+                    assert(items[1].as_str() == Some("ssh"), "parts are trimmed")
+                }
+                None => assert(false, "a list parses to an array")
+            }
+        }
+        None => assert(false, "a list value parses")
+    }
+}
+
+#[test]
+fn a_typo_is_a_short_edit_distance_away() {
+    assert(cli::edit_distance("disbaledelete", "disabledelete") == 2, "a transposition costs two")
+}
+
+#[test]
+fn a_typo_suggests_the_real_flag() {
+    match cli::suggest("disbaledelete") {
+        Some(found) => assert(found == "disabledelete", "the suggestion is the real flag")
+        None => assert(false, "a near miss gets a suggestion")
+    }
+    assert(cli::suggest("xyzzy").is_none(), "a wild miss suggests nothing")
+}
+
+#[test]
+fn the_known_argument_shapes_are_accepted() {
+    assert(cli::is_known_server_argument("serverroot=/data"), "a known key")
+    assert(cli::is_known_server_argument("config=/etc/shiba"), "config is resolved early")
+    assert(cli::is_known_server_argument("enablewebdav"), "a known bare flag")
+    assert(!cli::is_known_server_argument("bogus=1"), "an unknown key")
+    assert(!cli::is_known_server_argument("--bogus"), "an unknown switch")
+}
+
+#[test]
+fn the_help_text_names_the_product_and_the_usage() {
+    let text = cli::help_text()
+    assert(text.starts_with("ShibaFileServer "), "the product name leads")
+    assert(text.contains("USAGE:"), "the usage block is there")
+    assert(text.contains("setpassword <level>"), "the subcommands are listed")
+}
+
+#[test]
+fn the_command_line_outranks_the_file() {
+    let _guard = DIR_LOCK.lock()
+    let dir = scratch()
+    paths::assign(&dir)
+    write(&paths::main_config_path(), "{\"port\":1234,\"hostname\":\"from-file\"}")
+    let outcome = load::load(&Vec::from(&["port=4321".to_string()]))
+    assert(outcome.config.port == 4321, "the command line wins over the file")
+    assert(
+        outcome.config.hostname == "from-file",
+        "a key the command line omits keeps the file's value",
+    )
+}
+
+#[test]
+fn a_wrong_typed_key_refuses_to_start() {
+    let object = json!({"port": "not a port"})
+    let document = object
+    match load::wrong_typed_keys(&document) {
+        Some(why) => assert(why.contains("port"), "the offending key is named")
+        None => assert(false, "a wrong-typed key is refused")
+    }
+    let good = json!({"port": "8080"})
+    assert(load::wrong_typed_keys(&good).is_none(), "a numeric string is accepted")
+}
+
+#[test]
+fn a_password_file_is_read_and_only_its_line_ending_is_trimmed() {
+    let _guard = DIR_LOCK.lock()
+    let dir = scratch()
+    paths::assign(&dir)
+    let secret = paths::join(&dir, "secret.txt")
+    write(&secret, "  spaced  \n")
+    let outcome = load::load(&Vec::from(&[format("readpasswordfile={secret}")]))
+    assert(!outcome.config.readpassword.is_empty(), "the password was read")
+}
+
+#[test]
+fn the_session_key_is_generated_once_and_kept() {
+    let _guard = DIR_LOCK.lock()
+    let dir = scratch()
+    paths::assign(&dir)
+    let first = load::load(&Vec::new())
+    assert(first.config.sessionkey.len() >= 128, "a 64-byte key is 128 hex characters")
+    let second = load::load(&Vec::new())
+    assert(second.config.sessionkey == first.config.sessionkey, "the key is stable across loads")
+}
+
+#[test]
+fn the_log_rotates_at_its_threshold() {
+    let dir = scratch()
+    assert(logging::init_with_limit(&dir, 80), "the log opens")
+    for index in 0..12 {
+        logging::write_raw(&format("line {index} with some padding to fill the file"))
+    }
+    let live = paths::join(&dir, logging::LOG_FILENAME)
+    assert(fs::exists(live.as_str()), "the live log exists")
+    let rotated = format("{live}.1")
+    assert(fs::exists(rotated.as_str()), "the log rotated once it passed its limit")
+}
+
+#[test]
+fn a_control_character_cannot_forge_a_log_record() {
+    let escaped = logging::json_escape("a\nb\"c\\d")
+    assert(escaped == "a\\nb\\\"c\\\\d", "newlines, quotes and backslashes are escaped")
+}

@@ -1,0 +1,4 @@
+[
+  {"json": {"code": "bad-credentials", "errors": ["Wrong password"]}, "status": 401},
+  {"json": {"canadmin": false, "canmanage": false, "canread": true, "canshell": false, "canwrite": true}, "status": 200}
+]

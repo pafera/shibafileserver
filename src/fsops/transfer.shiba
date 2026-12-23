@@ -1,0 +1,165 @@
+//! Moving and copying an entry: the two filesystem operations every mutation
+//! and every undo is built from.
+//!
+//! One module rather than a copy beside each caller. `move`, `duplicate`, the
+//! conflict resolver and the undo log all need "relocate this file or subtree",
+//! and three copies of a recursive copy differed in the way that matters: one
+//! had the cross-volume fallback and two did not, so undoing a move that crossed
+//! a volume boundary failed where making the move had succeeded.
+use std::io
+
+use pkg::fsops::resolve
+use pkg::sys::fs
+
+/// Copies `from` to `to`, recursively, refusing to replace anything.
+///
+/// A symlink is recreated as a link, never read through. `fs::copy` follows it,
+/// so a link to `/etc/hosts` inside a copied folder became a regular file
+/// holding `/etc/hosts`' own contents — the copy quietly escaped the tree it was
+/// copying.
+pub fn copy_entry(from: &str, to: &str) -> Result<(), io::Error> {
+    let meta = fs::lstat(from)?
+    if meta.is_symlink() {
+        let target = fs::read_link(from)?
+        fs::symlink(target.as_str(), to)?
+        return Ok(())
+    }
+    if !meta.is_dir() {
+        let _ = fs::copy_file(from, to, true)?
+        return Ok(())
+    }
+    fs::mkdir(to, 0o755)?
+    let entries = fs::read_dir(from)?
+    for entry in &entries {
+        let Ok(name) = String::from_utf8(entry.name.clone()) else {
+            continue
+        }
+        let child_from = resolve::join(from, &name)
+        let child_to = resolve::join(to, &name)
+        copy_entry(&child_from, &child_to)?
+    }
+    Ok(())
+}
+
+/// Moves `from` to `to`, falling back to a copy plus a removal when the two are
+/// on different filesystems.
+///
+/// The atomic rename is tried first because it is atomic: a crash leaves the
+/// entry at one end or the other, never in both places. Only a real volume
+/// boundary falls back — see [`fs::is_cross_volume`] — because on any other
+/// failure the copy fails the same way, and the source must not be touched.
+///
+/// The removal is deliberately last: a copy that fails leaves the original where
+/// it was, so a failed move is a move that did not happen rather than one that
+/// lost the file.
+pub fn move_entry(from: &str, to: &str) -> Result<(), io::Error> {
+    let Err(why) = fs::rename(from, to) else {
+        return Ok(())
+    }
+    if !fs::is_cross_volume(&why) {
+        return Err(why)
+    }
+    copy_entry(from, to)?
+    // A partial copy must not be left behind for the caller to mistake for a
+    // finished one, and the source is still intact.
+    match remove_entry(from) {
+        Ok(_) => Ok(())
+        Err(why) => {
+            let _ = remove_entry(to)
+            Err(why)
+        }
+    }
+}
+
+/// Removes whatever is at `path`, file, link or subtree.
+pub fn remove_entry(path: &str) -> Result<(), io::Error> {
+    let meta = fs::lstat(path)?
+    if meta.is_dir() {
+        return fs::remove_tree(path)
+    }
+    fs::unlink(path)
+}
+
+#[test]
+fn a_move_within_one_filesystem_is_a_rename() {
+    let base = scratch("rename")
+    let from = resolve::join(&base, "a.txt")
+    let to = resolve::join(&base, "b.txt")
+    write(&from, "hello")
+    if let Err(why) = move_entry(&from, &to) {
+        assert(false, &why.message())
+    }
+    assert(!fs::exists(&from), "the source is gone")
+    assert(read(&to) == "hello", "the destination holds the bytes")
+}
+
+#[test]
+fn a_failed_move_leaves_the_source_alone() {
+    let base = scratch("failed")
+    let from = resolve::join(&base, "a.txt")
+    // A destination inside a directory that does not exist: the rename fails
+    // and it is not a volume boundary, so nothing is copied and nothing removed.
+    let to = resolve::join(&base, "missing/b.txt")
+    write(&from, "keep me")
+    assert(move_entry(&from, &to).is_err(), "the move fails")
+    assert(fs::exists(&from), "the source is still there")
+    assert(read(&from) == "keep me", "with its bytes")
+}
+
+#[test]
+fn a_copy_carries_a_whole_subtree() {
+    let base = scratch("subtree")
+    let from = resolve::join(&base, "dir")
+    let to = resolve::join(&base, "copy")
+    let _ = fs::mkdir(&from, 0o755)
+    write(&resolve::join(&from, "a.txt"), "one")
+    let inner = resolve::join(&from, "inner")
+    let _ = fs::mkdir(&inner, 0o755)
+    write(&resolve::join(&inner, "b.txt"), "two")
+    if let Err(why) = copy_entry(&from, &to) {
+        assert(false, &why.message())
+    }
+    assert(read(&resolve::join(&to, "a.txt")) == "one", "the top file came across")
+    assert(read(&resolve::join(&to, "inner/b.txt")) == "two", "and so did the nested one")
+    assert(fs::exists(&from), "the source subtree is untouched")
+}
+
+#[test]
+fn a_copy_recreates_a_symlink_instead_of_reading_through_it() {
+    let base = scratch("link")
+    let target = resolve::join(&base, "real.txt")
+    let link = resolve::join(&base, "link.txt")
+    let copied = resolve::join(&base, "copied.txt")
+    write(&target, "the real bytes")
+    if fs::symlink(&target, &link).is_err() {
+        // A platform that will not make the link cannot test this.
+        return
+    }
+    if let Err(why) = copy_entry(&link, &copied) {
+        assert(false, &why.message())
+    }
+    // Following the link would have produced a regular file holding the target's
+    // contents, quietly turning a pointer into a duplicate.
+    let meta = fs::lstat(&copied).unwrap()
+    assert(meta.is_symlink(), "the copy is a link, not a file")
+}
+
+/// A fresh directory under the system temp dir.
+fn scratch(tag: &str) -> String {
+    format("{}", std::fs::TempDir::with_prefix(&format("sfs-transfer-{tag}-")).unwrap().keep())
+}
+
+fn write(path: &str, text: &str) {
+    if let Err(why) = fs::write_file(path, text.as_bytes(), 0o644) {
+        assert(false, &why.message())
+    }
+}
+
+fn read(path: &str) -> String {
+    match fs::read_file(path) {
+        Ok(bytes) => {
+            String::from_utf8(bytes).unwrap_or_default()
+        }
+        Err(_) => String::new()
+    }
+}

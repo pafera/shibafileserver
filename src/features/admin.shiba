@@ -1,0 +1,1000 @@
+//! `GET /_fileapi/getconfig` and `POST /_fileapi/saveconfig`.
+//!
+//! The pair is one round trip: `getconfig` hands the browser the config file
+//! with every secret blanked, and `saveconfig` puts the blanked ones back **by
+//! account name** before writing.
+//!
+//! The restore-by-name rule is the load-bearing one. The editor is a form whose
+//! password boxes arrive empty, so "empty means keep what is on disk" is what
+//! stops a save from wiping every credential. Matching by position instead
+//! would hand every account the previous entry's hash the first time an
+//! operator added one at the top of the list.
+//!
+//! An explicit JSON `null` is the clear-it sentinel, distinct from both `""`
+//! (redacted, keep) and a missing key (not submitted, keep) — otherwise there
+//! is no way to express "no password" at all.
+use std::fs
+use std::json
+
+use pkg::auth::access
+use pkg::auth::scope::AccessLevel
+use pkg::auth::scope::Principal
+use pkg::config::flags
+use pkg::config::paths
+use pkg::crypto::argon2
+use pkg::features::health
+use pkg::features::page
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::index::contentindex
+use pkg::index::searchindex
+use pkg::util::log
+
+/// The four shared password fields at the top level of the config.
+const SHARED_PASSWORD_KEYS: [&str; 4] = [
+    "readpassword",
+    "writepassword",
+    "adminpassword",
+    "shellpassword",
+]
+
+/// The per-entry secrets `redact` blanks: `(array, secret field, field an entry
+/// is matched on across a save)`.
+///
+/// A webhook has no name; its URL is its identity. The secret signs deliveries,
+/// so it is as sensitive as a token.
+const ENTRY_SECRETS: [(&str, &str, &str); 3] = [
+    ("users", "password", "name"),
+    ("tokens", "token", "name"),
+    ("webhooks", "secret", "url"),
+]
+
+/// The top-level keys an ADMIN caller (not SHELL) may change; every other key
+/// is taken from disk.
+///
+/// Deliberately absent, each a path to SHELL or around it: `shellpassword` /
+/// `totpsecret` (the tier itself), `sessionkey` (mints any cookie), `flags` and
+/// every toggle (`enableshellcommand`), `allowed_commands`, `imageeditor` and
+/// any other argv a tool is spawned with, `nearbyservers` / `rsyncuser` /
+/// `rsyncport` (spliced into rsync's argv), `serverroot` / `thumbdir` (where the
+/// server reads and writes), `webhooks` (a URL receives every audit record),
+/// `trustedproxies` (a rate-limiter bypass), `cors_origin`, and the unvalidated
+/// strings (`thumbnailformat`, `hostname`).
+pub const ADMIN_EDITABLE_KEYS: [&str; 23] = [
+    "readpassword",
+    "writepassword",
+    "adminpassword",
+    "users",
+    "tokens",
+    "trashretentiondays",
+    "keepversions",
+    "maxuploadbytes",
+    "maxextractbytes",
+    "maxcontentsearchbytes",
+    "searchindex",
+    "searchindexmaxentries",
+    "contentindex",
+    "contentindexmaxmb",
+    "contentindexmaxtotalmb",
+    "sharemaxuploadbytes",
+    "shareuploadquotabytes",
+    "sharemaxdownloadbytes",
+    "sharemaxconcurrentdownloads",
+    "maxdownloadrate",
+    "maxdownloadrateperconn",
+    "maxuploadrate",
+    "shapeloopback",
+]
+
+/// The refusal a folder-scoped caller gets from both endpoints.
+///
+/// WRITE is not authority over the server: a scoped account's whole tree is a
+/// subtree, and every key here is server-wide.
+fn scoped_refusal(context: &Context, request: &Request) -> Option<Response> {
+    if !request.principal.is_confined(&context.serverroot()) {
+        return None
+    }
+    Some(
+        Response::error(
+            "permission-denied",
+            "An account confined to a folder cannot manage server-wide settings.",
+        ),
+    )
+}
+
+/// Whether this request may read or write the settings: ADMIN, or the local
+/// operator of a server that has no credential yet.
+fn may_manage(context: &Context, request: &Request) -> bool {
+    if request.principal.allows(&AccessLevel::Admin) {
+        return true
+    }
+    page::is_local_first_run(context, request)
+}
+
+/// Blanks every secret in `document`, in place.
+///
+/// Blanked rather than removed so the form still renders the field and
+/// `saveconfig` can tell "not submitted" from "cleared". `sessionkey` is the
+/// exception: it is removed entirely, because it is not a field anyone types
+/// and its presence in a document is a copy of the key that mints any cookie.
+pub fn redact(document: &mut json::Value) {
+    let json::Value::Object(object) = document else {
+        return
+    }
+    object.remove("sessionkey")
+    for key in SHARED_PASSWORD_KEYS {
+        if object.get(key).is_some() {
+            object.insert(key.to_string(), json::Value::text(""))
+        }
+    }
+    if object.get("totpsecret").is_some() {
+        object.insert("totpsecret", json::Value::text(""))
+    }
+    for (array, field, _key) in ENTRY_SECRETS {
+        let Some(entries) = object.get_mut(array) else {
+            continue
+        }
+        let json::Value::Array(items) = entries else {
+            continue
+        }
+        for entry in items.iter_mut() {
+            let json::Value::Object(fields) = entry else {
+                continue
+            }
+            if fields.get(field).is_some() {
+                fields.insert(field.to_string(), json::Value::text(""))
+            }
+        }
+    }
+}
+
+/// The command line this process was started with, secrets blanked the same
+/// way.
+///
+/// The form edits the config file, and a command-line value is by definition
+/// not in that file — so without this the operator could not see
+/// `serverroot=/data` at all. Secrets are blanked so the form shows that a
+/// password was supplied, never what it is.
+fn command_line_values(context: &Context) -> json::Value {
+    let config = context.config()
+    let mut overlay = match config.cli_overlay {
+        json::Value::Object(found) => found
+        _ => json::Object::new()
+    }
+    for key in SHARED_PASSWORD_KEYS {
+        if overlay.get(key).is_some() {
+            overlay.insert(key.to_string(), json::Value::text(""))
+        }
+    }
+    json::Value::object(overlay)
+}
+
+/// One row of the settings form's "needs attention" list.
+fn health_row(level: &str, key: &str, text: &str, fix: &str) -> json::Value {
+    json!({"level": level, "key": key, "text": text, "fix": fix})
+}
+
+/// The settings form's health list, computed before redaction.
+fn settings_health(context: &Context, document: &json::Value) -> Vec<json::Value> {
+    let mut rows: Vec<json::Value> = Vec::new()
+    let config = context.config()
+    let write_set = !text_key(document, "writepassword").is_empty() ||
+        !text_key(document, "writepasswordfile").is_empty() ||
+        config.cli_overlay.get("writepassword").is_some() ||
+        config.cli_overlay.get("writepasswordfile").is_some()
+    if !write_set {
+        rows.push(
+            health_row(
+                "check",
+                "writepassword",
+                "No write password: nobody can upload, rename or delete.",
+                "Set one",
+            ),
+        )
+    }
+    if searchindex::status().get_str("state") == Some("disabled") {
+        rows.push(
+            health_row(
+                "problem",
+                "searchindex",
+                "Search index is off. Every search and the Recycle Bin walk the whole tree.",
+                "Turn it on",
+            ),
+        )
+    }
+    if contentindex::status().get_str("state") == Some("off") {
+        rows.push(
+            health_row(
+                "check",
+                "contentindex",
+                "Content search is off: finding text inside a file reads it when asked.",
+                "Turn it on",
+            ),
+        )
+    }
+    rows
+}
+
+/// A text key from `document`, or the empty string.
+fn text_key(document: &json::Value, key: &str) -> String {
+    let Some(value) = document.get(key) else {
+        return String::new()
+    }
+    match value.as_str() {
+        Some(text) => text.trim().to_string()
+        None => String::new()
+    }
+}
+
+/// `POST /_fileapi/setflags`: accepted and ignored.
+///
+/// A compatibility no-op. The body is parsed as an untyped value and nothing in
+/// it is read: the UI's view preferences moved to `localStorage` years ago, and
+/// the only caller left is an old bundle that still posts them here. Refusing
+/// would break it; storing them would be a second, stale copy of state the
+/// browser already owns.
+///
+/// The real flag set is `config::flags`, set by `shibafileserver.cfg` and by
+/// the bare command-line arguments — never by this route.
+pub fn setflags(_context: &Context, request: &mut Request) -> Response {
+    request.read_json_default()?
+    Response::ok_empty()
+}
+
+/// `GET /_fileapi/getconfig`: the config file with every secret blanked, the
+/// command line this process was started with, and the health rows.
+pub fn getconfig(context: &Context, request: &mut Request) -> Response {
+    if !may_manage(context, request) {
+        return Response::error(
+            "permission-denied",
+            "Changing server settings requires login. Please log in first.",
+        )
+    }
+    if let Some(refusal) = scoped_refusal(context, request) {
+        return refusal
+    }
+    let path = paths::main_config_path()
+    let raw = fs::read_to_string(path.as_str()).unwrap_or("")
+    let mut document = match json::parse(&raw) {
+        Ok(found) => found
+        Err(why) => {
+            // An empty file is a first run, not a broken one; only a file that
+            // holds something unparsable is refused.
+            if raw.trim().is_empty() {
+                json!({})
+            } else {
+                return Response::error_with_status(
+                    400,
+                    "unspecified",
+                    &format("Config file contains invalid JSON: {why}"),
+                )
+            }
+        }
+    }
+    if !document.is_object() {
+        return Response::error_with_status(
+            400,
+            "unspecified",
+            "Config file does not hold a JSON object.",
+        )
+    }
+    let rows = settings_health(context, &document)
+    redact(&mut document)
+    let object = json!({
+        "configtext": &json::to_string_pretty(&document),
+        "commandline": command_line_values(context),
+        "health": rows,
+    })
+    Response::json(200, &object)
+}
+
+/// Whether an ADMIN caller may create, edit or delete this `users`/`tokens`
+/// entry: its level is `admin` or below.
+///
+/// An unrecognised level counts as above, so it is preserved rather than
+/// rewritten into something the caller chose.
+fn admin_may_manage(entry: &json::Value) -> bool {
+    let level = text_key(entry, "level")
+    if level.is_empty() {
+        return true
+    }
+    match AccessLevel::parse(&level) {
+        Some(found) => found.rank() <= AccessLevel::Admin.rank()
+        None => false
+    }
+}
+
+/// Rebuilds an ADMIN caller's document on the one on disk, so only changes that
+/// caller may make survive.
+///
+/// Returns the confined document and the keys whose submitted change was
+/// dropped, or the refusal message for an entry above the caller's tier.
+fn confine_admin_submission(submitted: &json::Value, on_disk: &json::Value) -> Result<
+    (json::Value, Vec<String>),
+    String,
+> {
+    let mut out = match on_disk.clone() {
+        json::Value::Object(found) => found
+        _ => json::Object::new()
+    }
+    let given = match submitted {
+        json::Value::Object(found) => found.clone()
+        _ => json::Object::new()
+    }
+    for key in ADMIN_EDITABLE_KEYS {
+        if key == "users" || key == "tokens" {
+            continue
+        }
+        match given.get(key) {
+            Some(value) => out.insert(key.to_string(), value.clone())
+            None => out.remove(key)
+        }
+    }
+    for array in ["users", "tokens"] {
+        let protected: Vec<json::Value> = match on_disk.get(array) {
+            Some(value) => {
+                match value.as_array() {
+                    Some(items) => {
+                        let mut kept: Vec<json::Value> = Vec::new()
+                        for entry in items {
+                            if !admin_may_manage(entry) {
+                                kept.push(entry.clone())
+                            }
+                        }
+                        kept
+                    }
+                    None => Vec::new()
+                }
+            }
+            None => Vec::new()
+        }
+        let mut merged: Vec<json::Value> = Vec::new()
+        let mut kept_names: Vec<String> = Vec::new()
+        let submitted_entries = match submitted.get(array) {
+            Some(value) => {
+                match value.as_array() {
+                    Some(items) => items.clone()
+                    None => Vec::new()
+                }
+            }
+            None => Vec::new()
+        }
+        for entry in &submitted_entries {
+            let name = text_key(entry, "name")
+            let mut matched = false
+            for original in &protected {
+                if text_key(original, "name") == name {
+                    if !kept_names.contains(&name) {
+                        kept_names.push(name.clone())
+                        merged.push(original.clone())
+                    }
+                    matched = true
+                }
+            }
+            if matched {
+                continue
+            }
+            if !admin_may_manage(entry) {
+                let level = text_key(entry, "level")
+                let shown = if level.is_empty() {
+                    "read".to_string()
+                } else {
+                    level
+                }
+                return Err(
+                    format(
+                        "`{array}` entry \"{name}\" has level \"{shown}\". Only a SHELL caller may create an entry above admin.",
+                    ),
+                )
+            }
+            merged.push(entry.clone())
+        }
+        for original in &protected {
+            let name = text_key(original, "name")
+            if !kept_names.contains(&name) {
+                merged.push(original.clone())
+            }
+        }
+        out.insert(array.to_string(), json::Value::array(merged))
+    }
+    // What the caller submitted but may not change: named, not silently lost.
+    let mut shown_document = on_disk.clone()
+    redact(&mut shown_document)
+    let mut ignored: Vec<String> = Vec::new()
+    for (key, _value) in given.iter() {
+        if ADMIN_EDITABLE_KEYS.contains(&key.as_str()) {
+            continue
+        }
+        if key == "flags" || key == "passwordepoch" {
+            continue
+        }
+        if !same_json(given.get(key), shown_document.get(key)) {
+            ignored.push(key.clone())
+        }
+    }
+    ignored.sort()
+    ignored.dedup()
+    Ok((json::Value::object(out), ignored))
+}
+
+/// Whether two optional values serialize identically.
+fn same_json(left: Option<&json::Value>, right: Option<&json::Value>) -> bool {
+    let first = match left {
+        Some(found) => json::to_string(found)
+        None => "<absent>"
+    }
+    let second = match right {
+        Some(found) => json::to_string(found)
+        None => "<absent>"
+    }
+    first == second
+}
+
+/// Puts back the secrets `redact` blanked, from the copy on disk.
+fn restore_redacted_secrets(document: &mut json::Value, on_disk: &json::Value) {
+    let json::Value::Object(object) = document else {
+        return
+    }
+    let supplied_key = match object.get("sessionkey") {
+        Some(value) => {
+            match value.as_str() {
+                Some(text) => !text.is_empty()
+                None => false
+            }
+        }
+        None => false
+    }
+    if !supplied_key {
+        match on_disk.get("sessionkey") {
+            Some(found) => object.insert("sessionkey", found.clone())
+            None => object.remove("sessionkey")
+        }
+    }
+    for key in ["readpassword", "writepassword", "adminpassword", "shellpassword", "totpsecret"] {
+        let mut clear = false
+        let mut submitted_empty = true
+        match object.get(key) {
+            Some(value) => {
+                if value.is_null() {
+                    clear = true
+                } else {
+                    match value.as_str() {
+                        Some(text) => submitted_empty = text.is_empty()
+                        None => submitted_empty = true
+                    }
+                }
+            }
+            None => submitted_empty = true
+        }
+        if clear {
+            object.insert(key.to_string(), json::Value::text(""))
+            continue
+        }
+        if submitted_empty {
+            if let Some(found) = on_disk.get(key) {
+                let _ = object.insert(key.to_string(), found.clone())
+            }
+        }
+    }
+}
+
+/// Restores one array's blanked secrets from the copy on disk, matched by name.
+fn restore_blanked_entry_secrets(document: &mut json::Value, on_disk: &json::Value, array: &str) {
+    let mut field = ""
+    let mut key = ""
+    for (name, secret, identity) in ENTRY_SECRETS {
+        if name == array {
+            field = secret
+            key = identity
+        }
+    }
+    if field.is_empty() {
+        return
+    }
+    let old_entries = match on_disk.get(array) {
+        Some(value) => {
+            match value.as_array() {
+                Some(items) => items.clone()
+                None => Vec::new()
+            }
+        }
+        None => Vec::new()
+    }
+    let json::Value::Object(found) = document else {
+        return
+    }
+    let Some(entries) = found.get_mut(array) else {
+        return
+    }
+    let json::Value::Array(items) = entries else {
+        return
+    }
+    for entry in items.iter_mut() {
+        // Read the name before the mutable borrow: the object below holds
+        // `entry` mutably for the rest of the loop body.
+        let name = text_key(entry, key)
+        let json::Value::Object(object) = entry else {
+            continue
+        }
+        let mut cleared = false
+        if let Some(value) = object.get(field) {
+            if value.is_null() {
+                cleared = true
+            }
+        }
+        if cleared {
+            object.remove(field)
+            continue
+        }
+        let mut submitted_empty = true
+        match object.get(field) {
+            Some(value) => {
+                match value.as_str() {
+                    Some(text) => submitted_empty = text.is_empty()
+                    None => submitted_empty = true
+                }
+            }
+            None => submitted_empty = true
+        }
+        if !submitted_empty {
+            continue
+        }
+        if name.is_empty() {
+            continue
+        }
+        for old in &old_entries {
+            if text_key(old, key) == name {
+                if let Some(previous) = old.get(field) {
+                    let _ = object.insert(field.to_string(), previous.clone())
+                }
+            }
+        }
+    }
+}
+
+/// The first name that appears more than once in `document[array]`.
+///
+/// `restore_blanked_entry_secrets` matches an old entry's secret onto a new one
+/// by name, so two entries sharing a name make that match ambiguous and would
+/// silently hand both the same hash.
+fn duplicate_entry_name(document: &json::Value, array: &str) -> Option<String> {
+    let Some(value) = document.get(array) else {
+        return None
+    }
+    let entries = value.as_array()?
+    let mut seen: Vec<String> = Vec::new()
+    for entry in entries {
+        let name = text_key(entry, "name")
+        if name.is_empty() {
+            continue
+        }
+        if seen.contains(&name) {
+            return Some(name)
+        }
+        seen.push(name)
+    }
+    None
+}
+
+/// Refuses a `quotabytes` that is not a non-negative whole number.
+///
+/// `users::load` would fall back to zero and apply no quota, so the operator
+/// would see a saved form and an unenforced limit.
+fn quota_problem(entry: &json::Value) -> Option<String> {
+    let value = entry.get("quotabytes")?
+    if value.is_null() {
+        return None
+    }
+    if let Some(whole) = value.as_i64() {
+        if whole < 0 {
+            return Some(format("quotabytes {whole} is not a non-negative whole number"))
+        }
+        return None
+    }
+    match value.as_str() {
+        Some(text) => {
+            let trimmed = text.trim()
+            if trimmed.is_empty() {
+                return None
+            }
+            match trimmed.parse::<u64>() {
+                Ok(_) => None
+                Err(_) => {
+                    Some(format("quotabytes \"{text}\" is not a non-negative whole number"))
+                }
+            }
+        }
+        None => {
+            Some(format("quotabytes {} is not a number", json::to_string(value)))
+        }
+    }
+}
+
+/// Refuses duplicate names and unparseable quotas.
+fn refuse_invalid_entries(document: &json::Value) -> Option<Response> {
+    for array in ["users", "tokens"] {
+        if let Some(name) = duplicate_entry_name(document, array) {
+            return Some(
+                Response::error(
+                    "invalid-request",
+                    &format(
+                        "`{array}` has more than one entry named \"{name}\". Names must be unique within `{array}` — the audit log, scope resolution and password restore all key on the name, and a duplicate makes any of them pick the wrong entry.",
+                    ),
+                ),
+            )
+        }
+    }
+    let users = match document.get("users") {
+        Some(value) => {
+            match value.as_array() {
+                Some(items) => items.clone()
+                None => Vec::new()
+            }
+        }
+        None => Vec::new()
+    }
+    for entry in &users {
+        if let Some(message) = quota_problem(entry) {
+            return Some(
+                Response::error(
+                    "invalid-request",
+                    &format("Account \"{}\": {message}.", text_key(entry, "name")),
+                ),
+            )
+        }
+    }
+    None
+}
+
+/// Refuses an entry left with no name or no secret.
+///
+/// Renaming an account with an empty password box produces `"password": ""`,
+/// which `users::load` drops at the next startup with one log line: the account
+/// would simply be gone, and the operator's last action was a rename that
+/// appeared to succeed.
+fn refuse_secretless_entries(document: &json::Value) -> Option<Response> {
+    for (array, field, noun) in [("users", "password", "account"), ("tokens", "token", "token")] {
+        let Some(value) = document.get(array) else {
+            continue
+        }
+        let Some(items) = value.as_array() else {
+            continue
+        }
+        let entries = items.clone()
+        for entry in &entries {
+            let name = text_key(entry, "name")
+            if name.is_empty() {
+                return Some(
+                    Response::error(
+                        "invalid-request",
+                        &format(
+                            "An entry in `{array}` has no name. Every {noun} needs one — it is what the audit log records and what revocation matches on.",
+                        ),
+                    ),
+                )
+            }
+            if text_key(entry, field).is_empty() {
+                return Some(
+                    Response::error(
+                        "invalid-request",
+                        &format(
+                            "The {noun} \"{name}\" has no {field}. An empty {field} means \"keep the existing one\", and there is no existing entry by that name — if you renamed it, set a new {field} at the same time.",
+                        ),
+                    ),
+                )
+            }
+        }
+    }
+    None
+}
+
+/// Whether any shared, account or token credential changed.
+///
+/// Compared BEFORE hashing: blanked fields have just been restored from disk,
+/// so an untouched plaintext on disk is equal here, whereas its fresh hash
+/// below never would be.
+fn credentials_differ(on_disk: &json::Value, submitted: &json::Value) -> bool {
+    for key in ["readpassword", "writepassword", "adminpassword", "shellpassword", "totpsecret"] {
+        if !same_json(on_disk.get(key), submitted.get(key)) {
+            return true
+        }
+    }
+    for array in ["users", "tokens"] {
+        if !same_json(on_disk.get(array), submitted.get(array)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Hashes every plaintext credential the operator just typed.
+///
+/// Startup already migrates these, so this used to be "correct eventually" —
+/// the plaintext sat in `shibafileserver.cfg` until the next restart. That was
+/// tolerable while the only way to add an account was to hand-edit a `0600`
+/// file; it is not tolerable now that the settings panel makes it a form field.
+fn hash_new_credentials(document: &mut json::Value) {
+    let json::Value::Object(object) = document else {
+        return
+    }
+    for key in SHARED_PASSWORD_KEYS {
+        let mut text = String::new()
+        if let Some(value) = object.get(key) {
+            if let Some(found) = value.as_str() {
+                text = found.to_string()
+            }
+        }
+        if text.is_empty() || text.starts_with("$argon2") {
+            continue
+        }
+        if let Some(hashed) = argon2::hash_password(&text) {
+            let _ = object.insert(key.to_string(), json::Value::text(&hashed))
+        }
+    }
+    for (array, field, _key) in ENTRY_SECRETS {
+        let Some(entries) = object.get_mut(array) else {
+            continue
+        }
+        let json::Value::Array(items) = entries else {
+            continue
+        }
+        for entry in items.iter_mut() {
+            let json::Value::Object(fields) = entry else {
+                continue
+            }
+            let mut text = String::new()
+            if let Some(value) = fields.get(field) {
+                if let Some(found) = value.as_str() {
+                    text = found.to_string()
+                }
+            }
+            if text.is_empty() || text.starts_with("$argon2") {
+                continue
+            }
+            if let Some(hashed) = argon2::hash_password(&text) {
+                let _ = fields.insert(field.to_string(), json::Value::text(&hashed))
+            }
+        }
+    }
+}
+
+/// Writes the document atomically at `0600`.
+fn write_config(document: &json::Value) -> Option<Response> {
+    let payload = format("{}\n", json::to_string_pretty(document))
+    let path = paths::main_config_path()
+    match paths::write_atomic(&path, payload.as_bytes()) {
+        Ok(_) => None
+        Err(why) => {
+            Some(Response::error("io-failed", &format("Could not save config: {}", why.message())))
+        }
+    }
+}
+
+/// `POST /_fileapi/saveconfig`: validate, restore the blanked secrets, write
+/// atomically, and reload so the change takes effect on the next request.
+pub fn saveconfig(context: &Context, request: &mut Request) -> Response {
+    if !may_manage(context, request) {
+        return Response::error(
+            "permission-denied",
+            "Changing server settings requires login. Please log in first.",
+        )
+    }
+    // Admitted only because no credential existed; checked again before the
+    // save, since a concurrent save or setup may have made one.
+    let local = !request.principal.allows(&AccessLevel::Admin)
+    if let Some(refusal) = scoped_refusal(context, request) {
+        return refusal
+    }
+    let body = request.read_json_default()?
+    let text = match body.get("config") {
+        Some(value) => {
+            match value.as_str() {
+                Some(found) => found.to_string()
+                None => ""
+            }
+        }
+        None => ""
+    }
+    if text.is_empty() {
+        return Response::error("invalid-request", "Empty config not allowed.")
+    }
+    let mut submitted = match json::parse(&text) {
+        Ok(found) => found
+        Err(why) => {
+            return Response::error("invalid-request", &format("Invalid JSON: {why}"))
+        }
+    }
+    if !submitted.is_object() {
+        return Response::error("invalid-request", "Invalid JSON: not an object.")
+    }
+    let path = paths::main_config_path()
+    let raw = fs::read_to_string(path.as_str()).unwrap_or("")
+    let on_disk = json::parse(&raw).unwrap_or_else(fn(_) { json!({}) })
+    if local && !page::is_local_first_run(context, request) {
+        return Response::error(
+            "permission-denied",
+            "This server has just been configured. Log in to change its settings.",
+        )
+    }
+    let is_shell = local || request.principal.allows(&AccessLevel::Shell)
+    let mut ignored: Vec<String> = Vec::new()
+    if !is_shell {
+        // Nothing on disk to keep would turn "keep it" into "drop it".
+        if !on_disk.is_object() {
+            return Response::error(
+                "io-failed",
+                "The config file could not be read; only a SHELL caller may save it.",
+            )
+        }
+        match confine_admin_submission(&submitted, &on_disk) {
+            Ok((confined, dropped)) => {
+                submitted = confined
+                ignored = dropped
+            }
+            Err(message) => {
+                return Response::error("permission-denied", &message)
+            }
+        }
+    }
+    restore_redacted_secrets(&mut submitted, &on_disk)
+    if let Some(refusal) = refuse_invalid_entries(&submitted) {
+        return refusal
+    }
+    // The same round-trip protection for the arrays `redact` blanks. Without
+    // it, opening the settings form and pressing Save would clear every
+    // account password and every API token.
+    for array in ["users", "tokens", "webhooks"] {
+        restore_blanked_entry_secrets(&mut submitted, &on_disk, array)
+    }
+    if let Some(refusal) = refuse_secretless_entries(&submitted) {
+        return refusal
+    }
+    let password_changed = credentials_differ(&on_disk, &submitted)
+    hash_new_credentials(&mut submitted)
+    // The effective flag set is recomputed here so a toggle takes effect now
+    // rather than at the next restart.
+    let bits = flags::aggregate(&submitted)
+    if let json::Value::Object(object) = &mut submitted {
+        object.insert("flags", bits.to_json())
+    }
+    let previous_epoch = context.config().passwordepoch
+    if password_changed {
+        let next_epoch = previous_epoch + 1
+        if let json::Value::Object(object) = &mut submitted {
+            object.insert("passwordepoch", next_epoch.to_json())
+        }
+        log::write_line(
+            &format(
+                "[audit] password changed — bumped password epoch to {next_epoch}; all prior sessions revoked",
+            ),
+        )
+    }
+    if let Some(refusal) = write_config(&submitted) {
+        return refusal
+    }
+    if let Some(why) = context.reload() {
+        log::write_line(&format("[settings] reload reported: {why}"))
+    }
+    // A credential that was just rotated must not keep working for the rest of
+    // the memo's TTL, and the rate limiter's exemptions go with it.
+    access::forget_credentials()
+    if !ignored.is_empty() {
+        let mut keys: Vec<json::Value> = Vec::new()
+        for key in &ignored {
+            keys.push(json::Value::text(key))
+        }
+        let object = json!({
+            "ignoredkeys": keys,
+            "message": "Saved. Changes to these keys need the shell tier and were not applied.",
+        })
+        return Response::json(200, &object)
+    }
+    Response::ok_empty()
+}
+
+#[test]
+fn a_blanked_secret_is_restored_by_name_not_by_position() {
+    let disk = json::parse(
+        "{\"users\":[{\"name\":\"a\",\"password\":\"$argon2$a\"},{\"name\":\"b\",\"password\":\"$argon2$b\"}]}",
+    ).unwrap()
+    let mut submitted = json::parse(
+        "{\"users\":[{\"name\":\"b\",\"password\":\"\"},{\"name\":\"a\",\"password\":\"\"}]}",
+    ).unwrap()
+    restore_blanked_entry_secrets(&mut submitted, &disk, "users")
+    let users = submitted.get("users").unwrap().as_array().unwrap()
+    assert(
+        users[0].get("password").unwrap().as_str().unwrap() == "$argon2$b",
+        "the first submitted entry keeps the hash of the entry with its own name",
+    )
+    assert(
+        users[1].get("password").unwrap().as_str().unwrap() == "$argon2$a",
+        "and so does the second, after the two were swapped",
+    )
+}
+
+#[test]
+fn a_null_clears_a_secret_and_an_empty_string_keeps_it() {
+    let disk = json::parse("{\"writepassword\":\"$argon2$w\",\"totpsecret\":\"abc\"}").unwrap()
+    let mut cleared = json::parse("{\"writepassword\":null,\"totpsecret\":null}").unwrap()
+    restore_redacted_secrets(&mut cleared, &disk)
+    assert(
+        cleared.get("writepassword").unwrap().as_str().unwrap() == "",
+        "an explicit null clears the password",
+    )
+    assert(
+        cleared.get("totpsecret").unwrap().as_str().unwrap() == "",
+        "and turns the second factor off",
+    )
+    let mut kept = json::parse("{\"writepassword\":\"\"}").unwrap()
+    restore_redacted_secrets(&mut kept, &disk)
+    assert(
+        kept.get("writepassword").unwrap().as_str().unwrap() == "$argon2$w",
+        "an empty submitted value keeps what is on disk",
+    )
+    assert(
+        kept.get("totpsecret").unwrap().as_str().unwrap() == "abc",
+        "and a missing key keeps it too",
+    )
+}
+
+#[test]
+fn the_session_key_is_removed_rather_than_blanked() {
+    let mut document = json::parse(
+        "{\"sessionkey\":\"00ff\",\"writepassword\":\"$argon2$w\",\"users\":[{\"name\":\"a\",\"password\":\"$argon2$a\"}]}",
+    ).unwrap()
+    redact(&mut document)
+    assert(document.get("sessionkey").is_none(), "the signing key is not sent at all")
+    assert(
+        document.get("writepassword").unwrap().as_str().unwrap() == "",
+        "a shared password is blanked in place so the form renders the field",
+    )
+    let users = document.get("users").unwrap().as_array().unwrap()
+    assert(
+        users[0].get("password").unwrap().as_str().unwrap() == "",
+        "and so is an account password",
+    )
+    assert(
+        users[0].get("name").unwrap().as_str().unwrap() == "a",
+        "everything that is not a secret survives",
+    )
+}
+
+#[test]
+fn an_entry_above_the_callers_tier_is_refused_not_dropped() {
+    let disk = json::parse("{}").unwrap()
+    let submitted = json::parse(
+        "{\"users\":[{\"name\":\"x\",\"password\":\"p\",\"level\":\"shell\"}]}",
+    ).unwrap()
+    let Err(message) = confine_admin_submission(&submitted, &disk) else {
+        panic("an ADMIN caller may not mint a SHELL account")
+    }
+    assert(
+        message.contains("Only a SHELL caller may create an entry above admin"),
+        "the refusal names the tier that would be needed",
+    )
+}
+
+#[test]
+fn a_duplicate_account_name_is_refused() {
+    let document = json::parse(
+        "{\"users\":[{\"name\":\"a\",\"password\":\"p\"},{\"name\":\"a\",\"password\":\"q\"}]}",
+    ).unwrap()
+    let Some(name) = duplicate_entry_name(&document, "users") else {
+        panic("a duplicate name must be found")
+    }
+    assert(name == "a", "the repeated name is the one reported")
+}
+
+#[test]
+fn a_bad_quota_is_refused_with_the_value_it_saw() {
+    let entry = json::parse("{\"name\":\"a\",\"quotabytes\":-5}").unwrap()
+    let Some(message) = quota_problem(&entry) else {
+        panic("a negative quota is not a quota")
+    }
+    assert(message.contains("-5"), "the message quotes the value so the operator can find it")
+    let fine = json::parse("{\"name\":\"a\",\"quotabytes\":1024}").unwrap()
+    assert(quota_problem(&fine).is_none(), "a whole number is accepted")
+    let absent = json::parse("{\"name\":\"a\"}").unwrap()
+    assert(quota_problem(&absent).is_none(), "and so is saying nothing")
+}

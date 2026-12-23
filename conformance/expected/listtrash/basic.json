@@ -1,0 +1,5 @@
+[
+  {"status": 200},
+  {"json_sorted": {"entries": [{"current_path": "/trash.txt.deleted", "deleted_at": 0, "deleted_by": "", "deleted_name": "trash.txt.deleted", "exact": false, "is_directory": false, "original_name": "trash.txt", "original_path": "/", "size": 5}], "totalbytes": 5, "truncated": false}, "status": 200},
+  {"json": {"code": "unspecified", "errors": ["Could not find /nope"]}, "status": 400}
+]

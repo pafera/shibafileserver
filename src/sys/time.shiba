@@ -1,0 +1,31 @@
+//! The clock, in the units the wire and the state files use.
+use std::time
+use std::time::SystemTime
+
+/// Seconds since the Unix epoch.
+pub fn now_unix() -> i64 {
+    i64::saturating_from(SystemTime::now().duration_since_epoch().as_secs())
+}
+
+/// Nanoseconds since the Unix epoch.
+pub fn now_ns() -> u64 {
+    SystemTime::now().duration_since_epoch().as_nanos_u64()
+}
+
+/// The instant now.
+pub fn now() -> SystemTime {
+    SystemTime::now()
+}
+
+/// The offset from UTC, in seconds east of it, at `at`.
+pub fn utc_offset(at: SystemTime) -> i32 {
+    time::local_offset_at(at)
+}
+
+/// The instant `seconds` after the Unix epoch.
+pub fn from_unix(seconds: i64) -> SystemTime {
+    if seconds <= 0 {
+        return SystemTime::unix_epoch()
+    }
+    SystemTime::from_epoch(time::Duration::from_secs(seconds as u64))
+}

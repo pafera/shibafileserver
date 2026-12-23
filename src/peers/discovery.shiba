@@ -1,0 +1,246 @@
+//! The `/24` sweep behind `POST /_fileapi/nearbyservers`.
+//!
+//! There is no mDNS: every request takes the sweep path, and the mDNS fields of
+//! the answer are always empty.
+//!
+//! The sweep result is kept in memory rather than written back into the config
+//! file's `nearbyservers` key: a background scan that rewrites the operator's
+//! configuration is a surprise, and the only reader of the cached list — a
+//! scheduled task looking its host up — runs in this same process.
+use std::json
+use std::sync::Arc
+use std::sync::Mutex
+use std::thread
+
+use pkg::peers::client
+use pkg::sys::host
+
+/// The service name a peer must answer with.
+pub const SERVICE_NAME: &str = "Shiba File Server"
+
+/// Addresses probed at once.
+///
+/// All of them: a subnet where every host is absent answers in one connect
+/// timeout rather than one per chunk, and a chunked sweep of a dead /24 took
+/// longer than a browser's request timeout.
+pub const SWEEP_CHUNK: usize = 254
+
+/// One server found on the local subnet.
+#[derive(Clone, Serialize)]
+pub struct Peer {
+    pub ip: String
+    pub port: u16
+    pub hostname: String
+    pub scheme: String
+    pub rsyncport: i64
+    pub rsyncuser: String
+    pub serverroot: String
+}
+
+/// The last sweep's answer, so a second request does not sweep again.
+static LAST: Mutex<Vec<Peer>> = Mutex::new(Vec::new())
+
+/// The most recent sweep's peers.
+pub fn cached() -> Vec<Peer> {
+    let guard = LAST.lock()
+    guard.clone()
+}
+
+/// Remembers a sweep's answer.
+pub fn remember(peers: &[Peer]) {
+    let mut guard = LAST.lock()
+    let slot = &mut *guard
+    slot.clear()
+    for peer in peers {
+        slot.push(peer.clone())
+    }
+}
+
+/// The peer named `hostname`, which is how a scheduled task finds its host.
+pub fn by_hostname(hostname: &str) -> Option<Peer> {
+    let guard = LAST.lock()
+    for peer in &*guard {
+        if peer.hostname == hostname {
+            return Some(peer.clone())
+        }
+    }
+    None
+}
+
+/// The `a.b.c.` prefix of a dotted quad, or `None` when it is not one.
+pub fn subnet_prefix(local: &str) -> Option<String> {
+    let parts: Vec<&str> = local.trim().split('.').collect()
+    if parts.len() != 4 {
+        return None
+    }
+    for part in &parts {
+        let Ok(found) = part.parse::<i64>() else {
+            return None
+        }
+        if found < 0 || found > 255 {
+            return None
+        }
+    }
+    Some(format("{}.{}.{}.", parts[0], parts[1], parts[2]))
+}
+
+/// The host's own last octet, so the sweep skips itself.
+pub fn own_octet(local: &str) -> i64 {
+    let parts: Vec<&str> = local.trim().split('.').collect()
+    if parts.len() != 4 {
+        return -1
+    }
+    parts[3].parse::<i64>().unwrap_or(-1)
+}
+
+/// Every address of the subnet except the host's own.
+pub fn probe_addresses(prefix: &str, own: i64) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    let mut index: i64 = 1
+    while index <= 254 {
+        if index != own {
+            out.push(format("{prefix}{index}"))
+        }
+        index += 1
+    }
+    out
+}
+
+/// Sweeps the local /24 for servers on `port`.
+pub fn scan(port: u16) -> Result<Vec<Peer>, String> {
+    let local = host::preferred_ip()
+    let Some(prefix) = subnet_prefix(&local) else {
+        return Err("No LAN address detected, so the local subnet cannot be swept")
+    }
+    let own = own_octet(&local)
+    let addresses = probe_addresses(&prefix, own)
+    let found: Arc<Mutex<Vec<Peer>>> = Arc::new(Mutex::new(Vec::new()))
+    let mut start = 0
+    while start < addresses.len() {
+        let mut end = start + SWEEP_CHUNK
+        if end > addresses.len() {
+            end = addresses.len()
+        }
+        let mut handles: Vec<thread::JoinHandle<()>> = Vec::new()
+        for cursor in start..end {
+            let address = addresses[cursor].clone()
+            let slot = Arc::clone(&found)
+            handles.push(
+                thread::spawn(
+                    move fn() {
+                        if let Ok(answer) = client::probe_version(&address, port, "") {
+                            if answer.servicename != SERVICE_NAME {
+                                return
+                            }
+                            // A private-files peer withholds its hostname; name it by IP.
+                            let hostname = if answer.hostname.is_empty() {
+                                address.clone()
+                            } else {
+                                answer.hostname.clone()
+                            }
+                            // A peer that answered over TLS is pinned to the
+                            // certificate it presented, now that it has proved
+                            // it is the server it claims to be.
+                            if let Some(seen) = &answer.fingerprint {
+                                let key = pkg::peerpins::peer_key(&address, port)
+                                pkg::peerpins::confirm(&key, &hostname, seen)
+                            }
+                            let scheme = if answer.scheme.is_empty() {
+                                "http".to_string()
+                            } else {
+                                answer.scheme.clone()
+                            }
+                            let mut rsyncport: i64 = 0
+                            if answer.rsyncport > 0 && answer.rsyncport <= 65535 {
+                                rsyncport = answer.rsyncport
+                            }
+                            let peer = Peer {
+                                ip: address.clone(),
+                                port,
+                                hostname,
+                                scheme,
+                                rsyncport,
+                                rsyncuser: answer.rsyncuser.clone(),
+                                serverroot: answer.serverroot.clone(),
+                            }
+                            let mut guard = slot.lock()
+                            guard.push(peer)
+                        }
+                    },
+                ),
+            )
+        }
+        for handle in handles {
+            let _ = handle.join()
+        }
+        start = end
+    }
+    let mut peers: Vec<Peer> = Vec::new()
+    {
+        let guard = found.lock()
+        for peer in &*guard {
+            peers.push(peer.clone())
+        }
+    }
+    peers.sort_by_key(
+        move fn(peer) -> i64 {
+            let octet = own_octet(&peer.ip)
+            if octet < 0 {
+                return 0
+            }
+            octet
+        },
+    )
+    remember(&peers)
+    Ok(peers)
+}
+
+/// The wire shape of one peer.
+pub fn peer_json(peer: &Peer) -> json::Value {
+    peer.to_json()
+}
+
+/// The `servers` array of an answer.
+pub fn peers_json(peers: &[Peer]) -> json::Value {
+    let mut rows: Vec<json::Value> = Vec::new()
+    for peer in peers {
+        rows.push(peer_json(peer))
+    }
+    json::Value::Array(rows)
+}
+
+#[test]
+fn a_subnet_prefix_needs_four_numeric_parts() {
+    let Some(found) = subnet_prefix("192.168.1.44") else {
+        panic("a dotted quad should have a prefix")
+    }
+    assert_eq(found.as_str(), "192.168.1.")
+    assert(
+        subnet_prefix("127.0.0.1").is_some(),
+        "assertion failed: subnet_prefix(\\\"127.0.0.1\\\").is_some()",
+    )
+    assert(subnet_prefix("::1").is_none(), "assertion failed: subnet_prefix(\\\"::1\\\").is_none()")
+    assert(
+        subnet_prefix("192.168.1").is_none(),
+        "assertion failed: subnet_prefix(\\\"192.168.1\\\").is_none()",
+    )
+    assert(
+        subnet_prefix("192.168.1.999").is_none(),
+        "assertion failed: subnet_prefix(\\\"192.168.1.999\\\").is_none()",
+    )
+}
+
+#[test]
+fn the_sweep_skips_the_host_itself() {
+    let addresses = probe_addresses("10.0.0.", 7)
+    assert_eq(addresses.len(), 253)
+    assert_eq(addresses[0].as_str(), "10.0.0.1")
+    assert(
+        !addresses.contains(&"10.0.0.7".to_string()),
+        "assertion failed: !addresses.contains(&String::from(\\\"10.0.0.7\\\"))",
+    )
+    assert(
+        addresses.contains(&"10.0.0.254".to_string()),
+        "assertion failed: addresses.contains(&String::from(\\\"10.0.0.254\\\"))",
+    )
+}

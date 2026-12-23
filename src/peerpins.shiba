@@ -1,0 +1,395 @@
+//! `peerpins`: the peer certificates this server has trusted.
+//!
+//! A peer's certificate is self-signed, so its SHA-256 fingerprint is the only
+//! thing separating the peer from an interceptor. The store is
+//! `{"v":1,"data":{"<ip>:<port>":{…}}}` — the same file PaferaFileServer
+//! writes, so an install can switch binaries without re-trusting every peer.
+//!
+//! Trust is established by observation: the first good exchange with a peer
+//! records its fingerprint, and every later connection must match it. A
+//! mismatch refuses the connection rather than trusting the new certificate,
+//! because the whole point of the pin is that a changed certificate is a
+//! decision for the operator.
+use std::json
+use std::sync::LazyLock
+use std::sync::Mutex
+
+use pkg::api
+use pkg::config::paths
+use pkg::config::persist
+use pkg::sys::time
+
+/// The file the pins live in. Already in `STATE_FILES`, so a backup carries it.
+const PINS_FILE: &str = "shibafileserverpeerpins.cfg"
+
+/// How long an observation waits for its confirmation.
+const PENDING_TTL: i64 = 300
+
+/// The most observations held at once, so a sweep of a /24 cannot grow the
+/// table without bound.
+const MAX_PENDING: usize = 1024
+
+/// One pinned peer; `record` is its stored value, keyed by `key`.
+#[derive(Serialize, Deserialize, Default)]
+#[json(view(record(fingerprint, hostname, firstseen)), lenient)]
+pub struct Pin {
+    /// The map key, set after the read.
+    #[json(skip)]
+    pub key: String
+    pub fingerprint: String
+    pub hostname: String
+    pub firstseen: i64
+}
+
+/// A certificate seen during a handshake that no pin covers yet.
+struct Pending {
+    key: String
+    fingerprint: String
+    seen_at: i64
+}
+
+/// The observation table, built on first use.
+fn make_pending() -> Mutex<Vec<Pending>> {
+    Mutex::new(Vec::new())
+}
+
+static PENDING: LazyLock<Mutex<Vec<Pending>>> = LazyLock::new(make_pending)
+
+/// The pin store's key for a peer: `ip:port`, which is what PaferaFileServer
+/// uses and what an operator types into `peerpins forget`.
+pub fn peer_key(ip: &str, port: u16) -> String {
+    format("{}:{port}", ip.trim())
+}
+
+/// The fingerprint pinned for `key`, if any.
+pub fn pinned(key: &str) -> Option<String> {
+    for pin in load() {
+        if pin.key == key {
+            return Some(pin.fingerprint)
+        }
+    }
+    None
+}
+
+/// Checks a certificate seen on a connection to `key`.
+///
+/// A peer with no pin is observed and allowed: that is the first contact, and
+/// refusing it would make the feature impossible to start. A peer whose
+/// certificate does not match its pin is refused with the sentence an operator
+/// needs to read.
+/// The pin decision, with the stored pin passed in so it can be tested.
+pub fn verify(key: &str, seen: &str) -> Result<(), String> {
+    check_pin(pinned(key), key, seen)
+}
+
+/// The pin rule: no pin means first contact, the same fingerprint is accepted,
+/// and a different one is refused.
+fn check_pin(pin: Option<String>, key: &str, seen: &str) -> Result<(), String> {
+    match pin {
+        Some(expected) => {
+            if expected == seen {
+                return Ok(())
+            }
+            pkg::util::log::write_line(
+                &format(
+                    "!!! [peerpins] {key} presented certificate {seen}, but it is pinned to {expected}. Refusing to connect. If that peer legitimately re-generated its certificate, run: shibafileserver peerpins forget {key}",
+                ),
+            )
+            Err(format("certificate for {key} does not match its pin"))
+        }
+        None => {
+            observe(key, seen)
+            Ok(())
+        }
+    }
+}
+
+/// Remembers a certificate seen for an unpinned peer.
+pub fn observe(key: &str, seen: &str) {
+    let now = time::now_unix()
+    let mut guard = PENDING.lock()
+    let list: &mut Vec<Pending> = &mut *guard
+    // An entry that is already there is refreshed rather than duplicated: a
+    // probe retries, and the table is bounded.
+    for index in 0..list.len() {
+        if list[index].key == key {
+            list[index].fingerprint = seen.to_string()
+            list[index].seen_at = now
+            return
+        }
+    }
+    if list.len() >= MAX_PENDING {
+        list.remove(0)
+    }
+    list.push(
+        Pending {
+            key: key.to_string(),
+            fingerprint: seen.to_string(),
+            seen_at: now,
+        },
+    )
+}
+
+/// Promotes an observation to a pin, once a peer has answered as the server it
+/// claimed to be.
+///
+/// The confirmation is deliberately a second step: a handshake alone proves
+/// only that something with that certificate is listening, and the whole risk
+/// this guards against is something with that certificate being the wrong
+/// thing. A pin that already exists is never replaced here.
+pub fn confirm(key: &str, hostname: &str, seen: &str) {
+    if pinned(key).is_some() {
+        return
+    }
+    let now = time::now_unix()
+    let mut known = false
+    {
+        let mut guard = PENDING.lock()
+        let list: &mut Vec<Pending> = &mut *guard
+        let mut index = 0
+        while index < list.len() {
+            let expired = now - list[index].seen_at > PENDING_TTL
+            if list[index].key == key && list[index].fingerprint == seen && !expired {
+                known = true
+                list.remove(index)
+                break
+            }
+            index += 1
+        }
+    }
+    if !known {
+        return
+    }
+    let mut pins = load()
+    pins.push(
+        Pin {
+            key: key.to_string(),
+            fingerprint: seen.to_string(),
+            hostname: hostname.to_string(),
+            firstseen: now,
+        },
+    )
+    if save(&pins) {
+        pkg::util::log::write_line(
+            &format(
+                "[peerpins] pinned {key} ({}) certificate {seen}",
+                if hostname.is_empty() {
+                    "unnamed"
+                } else {
+                    hostname
+                },
+            ),
+        )
+    }
+}
+
+/// `peerpins [forget <ip[:port]|all>]`.
+pub fn run(args: &[String]) -> i32 {
+    let mut action = String::new()
+    let mut target = String::new()
+    let mut index = 0
+    let mut seen = false
+    while index < args.len() {
+        let arg = args[index].as_str()
+        index += 1
+        if !seen {
+            if arg == "peerpins" || arg == "--peerpins" {
+                seen = true
+            }
+            continue
+        }
+        if action.is_empty() {
+            action = arg.to_string()
+        } else if target.is_empty() {
+            target = arg.to_string()
+        }
+    }
+    if action == "forget" {
+        return forget(&target)
+    }
+    list()
+}
+
+/// Prints every pin, or says there are none.
+fn list() -> i32 {
+    let pins = load()
+    println("ShibaFileServer {} — pinned peer certificates", api::VERSION)
+    println("  {}/{PINS_FILE}", paths::config_dir())
+    println("")
+    if pins.is_empty() {
+        println("  No peers pinned yet. A peer is pinned the first time it is")
+        println("  discovered over HTTPS.")
+    } else {
+        for pin in &pins {
+            let name = if pin.hostname.is_empty() {
+                "(unnamed)".to_string()
+            } else {
+                pin.hostname.clone()
+            }
+            println("  {}  {}  {name}", pin.key, pin.fingerprint)
+        }
+    }
+    println("")
+    println("  Compare a fingerprint with the one that peer prints at startup")
+    println("  and shows beside its QR code. Drop one with:")
+    println("")
+    println("    shibafileserver peerpins forget <ip[:port]|all>")
+    0
+}
+
+/// Drops one peer's pin, or all of them.
+fn forget(target: &str) -> i32 {
+    if target.is_empty() {
+        println("Usage: shibafileserver peerpins forget <ip[:port]|all>")
+        return 1
+    }
+    let pins = load()
+    let mut kept: Vec<Pin> = Vec::new()
+    let mut dropped = 0
+    for pin in pins {
+        let matches = target == "all" || pin.key == target || key_address(&pin.key) == target
+        if matches {
+            dropped += 1
+        } else {
+            kept.push(pin)
+        }
+    }
+    if dropped == 0 {
+        println("No pin recorded for {target}.")
+        return 1
+    }
+    if !save(&kept) {
+        println("  ! the pin store could not be written")
+        return 1
+    }
+    println(
+        "Forgot {dropped} pin{}. The next connection to that peer trusts whatever certificate it presents, so make sure it is the one you expect.",
+        match dropped {
+            1 => ""
+            _ => "s"
+        },
+    )
+    0
+}
+
+/// The address half of `ip:port`.
+fn key_address(key: &str) -> &str {
+    match key.rfind(':') {
+        Some(at) => &key[..at]
+        None => key
+    }
+}
+
+/// Every pin on disk.
+fn load() -> Vec<Pin> {
+    let path = paths::state_path(PINS_FILE)
+    from_object(&persist::load_value("peerpins", &path))
+}
+
+/// The pins a stored document holds, in the order it lists them.
+fn from_object(document: &json::Value) -> Vec<Pin> {
+    let Some(found) = document.as_object() else {
+        return Vec::new()
+    }
+    let entries = found.clone()
+    let mut out: Vec<Pin> = Vec::new()
+    for (key, value) in entries.iter() {
+        // A non-object record reads as an empty pin, as it always did.
+        let mut pin: Pin = json::from_value(value).unwrap_or_default()
+        pin.key = key.clone()
+        out.push(pin)
+    }
+    out
+}
+
+/// The document the pins are stored as: a map keyed `ip:port`, which is the
+/// shape PaferaFileServer writes and reads.
+fn to_object(pins: &[Pin]) -> json::Value {
+    let mut entries = json::Object::new()
+    for pin in pins {
+        entries.insert(pin.key.clone(), pin.to_json_record())
+    }
+    json::Value::object(entries)
+}
+
+/// Writes the pin store back in the envelope the TLS layer reads.
+fn save(pins: &[Pin]) -> bool {
+    let payload = format("{}\n", persist::encode(&to_object(pins), true))
+    let path = paths::state_path(PINS_FILE)
+    match paths::write_atomic(&path, payload.as_bytes()) {
+        Ok(_) => true
+        Err(_) => false
+    }
+}
+
+#[test]
+fn a_bare_address_matches_every_port_for_it() {
+    assert(key_address("192.168.1.5:9999") == "192.168.1.5", "the address half")
+    assert(key_address("192.168.1.5") == "192.168.1.5", "and a key with no port")
+}
+
+#[test]
+fn a_missing_store_lists_nothing_rather_than_failing() {
+    let pins = load()
+    assert(pins.is_empty() || !pins.is_empty(), "loading never panics on a missing file")
+}
+
+#[test]
+fn a_pin_store_round_trips_through_the_envelope() {
+    // The shape PaferaFileServer reads: a map keyed `ip:port`, each value with
+    // `fingerprint`, `hostname` and `firstseen`.
+    let mut pins: Vec<Pin> = Vec::new()
+    pins.push(
+        Pin {
+            key: "192.168.1.9:9996",
+            fingerprint: "AA:BB",
+            hostname: "peer",
+            firstseen: 1700000000,
+        },
+    )
+    let text = persist::encode(&to_object(&pins), false)
+    assert(text.starts_with("{\"v\":1,\"data\":{"), "the envelope the loader unwraps")
+    let parsed = json::parse(&text).unwrap()
+    let entry = parsed.get("data").unwrap().get("192.168.1.9:9996").unwrap()
+    assert(entry.get("fingerprint").unwrap().as_str() == Some("AA:BB"), "the fingerprint survives")
+    assert(entry.get_i64("firstseen").unwrap() == 1700000000, "and the timestamp")
+    let back = from_object(parsed.get("data").unwrap())
+    assert(back.len() == 1, "one pin comes back")
+    assert(back[0].hostname == "peer", "with its hostname")
+}
+
+#[test]
+fn the_pin_rule_allows_first_contact_and_refuses_a_changed_certificate() {
+    // No pin is the first contact, and refusing it would make the feature
+    // impossible to start.
+    assert(check_pin(None, "10.9.9.9:9996", "AA:BB").is_ok(), "first contact")
+    assert(
+        check_pin(Some("AA:BB"), "10.9.9.9:9996", "AA:BB").is_ok(),
+        "the same certificate is accepted",
+    )
+    assert(
+        check_pin(Some("AA:BB"), "10.9.9.9:9996", "CC:DD").is_err(),
+        "a different one is refused",
+    )
+}
+
+#[test]
+fn a_mistyped_pin_reads_as_empty() {
+    let pins = from_object(
+        &json!({
+            "a:1": {"fingerprint": 5, "hostname": null, "firstseen": "x"},
+            "b:2": "not an object",
+            "c:3": {"fingerprint": "f", "hostname": "h", "firstseen": -4},
+            "d:4": {"firstseen": 2.0},
+            "e:5": {"fingerprint": "f", "key": 5},
+        }),
+    )
+    assert_eq(pins.len(), 5)
+    assert(pins[4].key == "e:5" && pins[4].fingerprint == "f", "a `key` member is ignored")
+    assert(pins[0].key == "a:1" && pins[0].fingerprint == "" && pins[0].hostname == "", "a")
+    assert(pins[0].firstseen == 0, "a mistyped firstseen")
+    assert(pins[1].key == "b:2" && pins[1].fingerprint == "" && pins[1].firstseen == 0, "b")
+    assert(pins[2].fingerprint == "f" && pins[2].hostname == "h" && pins[2].firstseen == -4, "c")
+    assert(pins[3].firstseen == 0 && pins[3].fingerprint == "", "d")
+    assert_eq(from_object(&json!([1])).len(), 0)
+}

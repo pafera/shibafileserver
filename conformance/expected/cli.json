@@ -1,0 +1,57 @@
+{
+  "--help": [
+    0,
+    "ShibaFileServer <ver>\nA self-contained, cross-platform file server with a browser UI.\n\nUSAGE:\n    shibafileserver [key=value ...] [flag ...]\n    shibafileserver <subcommand> [args...]\n\nCOMMON ARGUMENTS (key=value):\n    serverroot=<path>       directory to serve\n    port=<n>                listen port (default 9999)\n    hostname=<name>         display name advertised over mDNS\n    readpasswordfile=<path>   READ-tier password, read from a file\n    writepasswordfile=<path>  WRITE-tier password, read from a file\n    adminpasswordfile=<path>  ADMIN-tier password, read from a file\n    shellpasswordfile=<path>  SHELL-tier password, read from a file\n    config=<path>           config directory or file\n\n`readpassword=<pw>` (and write/admin/shell) also work, but a password on the command line is visible to every local user in `ps` and lands in shell history — prefer the `*passwordfile=` forms above, or persist one with `shibafileserver setpassword <level>`.\n\nEvery key `settings::CONFIG_KEYS` declares is accepted this way; see docs/configuration.md for the full list.\n\nFLAGS (bare, no `=`):\n    disabledelete, disablepermanentdelete, enablewebdav, restrictsymlinktargets, ... — see `SiteConfig::ALL` in docs/configuration.md for the full table.\n\nSUBCOMMANDS:\n    doctor [args...]        report on the resolved configuration and exit\n    backup [path]           archive every state file and exit\n    restore <path>          restore state files from an archive and exit\n    newtoken                mint an API token and exit\n    peerpins [forget <ip>]  list or drop pinned peer certificates\n    newtotp                 mint a shell second-factor secret and exit\n    install-service [path]  print a service-manager unit for this install\n    setpassword <level>     persist a password (read/write/admin/shell) from stdin\n\nshibafileserver --help | -h      show this text and exit\nshibafileserver --version | -V   show the version and exit\n",
+    ""
+  ],
+  "-h": [
+    0,
+    "ShibaFileServer <ver>\nA self-contained, cross-platform file server with a browser UI.\n\nUSAGE:\n    shibafileserver [key=value ...] [flag ...]\n    shibafileserver <subcommand> [args...]\n\nCOMMON ARGUMENTS (key=value):\n    serverroot=<path>       directory to serve\n    port=<n>                listen port (default 9999)\n    hostname=<name>         display name advertised over mDNS\n    readpasswordfile=<path>   READ-tier password, read from a file\n    writepasswordfile=<path>  WRITE-tier password, read from a file\n    adminpasswordfile=<path>  ADMIN-tier password, read from a file\n    shellpasswordfile=<path>  SHELL-tier password, read from a file\n    config=<path>           config directory or file\n\n`readpassword=<pw>` (and write/admin/shell) also work, but a password on the command line is visible to every local user in `ps` and lands in shell history — prefer the `*passwordfile=` forms above, or persist one with `shibafileserver setpassword <level>`.\n\nEvery key `settings::CONFIG_KEYS` declares is accepted this way; see docs/configuration.md for the full list.\n\nFLAGS (bare, no `=`):\n    disabledelete, disablepermanentdelete, enablewebdav, restrictsymlinktargets, ... — see `SiteConfig::ALL` in docs/configuration.md for the full table.\n\nSUBCOMMANDS:\n    doctor [args...]        report on the resolved configuration and exit\n    backup [path]           archive every state file and exit\n    restore <path>          restore state files from an archive and exit\n    newtoken                mint an API token and exit\n    peerpins [forget <ip>]  list or drop pinned peer certificates\n    newtotp                 mint a shell second-factor secret and exit\n    install-service [path]  print a service-manager unit for this install\n    setpassword <level>     persist a password (read/write/admin/shell) from stdin\n\nshibafileserver --help | -h      show this text and exit\nshibafileserver --version | -V   show the version and exit\n",
+    ""
+  ],
+  "bogusflag": [
+    2,
+    "",
+    "shibafileserver: unrecognized argument 'bogusflag'\nRun 'shibafileserver --help' for the list of accepted arguments.\n"
+  ],
+  "disbaledelete": [
+    2,
+    "",
+    "shibafileserver: unrecognized argument 'disbaledelete'\n  did you mean 'disabledelete'?\nRun 'shibafileserver --help' for the list of accepted arguments.\n"
+  ],
+  "pfs --help": [
+    2,
+    "",
+    "pfs — command-line client for ShibaFileServer <ver>\n\n  pfs ls [remote-path]\n  pfs get <remote-path> [local-path]\n  pfs put <local-path> [remote-dir]   replaces an existing file of that\n                                      name; the old copy goes to the\n                                      server's trash (restorable)\n  pfs mkdir <remote-path>\n  pfs rm [--permanent] <remote-path>...\n  pfs mv <src>... <dest>              <dest> a folder, or (one <src>) a\n                                      new path to rename to\n  pfs cp <src>... <dest>\n  pfs search <term> [remote-path] [--content]\n  pfs watch <remote-path>\n  pfs share <remote-path> [--days N]\n\nEnvironment:\n  PFS_SERVER   base URL of the server, e.g. http://192.168.1.20:9999\n  PFS_TOKEN    an API token (see `shibafileserver newtoken`), a named\n               account's password, or one of the shared passwords\n  PFS_PIN      certificate fingerprint to pin, for an HTTPS server (or\n               pass --pin <sha256>). Required whenever PFS_SERVER is\n               https://: find the fingerprint in the server's startup\n               log, its QR-code panel, or `shibafileserver doctor`.\n\nThe credential is read from the environment and never from the command\nline: argv is readable by every user on the machine.\n"
+  ],
+  "pfs --version": [
+    1,
+    "",
+    "PFS_SERVER is not set. Point it at the server, e.g.\n  export PFS_SERVER=http://192.168.1.20:9999\n"
+  ],
+  "pfs https, no pin": [
+    1,
+    "",
+    "https://127.0.0.1:1 is HTTPS, but no certificate pin was given. ShibaFileServer signs its own certificate, so pfs cannot verify it without one. Find the fingerprint in the server's startup log, its QR-code panel, or `shibafileserver doctor`, then pass it with --pin <sha256> or PFS_PIN=<sha256>.\n"
+  ],
+  "pfs no PFS_SERVER": [
+    1,
+    "",
+    "PFS_SERVER is not set. Point it at the server, e.g.\n  export PFS_SERVER=http://192.168.1.20:9999\n"
+  ],
+  "pfs no PFS_TOKEN": [
+    1,
+    "",
+    "/_fileapi/getfolders answered HTTP 403 Forbidden: {\"error\":\"a credential is required\"}\n"
+  ],
+  "pfs no args": [
+    2,
+    "",
+    "pfs — command-line client for ShibaFileServer <ver>\n\n  pfs ls [remote-path]\n  pfs get <remote-path> [local-path]\n  pfs put <local-path> [remote-dir]   replaces an existing file of that\n                                      name; the old copy goes to the\n                                      server's trash (restorable)\n  pfs mkdir <remote-path>\n  pfs rm [--permanent] <remote-path>...\n  pfs mv <src>... <dest>              <dest> a folder, or (one <src>) a\n                                      new path to rename to\n  pfs cp <src>... <dest>\n  pfs search <term> [remote-path] [--content]\n  pfs watch <remote-path>\n  pfs share <remote-path> [--days N]\n\nEnvironment:\n  PFS_SERVER   base URL of the server, e.g. http://192.168.1.20:9999\n  PFS_TOKEN    an API token (see `shibafileserver newtoken`), a named\n               account's password, or one of the shared passwords\n  PFS_PIN      certificate fingerprint to pin, for an HTTPS server (or\n               pass --pin <sha256>). Required whenever PFS_SERVER is\n               https://: find the fingerprint in the server's startup\n               log, its QR-code panel, or `shibafileserver doctor`.\n\nThe credential is read from the environment and never from the command\nline: argv is readable by every user on the machine.\n"
+  ],
+  "pfs unknown command": [
+    2,
+    "",
+    "Unknown command: frob\npfs — command-line client for ShibaFileServer <ver>\n\n  pfs ls [remote-path]\n  pfs get <remote-path> [local-path]\n  pfs put <local-path> [remote-dir]   replaces an existing file of that\n                                      name; the old copy goes to the\n                                      server's trash (restorable)\n  pfs mkdir <remote-path>\n  pfs rm [--permanent] <remote-path>...\n  pfs mv <src>... <dest>              <dest> a folder, or (one <src>) a\n                                      new path to rename to\n  pfs cp <src>... <dest>\n  pfs search <term> [remote-path] [--content]\n  pfs watch <remote-path>\n  pfs share <remote-path> [--days N]\n\nEnvironment:\n  PFS_SERVER   base URL of the server, e.g. http://192.168.1.20:9999\n  PFS_TOKEN    an API token (see `shibafileserver newtoken`), a named\n               account's password, or one of the shared passwords\n  PFS_PIN      certificate fingerprint to pin, for an HTTPS server (or\n               pass --pin <sha256>). Required whenever PFS_SERVER is\n               https://: find the fingerprint in the server's startup\n               log, its QR-code panel, or `shibafileserver doctor`.\n\nThe credential is read from the environment and never from the command\nline: argv is readable by every user on the machine.\n"
+  ]
+}

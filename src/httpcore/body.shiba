@@ -1,0 +1,320 @@
+//! Request bodies: `Content-Length` and `Transfer-Encoding: chunked`.
+//!
+//! A body reads from the connection on demand rather than into a buffer up
+//! front, which is what lets a 256 MiB upload stream past a server that only
+//! ever wants the first megabyte. It holds the connection's reader *and* its
+//! writer because `Expect: 100-continue` must be answered on the same
+//! connection before the client will send the body.
+use std::time::Duration
+
+use pkg::httpcore::conn::Conn
+use pkg::util::error::SfsError
+
+/// How long a request may take to finish sending its body.
+///
+/// The body sets it when it is built: the idle timeout the connection loop
+/// arms is short enough to close a kept-alive socket, and far too short for a
+/// phone uploading over a slow link. It lives here rather than in the server
+/// because the body is what the deadline applies to.
+pub const BODY_TIMEOUT: Duration = Duration::new(120, 0)
+
+/// How a body's length is known.
+pub enum BodyKind {
+    /// No body at all.
+    Empty
+    /// Exactly this many bytes follow.
+    Sized(usize)
+    /// Chunked transfer coding (RFC 9112 §7.1).
+    Chunked
+}
+
+/// The largest chunk-size line accepted, so a client cannot make the server
+/// buffer without bound before the first byte of a chunk.
+const MAX_CHUNK_LINE: usize = 1024
+
+/// The largest number of trailers accepted after the last chunk.
+const MAX_TRAILERS: usize = 100
+
+pub struct Body<'a> {
+    conn: &'a mut Conn
+    kind: BodyKind
+    left: usize
+    /// Whether the 100-continue interim response still owes the client.
+    interim: bool
+    /// Set once the body has been read to its end, or the client's framing
+    /// broke. A connection whose body was not consumed cannot be reused.
+    finished: bool
+    /// Whether the client's framing was broken, which forbids keep-alive.
+    broken: bool
+}
+
+impl<'a> Body<'a> {
+    pub fn new(conn: &'a mut Conn, kind: BodyKind, expect_continue: bool) -> Body<'a> {
+        // A body arrives on a different clock from a request line: the idle
+        // timeout is 30 s and an upload may take minutes.
+        let _ = conn.set_read_timeout(Some(BODY_TIMEOUT))
+        let left = match kind {
+            BodyKind::Sized(count) => count
+            _ => 0
+        }
+        let finished = match kind {
+            BodyKind::Empty => true
+            _ => false
+        }
+        Body {
+            conn,
+            kind,
+            left,
+            interim: expect_continue,
+            finished,
+            broken: false,
+        }
+    }
+    /// Bytes still owed for a sized body; 0 for chunked and empty ones, where
+    /// only [`Body::is_finished`] answers.
+    pub fn remaining(&self) -> usize {
+        self.left
+    }
+    /// Whether every byte the client promised has been read.
+    pub fn is_finished(&self) -> bool {
+        self.finished
+    }
+    /// Whether the client's framing broke, so the connection cannot be reused.
+    pub fn is_broken(&self) -> bool {
+        self.broken
+    }
+    /// Reads up to `buffer.len()` bytes, 0 meaning the body has ended.
+    pub fn read(&mut self, buffer: &mut [u8]) -> Result<usize, SfsError> {
+        if self.finished || self.broken || buffer.is_empty() {
+            return Ok(0)
+        }
+        match self.kind {
+            BodyKind::Empty => Ok(0)
+            BodyKind::Sized(_) => self.read_sized(buffer)
+            BodyKind::Chunked => self.read_chunked(buffer)
+        }
+    }
+    /// The whole body, refusing one longer than `limit` with `too-large`.
+    ///
+    /// A refusal still drains what the client promised, so the connection can
+    /// be reused: the client has already sent those bytes and would otherwise
+    /// read the response as the answer to its next request.
+    pub fn read_all(&mut self, limit: usize) -> Result<Vec<u8>, SfsError> {
+        let mut out = Vec::new()
+        let mut chunk = [0u8; 16384]
+        loop {
+            let got = self.read(&mut chunk)?
+            if got == 0 {
+                break
+            }
+            if out.len() + got > limit {
+                self.drain()
+                return Err(
+                    SfsError::new("too-large", format("request body is larger than {limit} bytes")),
+                )
+            }
+            out.extend_from_slice(&chunk[..got])
+        }
+        Ok(out)
+    }
+    /// The whole body as UTF-8 text, replacing anything invalid rather than
+    /// failing, which is what a log line or a form field wants.
+    pub fn read_text(&mut self, limit: usize) -> Result<String, SfsError> {
+        let bytes = self.read_all(limit)?
+        Ok(String::from_utf8_lossy(&bytes))
+    }
+    /// Reads and discards whatever is left, so the connection stays reusable.
+    pub fn drain(&mut self) {
+        let mut chunk = [0u8; 16384]
+        loop {
+            match self.read(&mut chunk) {
+                Ok(0) => return
+                Ok(_) => {}
+                Err(_) => return
+            }
+        }
+    }
+    /// Answers `Expect: 100-continue` the first time a body byte is wanted.
+    fn begin(&mut self) -> Result<(), SfsError> {
+        if !self.interim {
+            return Ok(())
+        }
+        self.interim = false
+        match self.conn.write_all(b"HTTP/1.1 100 Continue\r\n\r\n") {
+            Ok(_) => match self.conn.flush() {
+                Ok(_) => Ok(())
+                Err(why) => {
+                    self.broken = true
+                    Err(SfsError::new("io-failed", why.to_string()))
+                }
+            }
+            Err(why) => {
+                self.broken = true
+                Err(SfsError::new("io-failed", why.to_string()))
+            }
+        }
+    }
+    fn read_sized(&mut self, buffer: &mut [u8]) -> Result<usize, SfsError> {
+        self.begin()?
+        if self.left == 0 {
+            self.finished = true
+            return Ok(0)
+        }
+        let want = if self.left < buffer.len() {
+            self.left
+        } else {
+            buffer.len()
+        }
+        match self.conn.read(&mut buffer[..want]) {
+            Ok(0) => {
+                // The client promised more than it sent, so the connection is
+                // no longer in a known state.
+                self.broken = true
+                Err(SfsError::new("invalid-request", "body ended early"))
+            }
+            Ok(got) => {
+                self.left -= got
+                if self.left == 0 {
+                    self.finished = true
+                }
+                Ok(got)
+            }
+            Err(why) => {
+                self.broken = true
+                Err(SfsError::new("io-failed", why.to_string()))
+            }
+        }
+    }
+    fn read_chunked(&mut self, buffer: &mut [u8]) -> Result<usize, SfsError> {
+        self.begin()?
+        if self.left == 0 && !self.read_chunk_size()? {
+            return Ok(0)
+        }
+        let want = if self.left < buffer.len() {
+            self.left
+        } else {
+            buffer.len()
+        }
+        match self.conn.read(&mut buffer[..want]) {
+            Ok(0) => {
+                self.broken = true
+                Err(SfsError::new("invalid-request", "chunked body ended early"))
+            }
+            Ok(got) => {
+                self.left -= got
+                if self.left == 0 {
+                    // The CRLF that closes the chunk is part of the framing,
+                    // not the payload.
+                    if !self.skip_crlf()? {
+                        return Ok(got)
+                    }
+                }
+                Ok(got)
+            }
+            Err(why) => {
+                self.broken = true
+                Err(SfsError::new("io-failed", why.to_string()))
+            }
+        }
+    }
+    /// Reads the next chunk-size line into `self.left`, and the trailers once
+    /// the last chunk has been seen. False means the body has ended.
+    fn read_chunk_size(&mut self) -> Result<bool, SfsError> {
+        loop {
+            let line = self.read_line(MAX_CHUNK_LINE)?
+            if line.is_empty() {
+                // A stray blank line before a size is tolerated: RFC 9112 lets
+                // a sender add one, and it costs a loop iteration to accept.
+                continue
+            }
+            let size_text = match line.find(';') {
+                Some(at) => line[..at].trim()
+                None => line.trim()
+            }
+            let Some(size) = parse_hex(size_text) else {
+                self.broken = true
+                return Err(SfsError::new("invalid-request", format("bad chunk size `{size_text}`")))
+            }
+            if size == 0 {
+                self.read_trailers()?
+                self.finished = true
+                return Ok(false)
+            }
+            self.left = size
+            return Ok(true)
+        }
+    }
+    /// Reads and discards the trailer section, which ends at a blank line.
+    fn read_trailers(&mut self) -> Result<(), SfsError> {
+        let mut seen = 0
+        loop {
+            let line = self.read_line(MAX_CHUNK_LINE)?
+            if line.is_empty() {
+                return Ok(())
+            }
+            seen += 1
+            if seen > MAX_TRAILERS {
+                self.broken = true
+                return Err(SfsError::new("invalid-request", "too many trailers"))
+            }
+        }
+    }
+    /// Consumes the CRLF closing a chunk. False when it was not there, which
+    /// ends the body: the client's framing is broken.
+    fn skip_crlf(&mut self) -> Result<bool, SfsError> {
+        let line = self.read_line(2)?
+        if line.is_empty() {
+            return Ok(true)
+        }
+        self.broken = true
+        Err(SfsError::new("invalid-request", "chunk is not CRLF-terminated"))
+    }
+    /// One CRLF-terminated line without its terminator.
+    fn read_line(&mut self, limit: usize) -> Result<String, SfsError> {
+        let mut bytes: Vec<u8> = Vec::new()
+        loop {
+            let mut byte = [0u8; 1]
+            match self.conn.read(&mut byte) {
+                Ok(0) => {
+                    self.broken = true
+                    return Err(SfsError::new("invalid-request", "body ended early"))
+                }
+                Ok(_) => {}
+                Err(why) => {
+                    self.broken = true
+                    return Err(SfsError::new("io-failed", why.to_string()))
+                }
+            }
+            if byte[0] == b'\n' {
+                break
+            }
+            bytes.push(byte[0])
+            if bytes.len() > limit {
+                self.broken = true
+                return Err(SfsError::new("invalid-request", "body line is too long"))
+            }
+        }
+        if bytes.last() == Some(&13u8) {
+            bytes.pop()
+        }
+        Ok(String::from_utf8_lossy(&bytes))
+    }
+}
+
+/// A hex chunk size, refusing anything but hex digits.
+fn parse_hex(text: &str) -> Option<usize> {
+    if text.is_empty() {
+        return None
+    }
+    let mut value = 0usize
+    for byte in text.as_bytes() {
+        let digit = match *byte {
+            b'0'..=b'9' => *byte - 48
+            b'a'..=b'f' => *byte - 97 + 10
+            b'A'..=b'F' => *byte - 65 + 10
+            _ => return None
+        }
+        value = value * 16 + digit as usize
+    }
+    Some(value)
+}

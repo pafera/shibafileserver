@@ -1,0 +1,159 @@
+//! POSIX shell word splitting.
+//!
+//! No shell is ever invoked: the split produces argv and `exec` takes it. The
+//! rules are the ones an operator typing into the box expects — whitespace
+//! separates, quotes group, a backslash escapes — and nothing else. There is no
+//! expansion, no globbing, no `$VAR` and no command substitution, which is the
+//! whole point: a `$` in an argument is refused by the policy rather than
+//! quietly expanded by a shell nobody asked for.
+pub fn split(text: &str) -> Result<Vec<String>, String> {
+    let chars: Vec<char> = text.chars().collect()
+    let mut words: Vec<String> = Vec::new()
+    let mut current = String::new()
+    let mut have_word = false
+    let mut index = 0
+    while index < chars.len() {
+        let ch = chars[index]
+        if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+            if have_word {
+                words.push(current.clone())
+                current = String::new()
+                have_word = false
+            }
+            index += 1
+            continue
+        }
+        have_word = true
+        if ch == '\'' {
+            index += 1
+            let mut closed = false
+            while index < chars.len() {
+                if chars[index] == '\'' {
+                    closed = true
+                    index += 1
+                    break
+                }
+                current.push(chars[index])
+                index += 1
+            }
+            if !closed {
+                return Err("missing closing quote")
+            }
+            continue
+        }
+        if ch == '"' {
+            index += 1
+            let mut closed = false
+            while index < chars.len() {
+                let inner = chars[index]
+                if inner == '"' {
+                    closed = true
+                    index += 1
+                    break
+                }
+                // Inside double quotes a backslash is special only before
+                // these five; anywhere else it is a literal backslash, which
+                // is what POSIX says and what `shell_words` does.
+                if inner == '\\' && index + 1 < chars.len() {
+                    let next = chars[index + 1]
+                    if next == '"' || next == '\\' || next == '$' || next == '`' {
+                        current.push(next)
+                        index += 2
+                        continue
+                    }
+                    if next == '\n' {
+                        index += 2
+                        continue
+                    }
+                }
+                current.push(inner)
+                index += 1
+            }
+            if !closed {
+                return Err("missing closing quote")
+            }
+            continue
+        }
+        if ch == '\\' {
+            if index + 1 >= chars.len() {
+                return Err("missing character after backslash")
+            }
+            current.push(chars[index + 1])
+            index += 2
+            continue
+        }
+        current.push(ch)
+        index += 1
+    }
+    if have_word {
+        words.push(current.clone())
+    }
+    Ok(words)
+}
+
+#[test]
+fn whitespace_separates_and_quotes_group() {
+    let Ok(parts) = split("rsync -a 'a b' c") else {
+        panic("a well-formed line splits")
+    }
+    assert(parts.len() == 4, "three arguments, one of them quoted")
+    assert(parts[2] == "a b", "a quoted space stays inside the word")
+}
+
+#[test]
+fn adjacent_segments_join_into_one_word() {
+    let Ok(parts) = split("a'b'c\"d\"") else {
+        panic("mixed quoting is well-formed")
+    }
+    assert(parts.len() == 1, "quoting does not break a word")
+    assert(parts[0] == "abcd", "the segments concatenate")
+}
+
+#[test]
+fn an_empty_quoted_word_survives() {
+    let Ok(parts) = split("a '' b") else {
+        panic("an empty quote is well-formed")
+    }
+    assert(parts.len() == 3, "the empty argument is still an argument")
+    assert(parts[1].is_empty(), "and it is empty, not dropped")
+}
+
+#[test]
+fn an_unterminated_quote_is_an_error() {
+    let Err(why) = split("rsync 'a b") else {
+        panic("an unterminated quote cannot be guessed at")
+    }
+    assert(why == "missing closing quote", "the reason names the fault")
+    let Err(why) = split("rsync \"a") else {
+        panic("nor can an unterminated double quote")
+    }
+    assert(why == "missing closing quote", "same reason")
+}
+
+#[test]
+fn a_backslash_escapes_the_next_character() {
+    let Ok(parts) = split("a\\ b") else {
+        panic("an escaped space is well-formed")
+    }
+    assert(parts.len() == 1, "an escaped space does not separate")
+    assert(parts[0] == "a b", "and the backslash is gone")
+}
+
+#[test]
+fn nothing_is_expanded() {
+    // The whole reason a shell is never invoked: `$` reaches the policy as a
+    // metacharacter and is refused there, rather than being expanded here.
+    let Ok(parts) = split("echo $HOME `id`") else {
+        panic("expansion syntax is still well-formed text")
+    }
+    assert(parts.len() == 3, "three literal words")
+    assert(parts[1] == "$HOME", "a dollar sign is a character, not a variable")
+}
+
+#[test]
+fn an_empty_line_has_no_words() {
+    let Ok(parts) = split("   ") else {
+        panic("whitespace is well-formed")
+    }
+    assert(parts.is_empty(), "whitespace alone is no command")
+}

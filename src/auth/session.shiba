@@ -1,0 +1,254 @@
+//! The session cookie.
+//!
+//! The value is signed JSON, not encrypted. It carries nothing secret from the
+//! reader except the CSRF token, which the page hands to the browser anyway,
+//! and the cookie is `HttpOnly`.
+use std::json
+
+use pkg::auth::scope::AccessLevel
+use pkg::crypto
+use pkg::httpcore::request::Request
+use pkg::sys::rand
+use pkg::util::base64
+use pkg::util::hex
+
+/// How far in the future an `issued_at` may be before the cookie is stale.
+/// A clock a few minutes off is normal; an hour is not.
+pub const FUTURE_SKEW_SECS: i64 = 300
+
+/// The state one cookie carries.
+#[derive(Clone, Serialize)]
+pub struct Session {
+    /// `None` for a visitor who has not signed in.
+    #[json(with = "level_text")]
+    pub access_level: Option<AccessLevel>
+    /// `passwordepoch` at the time of issue: a bump revokes the cookie.
+    pub issued_at_epoch: i64
+    pub issued_at: i64
+    /// The id `revokesessions` can name, 32 hex characters.
+    pub sid: String
+    pub user_name: String
+    /// The account's scope under the served root, `""` for the root itself.
+    pub user_root: String
+    pub account_stamp: String
+    /// 64 hex characters; the page hands it out and every mutating request
+    /// echoes it back.
+    pub csrf_token: String
+    /// Share tokens this browser has entered the password for. The cookie is
+    /// the natural place: it is already signed, `HttpOnly` and
+    /// `SameSite=Strict`, and a share recipient has no account, so nothing
+    /// else on the request could carry the fact. It holds the token, never the
+    /// password.
+    pub unlocked_shares: Vec<String>
+}
+
+impl Session {
+    /// A visitor with no credential: the state a page render hands out.
+    pub fn visitor(now: i64, epoch: i64) -> Session {
+        Session {
+            access_level: None,
+            issued_at_epoch: epoch,
+            issued_at: now,
+            sid: rand::hex_text(16),
+            user_name: String::new(),
+            user_root: String::new(),
+            account_stamp: String::new(),
+            csrf_token: rand::hex_text(32),
+            unlocked_shares: Vec::new(),
+        }
+    }
+    /// A signed-in session at `level`.
+    pub fn signed_in(
+        level: AccessLevel,
+        user_name: &str,
+        user_root: &str,
+        account_stamp: &str,
+        now: i64,
+        epoch: i64,
+    ) -> Session {
+        let mut session = Session::visitor(now, epoch)
+        session.access_level = Some(level)
+        session.user_name = user_name.to_string()
+        session.user_root = user_root.to_string()
+        session.account_stamp = account_stamp.to_string()
+        session
+    }
+    /// Whether the cookie names a tier at all.
+    pub fn is_signed_in(&self) -> bool {
+        self.access_level.is_some()
+    }
+}
+
+/// Whether the cookie may carry `Secure`: TLS, or the operator's word.
+///
+/// A cookie that crosses a network in the clear is a session anyone on the path
+/// can take over, so TLS forces the flag on rather than leaving it to the
+/// operator to remember.
+pub fn secure_cookie() -> bool {
+    if pkg::tls_setup::active() {
+        return true
+    }
+    match std::env::var("SHIBAFILESERVER_SECURE_COOKIE") {
+        Ok(text) => {
+            let lowered = text.to_lowercase()
+            lowered == "1" || lowered == "true" || lowered == "yes" || lowered == "on"
+        }
+        Err(_) => false
+    }
+}
+
+/// The cookie a server on `port` uses, which is what keeps two servers on one
+/// host from sharing a login.
+pub fn cookie_name(port: u16) -> String {
+    format("shiba_{port}")
+}
+
+/// The signed value of `session`: base64url JSON, a dot, base64url MAC.
+pub fn encode(session: &Session, key_hex: &str) -> String {
+    let payload = json::to_string(&session.to_json())
+    let mac = sign(payload.as_bytes(), key_hex)
+    let mut out = base64::encode_url_safe(payload.as_bytes())
+    out.push('.')
+    out.push_str(&base64::encode_url_safe(&mac[..]))
+    out
+}
+
+/// The session `value` carries, or `None` when it was not signed with
+/// `key_hex` or does not parse.
+pub fn decode(value: &str, key_hex: &str) -> Option<Session> {
+    let at = value.find('.')?
+    let Ok(payload) = base64::decode_url_safe(&value[..at]) else {
+        return None
+    }
+    let Ok(given) = base64::decode_url_safe(&value[at + 1..]) else {
+        return None
+    }
+    let expected = sign(&payload[..], key_hex)
+    if !crypto::ct_eq(&given[..], &expected[..]) {
+        return None
+    }
+    let Ok(text) = String::from_utf8(payload) else {
+        return None
+    }
+    let Ok(value) = json::parse(&text) else {
+        return None
+    }
+    let level_text = text_of(&value, "access_level")
+    let level = if level_text.is_empty() {
+        None
+    } else {
+        AccessLevel::parse(&level_text)
+    }
+    let mut unlocked_shares: Vec<String> = Vec::new()
+    if let Some(found) = value.get("unlocked_shares") {
+        if let Some(items) = found.as_array() {
+            for item in items {
+                if let Some(text) = item.as_str() {
+                    unlocked_shares.push(text.to_string())
+                }
+            }
+        }
+    }
+    Some(
+        Session {
+            access_level: level,
+            issued_at_epoch: number_of(&value, "issued_at_epoch"),
+            issued_at: number_of(&value, "issued_at"),
+            sid: text_of(&value, "sid"),
+            user_name: text_of(&value, "user_name"),
+            user_root: text_of(&value, "user_root"),
+            account_stamp: text_of(&value, "account_stamp"),
+            csrf_token: text_of(&value, "csrf_token"),
+            unlocked_shares,
+        },
+    )
+}
+
+/// The `Set-Cookie` value that stores `session`.
+pub fn set_cookie(
+    session: &Session,
+    key_hex: &str,
+    name: &str,
+    path: &str,
+    max_age_secs: i64,
+    secure: bool,
+) -> String {
+    let mut out = format(
+        "{name}={}; Path={path}; HttpOnly; SameSite=Strict; Max-Age={max_age_secs}",
+        encode(session, key_hex),
+    )
+    if secure {
+        out.push_str("; Secure")
+    }
+    out
+}
+
+/// The `Set-Cookie` value that drops the cookie.
+pub fn clear_cookie(name: &str, path: &str) -> String {
+    format("{name}=; Path={path}; HttpOnly; SameSite=Strict; Max-Age=0")
+}
+
+/// The session the request's cookie carries, when its MAC verifies.
+pub fn from_request(request: &Request, key_hex: &str, name: &str) -> Option<Session> {
+    let cookie = request.header("Cookie")?
+    let value = cookie_value(cookie, name)
+    match value {
+        Some(found) => decode(&found, key_hex)
+        None => None
+    }
+}
+
+/// The value of cookie `name` in a `Cookie` header.
+pub fn cookie_value(header: &str, name: &str) -> Option<String> {
+    for part in header.split(';') {
+        let trimmed = part.trim()
+        let Some(at) = trimmed.find('=') else {
+            continue
+        }
+        if trimmed[..at].trim() == name {
+            return Some(trimmed[at + 1..].trim().to_string())
+        }
+    }
+    None
+}
+
+/// The MAC of `bytes` under the session key.
+fn sign(bytes: &[u8], key_hex: &str) -> [u8; 32] {
+    let key = hex::decode(key_hex).unwrap_or_default()
+    crypto::hmac_sha256(&key[..], bytes)
+}
+
+/// An access level on the wire: its name, or `""` for none.
+mod level_text {
+    use std::json
+
+    use pkg::auth::scope::AccessLevel
+
+    pub fn to_json(value: &Option<AccessLevel>) -> json::Value {
+        match value {
+            Some(found) => json::Value::text(found.as_str())
+            None => json::Value::text("")
+        }
+    }
+}
+
+fn text_of(value: &json::Value, name: &str) -> String {
+    match value.get(name) {
+        Some(found) => {
+            match found.as_str() {
+                Some(text) => text.to_string()
+                None => String::new()
+            }
+        }
+        None => String::new()
+    }
+}
+
+fn number_of(value: &json::Value, name: &str) -> i64 {
+    match value.get(name) {
+        Some(found) => {
+            found.as_i64().unwrap_or(0)
+        }
+        None => 0
+    }
+}

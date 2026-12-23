@@ -1,0 +1,27 @@
+{
+  "name": "shibafileserver-frontend",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:js": "node scripts/build-js.mjs",
+    "verify:js": "node scripts/build-js.mjs --check",
+    "build:codemirror": "node scripts/build-codemirror.mjs",
+    "verify:codemirror": "node scripts/build-codemirror.mjs --check"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  },
+  "dependencies": {
+    "@codemirror/autocomplete": "^6.20.3",
+    "@codemirror/commands": "^6.11.0",
+    "@codemirror/language": "^6.12.4",
+    "@codemirror/language-data": "^6.5.2",
+    "@codemirror/legacy-modes": "^6.5.4",
+    "@codemirror/search": "^6.7.2",
+    "@codemirror/state": "^6.7.2",
+    "@codemirror/view": "^6.43.10",
+    "@lezer/highlight": "^1.2.3",
+    "codemirror": "^6.0.2"
+  },
+  "license": "GPL-3.0-or-later"
+}

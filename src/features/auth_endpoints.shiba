@@ -1,0 +1,570 @@
+//! The endpoints that hand out a session.
+//!
+//! `login` (with its logout, TOTP and throttle arms), `csrftoken`, `setup` and
+//! `revokesessions`. The gates they share — CSRF, the tier, the feature flag —
+//! are not repeated here: `auth::policy` applies them before the handler runs.
+use std::fs
+use std::json
+
+use pkg::auth::access
+use pkg::auth::ratelimit
+use pkg::auth::revocations
+use pkg::auth::scope::AccessLevel
+use pkg::auth::scope::Principal
+use pkg::auth::session
+use pkg::auth::session::Session
+use pkg::auth::totp
+use pkg::config::load::StaticConfig
+use pkg::config::paths
+use pkg::crypto
+use pkg::crypto::argon2
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::sys::time
+use pkg::util::log
+
+/// The shortest write password `setup` accepts: below it the per-address
+/// limiter is the only thing between the server and a guess.
+const MIN_SETUP_PASSWORD: usize = 8
+
+/// The fields `POST /_fileapi/login` accepts.
+struct LoginBody {
+    password: String
+    logout: i64
+    totp: String
+}
+
+/// The fields `POST /_fileapi/setup` accepts.
+struct SetupBody {
+    writepassword: String
+    readpassword: String
+    shellpassword: String
+    serverroot: String
+    token: String
+}
+
+/// `POST|OPTIONS /_fileapi/login`.
+pub fn login(context: &Context, request: &mut Request) -> Response {
+    if request.method == "OPTIONS" {
+        let mut response = Response::ok_empty()
+        apply_cors(context, &mut response)
+        return response
+    }
+    let now = time::now_unix()
+    let body = request.read_json_default()?
+    let parsed = parse_login(&body).or_code("invalid-request")?
+    let config = context.config()
+    let mut current = match access::cookie_session(context, request) {
+        Some(found) => found
+        None => Session::visitor(now, config.passwordepoch)
+    }
+    if parsed.logout != 0 {
+        // A copy of this cookie must not outlive the logout.
+        let until = now + access::max_age_secs(config.sessionmaxagehours)
+        revocations::revoke(&current.sid, until)
+        current.access_level = None
+        current.user_name = String::new()
+        current.user_root = String::new()
+        current.account_stamp = String::new()
+        return login_state_response(context, &current, now)
+    }
+    let Some(credential) = access::verified(
+        context,
+        &request.peer,
+        &parsed.password,
+        now,
+        false,
+    ) else {
+        let bucket = ratelimit::bucket_for(&request.peer)
+        if let Err(retry_after) = ratelimit::check(&bucket, Some(&parsed.password), now) {
+            return rate_limited_response(context, retry_after)
+        }
+        return Response::error("bad-credentials", "Wrong password")
+    }
+    // A token is for scripts: logging in with one would turn an expiring,
+    // revocable, scoped bearer into a 24-hour cookie.
+    if credential.is_token {
+        return Response::error(
+            "bad-credentials",
+            "API tokens cannot sign in. Send the token as the X-Shiba-Password header instead.",
+        )
+    }
+    if access::guards(&config, &credential.level) {
+        let secret_text = access::text_key(&config.document, "totpsecret")
+        let secret = totp::usable_secret(&secret_text).unwrap_or_default()
+        if parsed.totp.is_empty() {
+            return totp_response(
+                context,
+                "This server asks for a code from your authenticator app.",
+            )
+        }
+        if !totp::verify(&secret[..], &parsed.totp, now) {
+            return totp_response(
+                context,
+                "That code is not current. Check your authenticator app and try again.",
+            )
+        }
+    }
+    let user_name = if credential.is_account {
+        credential.name.as_str()
+    } else {
+        ""
+    }
+    let mut session = Session::signed_in(
+        credential.level,
+        user_name,
+        &credential.scope,
+        &credential.stamp,
+        now,
+        config.passwordepoch,
+    )
+    // A session that already carried a CSRF token keeps it: the page the
+    // browser is showing still holds the old one.
+    if !current.csrf_token.is_empty() {
+        session.csrf_token = current.csrf_token.clone()
+    }
+    log::write_line(
+        &format("[audit] {} signed in at {} tier", credential.name, credential.level.as_str()),
+    )
+    login_state_response(context, &session, now)
+}
+
+/// `POST /_fileapi/csrftoken`.
+pub fn csrf_token(context: &Context, request: &mut Request) -> Response {
+    if same_origin(request) {} else {
+        return Response::error("permission-denied", "Cross-origin token requests are refused")
+    }
+    let now = time::now_unix()
+    let config = context.config()
+    let session = match access::cookie_session(context, request) {
+        Some(found) => found
+        None => Session::visitor(now, config.passwordepoch)
+    }
+    let object = json!({"csrf_token": session.csrf_token})
+    let mut response = Response::json(200, &object)
+    response.set_header("Cache-Control", "no-store")
+    attach_cookie(context, &session, &mut response)
+    response
+}
+
+/// `POST /_fileapi/setup`: the one-time door that turns an unconfigured server
+/// into a configured one.
+pub fn setup(context: &Context, request: &mut Request) -> Response {
+    let now = time::now_unix()
+    let config = context.config()
+    if config.is_secured() {
+        return Response::error(
+            "permission-denied",
+            "This server is already configured. Change passwords in Settings instead.",
+        )
+    }
+    let body = request.read_json_default()?
+    let parsed = parse_setup(&body).or_code("invalid-request")?
+    if !is_direct_loopback(request) {
+        let bucket = ratelimit::bucket_for(&request.peer)
+        if let Err(retry_after) = ratelimit::check(&bucket, Some(&parsed.token), now) {
+            return rate_limited_response(context, retry_after)
+        }
+        let expected = setup_token(&config)
+        if expected.is_empty() || !crypto::ct_eq(expected.as_bytes(), parsed.token.as_bytes()) {
+            ratelimit::record_attempt(&bucket, now)
+            return Response::error(
+                "permission-denied",
+                "Setup from another machine, or through a proxy, needs the setup code printed in the server's console at startup.",
+            )
+        }
+        ratelimit::clear_attempts(&bucket)
+    }
+    let mut password_length = 0
+    for _ in parsed.writepassword.chars() {
+        password_length += 1
+    }
+    if password_length < MIN_SETUP_PASSWORD {
+        return Response::error(
+            "invalid-request",
+            &format("The write password must be at least {MIN_SETUP_PASSWORD} characters"),
+        )
+    }
+    if !parsed.serverroot.is_empty() {
+        let usable = match fs::metadata(parsed.serverroot.as_str()) {
+            Ok(found) => found.is_dir()
+            Err(_) => false
+        }
+        if !usable {
+            return Response::error("invalid-request", "serverroot must be an existing directory")
+        }
+    }
+    let mut document = config.document.clone()
+    let named: [(&str, &str); 3] = [
+        ("writepassword", &parsed.writepassword),
+        ("readpassword", &parsed.readpassword),
+        ("shellpassword", &parsed.shellpassword),
+    ]
+    for (key, value) in named {
+        if value.is_empty() {
+            continue
+        }
+        let Some(hashed) = argon2::hash_password(value) else {
+            return Response::error("io-failed", "Could not hash the password")
+        }
+        document = with_key(&document, key, json::Value::String(hashed))
+    }
+    if !parsed.serverroot.is_empty() {
+        document = with_key(&document, "serverroot", json::Value::String(parsed.serverroot.clone()))
+    }
+    document = with_key(&document, "passwordepoch", (config.passwordepoch + 1).to_json())
+    if let Err(why) = write_config(context, &document) {
+        return Response::error("io-failed", &why)
+    }
+    ratelimit::forget_trusted()
+    let object = json!({"configured": true, "restartneeded": !parsed.serverroot.is_empty()})
+    Response::json(200, &object)
+}
+
+/// `POST /_fileapi/revokesessions`: bumps `passwordepoch`, which invalidates
+/// every session minted before it.
+pub fn revoke_sessions(context: &Context, request: &mut Request) -> Response {
+    let config = context.config()
+    if request.principal.is_confined(&config.serverroot) {
+        return Response::error(
+            "permission-denied",
+            "A folder-scoped account cannot change server-wide state.",
+        )
+    }
+    let next = config.passwordepoch + 1
+    let document = with_key(&config.document, "passwordepoch", next.to_json())
+    if let Err(why) = write_config(context, &document) {
+        return Response::error("io-failed", &why)
+    }
+    ratelimit::forget_trusted()
+    let now = time::now_unix()
+    let mut session = access::cookie_session(context, request).unwrap_or_else(
+        fn() { Session::visitor(now, next) },
+    )
+    session.access_level = None
+    session.user_name = String::new()
+    session.user_root = String::new()
+    session.account_stamp = String::new()
+    session.issued_at_epoch = next
+    session.issued_at = now
+    let object = json!({"passwordepoch": next, "revoked": true})
+    let mut response = Response::json(200, &object)
+    attach_cookie(context, &session, &mut response)
+    response
+}
+
+/// The `{canread, canwrite, canadmin, canmanage, canshell}` answer, computed
+/// from the session this login produced.
+fn login_state_response(context: &Context, session: &Session, now: i64) -> Response {
+    let config = context.config()
+    let level = access::session_level(session, &config, now)
+    let principal = Principal::scoped("login", level, &config.serverroot, &session.user_root)
+    let canread = principal.can_read(context.reads_require_auth())
+    let canwrite = principal.allows(&AccessLevel::Write)
+    let canadmin = principal.allows(&AccessLevel::Admin)
+    let canshell = principal.allows(&AccessLevel::Shell)
+    let canmanage = canadmin && !principal.is_confined(&config.serverroot)
+    let object = json!({
+        "canread": canread,
+        "canwrite": canwrite,
+        "canadmin": canadmin,
+        "canmanage": canmanage,
+        "canshell": canshell,
+    })
+    let mut response = Response::json(200, &object)
+    attach_cookie(context, session, &mut response)
+    apply_cors(context, &mut response)
+    response
+}
+
+/// The `totprequired` answer, which the login form renders as a code field.
+fn totp_response(context: &Context, message: &str) -> Response {
+    let object = json!({"totprequired": true, "message": message})
+    let mut response = Response::json(200, &object)
+    apply_cors(context, &mut response)
+    response
+}
+
+/// The `429` the login form renders as a countdown.
+fn rate_limited_response(context: &Context, retry_after: i64) -> Response {
+    let wait = match retry_after {
+        w if w < 1 => 1
+        w => w
+    }
+    let mut response = Response::error(
+        "rate-limited",
+        &format("Too many login attempts. Try again in {wait} seconds."),
+    )
+    response.set_header("Retry-After", &format("{wait}"))
+    apply_cors(context, &mut response)
+    response
+}
+
+/// Stores `session` in a `Set-Cookie` on `response`.
+fn attach_cookie(context: &Context, session: &Session, response: &mut Response) {
+    let config = context.config()
+    let name = session::cookie_name(config.port)
+    let path = if config.basepath.is_empty() {
+        "/".to_string()
+    } else {
+        config.basepath.clone()
+    }
+    let max_age = access::max_age_secs(config.sessionmaxagehours)
+    let secure = secure_cookie()
+    let cookie = session::set_cookie(session, &config.sessionkey, &name, &path, max_age, secure)
+    response.set_header("Set-Cookie", &cookie)
+}
+
+/// Whether the cookie may carry `Secure`.
+fn secure_cookie() -> bool {
+    session::secure_cookie()
+}
+
+fn apply_cors(context: &Context, response: &mut Response) {
+    let config = context.config()
+    if config.cors_origin.is_empty() {
+        return
+    }
+    response.set_header("Access-Control-Allow-Origin", &config.cors_origin)
+    response.set_header(
+        "Access-Control-Allow-Headers",
+        "Content-Type, X-Shiba-Password, X-CSRF-Token",
+    )
+    response.set_header("Vary", "Origin")
+}
+
+/// The setup code printed at startup: the first 16 bytes of SHA-256 over a
+/// fixed tag and the session key, as hex.
+pub fn setup_token(config: &StaticConfig) -> String {
+    let mut data: Vec<u8> = Vec::new()
+    data.extend_from_slice(b"shibafileserver-setup-code\0")
+    data.extend_from_slice(config.sessionkey.as_bytes())
+    let digest = crypto::sha256(&data[..])
+    crypto::to_hex(&digest[..16])
+}
+
+/// Whether the request came from the machine the server runs on, with nothing
+/// a proxy could have added.
+fn is_direct_loopback(request: &Request) -> bool {
+    if !is_loopback_peer(&request.peer) {
+        return false
+    }
+    let forwarded: [&str; 6] = [
+        "X-Forwarded-For",
+        "Forwarded",
+        "Via",
+        "X-Real-IP",
+        "X-Client-IP",
+        "True-Client-IP",
+    ]
+    for name in forwarded {
+        if request.header(name).is_some() {
+            return false
+        }
+    }
+    let Some(host) = request.header("Host") else {
+        return false
+    }
+    let hostname = host_without_port(host)
+    let local = hostname == "localhost" || is_ip_literal(&hostname)
+    if !local {
+        return false
+    }
+    for name in ["Origin", "Referer"] {
+        if let Some(value) = request.header(name) {
+            if !refers_locally(value) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn is_loopback_peer(peer: &str) -> bool {
+    let host = if peer.starts_with('[') {
+        match peer.find(']') {
+            Some(at) => &peer[1..at]
+            None => peer
+        }
+    } else {
+        match peer.rfind(':') {
+            Some(at) => &peer[..at]
+            None => peer
+        }
+    }
+    host == "127.0.0.1" || host == "::1" || host == "::ffff:127.0.0.1"
+}
+
+fn host_without_port(host: &str) -> String {
+    if host.starts_with('[') {
+        return match host.find(']') {
+            Some(at) => String::from(&host[1..at])
+            None => host.to_string()
+        }
+    }
+    match host.rfind(':') {
+        Some(at) => String::from(&host[..at])
+        None => host.to_string()
+    }
+}
+
+/// Whether `text` is an IP literal, which is what a direct `Host` may be.
+fn is_ip_literal(text: &str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    for character in text.chars() {
+        let ok = character == '.' || character == ':' || character.is_ascii_digit() ||
+            (character >= 'a' && character <= 'f') ||
+            (character >= 'A' && character <= 'F')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether an `Origin`/`Referer` value names this machine.
+fn refers_locally(value: &str) -> bool {
+    let rest = match value.find("://") {
+        Some(at) => &value[at + 3..]
+        None => value
+    }
+    let authority = match rest.find('/') {
+        Some(at) => &rest[..at]
+        None => rest
+    }
+    let hostname = host_without_port(authority)
+    hostname == "localhost" || hostname == "127.0.0.1" || hostname == "::1"
+}
+
+/// Whether a token request came from this server's own page.
+fn same_origin(request: &Request) -> bool {
+    if let Some(site) = request.header("Sec-Fetch-Site") {
+        if site != "same-origin" && site != "none" {
+            return false
+        }
+        return true
+    }
+    let Some(origin) = request.header("Origin") else {
+        return true
+    }
+    let Some(host) = request.header("Host") else {
+        return false
+    }
+    let rest = match origin.find("://") {
+        Some(at) => &origin[at + 3..]
+        None => origin
+    }
+    let authority = match rest.find('/') {
+        Some(at) => &rest[..at]
+        None => rest
+    }
+    authority == host
+}
+
+/// Writes `document` to the main config file and reloads the snapshot.
+fn write_config(context: &Context, document: &json::Value) -> Result<(), String> {
+    let path = paths::main_config_path()
+    let payload = json::to_string_pretty(document)
+    if let Err(why) = paths::write_atomic(&path, payload.as_bytes()) {
+        return Err(why.message())
+    }
+    if let Some(failure) = context.reload() {
+        return Err(failure)
+    }
+    Ok(())
+}
+
+/// `document` with `key` set to `value`.
+fn with_key(document: &json::Value, key: &str, value: json::Value) -> json::Value {
+    let mut object = match document.as_object() {
+        Some(found) => found.clone()
+        None => json::Object::new()
+    }
+    object.insert(key.to_string(), value)
+    json::Value::Object(object)
+}
+
+fn parse_login(body: &json::Value) -> Result<LoginBody, String> {
+    let Some(object) = body.as_object() else {
+        return Err("expected a JSON object")
+    }
+    let mut password = String::new()
+    let mut logout: i64 = 0
+    let mut totp = String::new()
+    for (key, value) in object.iter() {
+        match key.as_str() {
+            "csrf_token" => {}
+            "password" => {
+                let Some(found) = value.as_str() else {
+                    return Err("invalid type: expected a string for `password`")
+                }
+                password = found.to_string()
+            }
+            "logout" => {
+                let Some(found) = value.as_i64() else {
+                    return Err("invalid type: expected an integer for `logout`")
+                }
+                logout = found
+            }
+            "totp" => {
+                let Some(found) = value.as_str() else {
+                    return Err("invalid type: expected a string for `totp`")
+                }
+                totp = found.to_string()
+            }
+            other => {
+                return Err(
+                    format("unknown field `{other}`, expected one of `password`, `logout`, `totp`"),
+                )
+            }
+        }
+    }
+    Ok(
+        LoginBody {
+            password,
+            logout,
+            totp,
+        },
+    )
+}
+
+fn parse_setup(body: &json::Value) -> Result<SetupBody, String> {
+    let Some(object) = body.as_object() else {
+        return Err("expected a JSON object")
+    }
+    let mut parsed = SetupBody {
+        writepassword: String::new(),
+        readpassword: String::new(),
+        shellpassword: String::new(),
+        serverroot: String::new(),
+        token: String::new(),
+    }
+    for (key, value) in object.iter() {
+        match key.as_str() {
+            "csrf_token" => continue
+            "writepassword" => parsed.writepassword = text_of(value)
+            "readpassword" => parsed.readpassword = text_of(value)
+            "shellpassword" => parsed.shellpassword = text_of(value)
+            "serverroot" => parsed.serverroot = text_of(value)
+            "token" => parsed.token = text_of(value)
+            other => {
+                return Err(
+                    format(
+                        "unknown field `{other}`, expected one of `writepassword`, `readpassword`, `shellpassword`, `serverroot`, `token`",
+                    ),
+                )
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+fn text_of(value: &json::Value) -> String {
+    match value.as_str() {
+        Some(found) => found.to_string()
+        None => String::new()
+    }
+}

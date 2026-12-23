@@ -1,0 +1,554 @@
+//! What a file is, and what may be handed to an external tool.
+//!
+//! Two questions that look like one and are not:
+//!
+//! * "what is this file" — the extension tables in `util::formats`, which also
+//!   drive listing icons, the slideshow and search filters;
+//! * "may this be handed to `magick`" — a smaller set, because some formats are
+//!   decoded by an external interpreter that resolves references written inside
+//!   the file.
+//!
+//! The second question is the reason this module exists. The resolvers, the
+//! scope, `.shibapolicy` and the symlink containment check all run on the path
+//! the client **named**; an `<image href="file:///…">` is a path the client
+//! **wrote**, opened by a delegate long after those checks passed, at the server
+//! process's privilege. One uploaded SVG was enough to read any file on the
+//! machine back out through the READ-tier thumbnail route.
+use std::path::Path
+
+use pkg::sys::fs
+use pkg::util::formats
+
+/// Extensions [`formats::IMAGES`] contains that ImageMagick does not decode
+/// itself: it hands them to an external interpreter — rsvg/Inkscape for markup,
+/// Ghostscript for PostScript and PDF, Graphviz for `dot`/`gv` — and those
+/// interpreters resolve references written inside the file.
+///
+/// Keeping them in [`formats::IMAGES`] is deliberate: that set also drives
+/// listing classification, the slideshow and search filters, where the
+/// extension is a statement about the file and not an instruction to run a
+/// renderer over it.
+const DELEGATED_IMAGES: [&'static str; 30] = [
+    // Sorted: `formats::holds` binary-searches it.
+    "ai",
+    "cdr",
+    "djvu",
+    "dot",
+    "epdf",
+    "epi",
+    "eps",
+    "eps2",
+    "eps3",
+    "epsf",
+    "epsi",
+    "ept",
+    "ept2",
+    "ept3",
+    "gv",
+    "msvg",
+    "mvg",
+    "pango",
+    "pcl",
+    "pdf",
+    "pdfa",
+    "ps",
+    "ps2",
+    "ps3",
+    "rsvg",
+    "svg",
+    "svgz",
+    "wmf",
+    "wmz",
+    "x",
+]
+
+/// Raw camera formats: their coders read only the embedded data and reach no
+/// external delegate, but their magic is either generic TIFF or
+/// vendor-specific, so the input coder is taken from the EXTENSION rather than
+/// from a sniffed magic number.
+const RAW_IMAGE_FORMATS: [&'static str; 19] = [
+    "cr2", "cr3", "crw", "dng", "erf", "k25", "kdc", "mef", "mrw", "nef", "nrw", "orf", "pef",
+    "raf", "raw", "rw2", "sr2", "srf", "x3f",
+]
+
+/// True when this extension may be handed to the image thumbnailer.
+///
+/// [`formats::IMAGES`] minus [`DELEGATED_IMAGES`] — see that constant for why
+/// the two sets are not the same one.
+pub fn thumbnailable_image(extension: &str) -> bool {
+    if !formats::holds(&formats::IMAGES, extension) {
+        return false
+    }
+    !formats::holds(&DELEGATED_IMAGES, extension)
+}
+
+/// True when this extension names a PDF.
+///
+/// A separate question from [`thumbnailable_image`], and deliberately so: `pdf`
+/// is in [`DELEGATED_IMAGES`] and must stay there, because the entry is about
+/// ImageMagick reaching Ghostscript. Thumbnailing a PDF is possible anyway —
+/// through a different tool, given the bytes on a pipe rather than a path — and
+/// that is a different decision from "may this be handed to `magick`", which is
+/// still no.
+pub fn is_pdf_extension(extension: &str) -> bool {
+    extension == "pdf" || extension == "pdfa"
+}
+
+/// True when this extension is an office document converted to PDF for
+/// preview/thumbnails rather than rendered directly.
+pub fn is_office_extension(extension: &str) -> bool {
+    formats::holds(&formats::OFFICE_DOCUMENTS, extension)
+}
+
+/// True when this extension may be handed to ffmpeg as audio: the curated table
+/// only, never a discovered one.
+pub fn transcodable_audio(extension: &str) -> bool {
+    formats::holds(&formats::AUDIOS, extension)
+}
+
+/// True when this extension may be handed to ffmpeg or ffmpegthumbnailer as
+/// video: the curated table only.
+pub fn transcodable_video(extension: &str) -> bool {
+    formats::holds(&formats::VIDEOS, extension)
+}
+
+/// True when the first bytes of a file are those of a format an external
+/// ImageMagick delegate would open.
+///
+/// The extension check above is necessary and **not sufficient**: ImageMagick
+/// identifies an input by sniffing its content, so an SVG saved as
+/// `holiday.png` still reaches the SVG coder. The extension decides which coder
+/// writes the *output*; the magic bytes decide which one reads the input.
+///
+/// Recognises XML/SVG (with or without a leading BOM or whitespace),
+/// PostScript, PDF and gzip — the last because `svgz` is a gzipped SVG and no
+/// raster format this server thumbnails is bare gzip.
+pub fn looks_like_delegated_format(head: &[u8]) -> bool {
+    // Skip a UTF-8 BOM and any leading whitespace, which an XML document may
+    // legally carry and which would otherwise defeat a plain prefix comparison.
+    let mut at = 0
+    if starts_at(head, 0, &[0xEF, 0xBB, 0xBF]) {
+        at = 3
+    }
+    while at < head.len() && is_ascii_space(head[at]) {
+        at += 1
+    }
+    let magic: [&[u8]; 6] = [
+        b"<?xml",  // any XML document, SVG included
+        b"<svg",  // an SVG with no declaration
+        b"<!DOCTYPE",  // …or with a doctype
+        b"%!PS",  // PostScript / EPS
+        b"%PDF",  // PDF, rendered by Ghostscript
+        &[0x1F, 0x8B],  // gzip — svgz, and nothing else we thumbnail
+    ]
+    for &item in &magic {
+        if starts_at(head, at, item) {
+            return true
+        }
+    }
+    false
+}
+
+/// The ImageMagick coder allowed to decode a raster file with these bytes, or
+/// `None` for anything not on the allowlist.
+///
+/// An ALLOWLIST, deliberately: the deny check in
+/// [`looks_like_delegated_format`] names the coders to keep out, this names the
+/// ones to let in, and a format matching neither is refused rather than
+/// sniffed. Covers the raster formats this server actually thumbnails; a rarer
+/// one simply gets no tile.
+fn magic_raster_decoder(head: &[u8]) -> Option<&'static str> {
+    if starts_at(head, 0, &[0xFF, 0xD8, 0xFF]) {
+        return Some("jpeg")
+    }
+    if starts_at(head, 0, &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("png")
+    }
+    if starts_at(head, 0, b"GIF87a") || starts_at(head, 0, b"GIF89a") {
+        return Some("gif")
+    }
+    if starts_at(head, 0, b"RIFF") && starts_at(head, 8, b"WEBP") {
+        return Some("webp")
+    }
+    if starts_at(head, 0, b"BM") {
+        return Some("bmp")
+    }
+    if is_tiff_magic(head) {
+        return Some("tiff")
+    }
+    if starts_at(head, 0, &[0x00, 0x00, 0x01, 0x00]) {
+        return Some("ico")
+    }
+    if starts_at(head, 0, b"8BPS") {
+        return Some("psd")
+    }
+    // ISO-BMFF: `....ftyp<brand>` covers HEIC/HEIF and AVIF.
+    if starts_at(head, 4, b"ftyp") {
+        if starts_at(head, 8, b"avif") || starts_at(head, 8, b"avis") {
+            return Some("avif")
+        }
+        let heif: [&[u8]; 6] = [b"heic", b"heix", b"heim", b"heis", b"mif1", b"msf1"]
+        for &item in &heif {
+            if starts_at(head, 8, item) {
+                return Some("heic")
+            }
+        }
+    }
+    // JPEG XL: bare codestream and the ISO-BMFF container.
+    if starts_at(head, 0, &[0xFF, 0x0A]) ||
+        starts_at(head, 0, &[0x00, 0x00, 0x00, 0x0C, 0x4A, 0x58, 0x4C, 0x20]) {
+        return Some("jxl")
+    }
+    if starts_at(head, 0, &[0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20]) {
+        return Some("jp2")
+    }
+    if starts_at(head, 0, b"qoif") {
+        return Some("qoi")
+    }
+    if starts_at(head, 0, &[0x76, 0x2F, 0x31, 0x01]) {
+        return Some("exr")
+    }
+    // Netpbm: `P` followed by 1..7.
+    if head.len() >= 2 && head[0] == 0x50 && head[1] >= 0x31 && head[1] <= 0x37 {
+        return Some("pnm")
+    }
+    None
+}
+
+/// True when `head` is a little- or big-endian TIFF header.
+fn is_tiff_magic(head: &[u8]) -> bool {
+    starts_at(head, 0, &[0x49, 0x49, 0x2A, 0x00]) || starts_at(head, 0, &[0x4D, 0x4D, 0x00, 0x2A])
+}
+
+/// True when `head` carries the vendor-specific magic of a raw format whose
+/// header is NOT a plain TIFF, matched only against the extension that names
+/// that exact format — a CRW magic under a `.jpg` name still refuses.
+fn raw_vendor_magic_decoder(extension: &str, head: &[u8]) -> bool {
+    match extension {
+        "orf" => starts_at(head, 0, b"IIRO") || starts_at(head, 0, b"IIRS")
+        "rw2" => starts_at(head, 0, b"IIU\0")
+        "raf" => starts_at(head, 0, b"FUJIFILMCCD-RAW")
+        // Olympus/Canon RIFF-style header: a 6-byte prefix, then this tag.
+        "crw" => starts_at(head, 6, b"HEAPCCDR")
+        "mrw" => starts_at(head, 0, b"\0MRM")
+        "x3f" => starts_at(head, 0, b"FOVb")
+        _ => false
+    }
+}
+
+/// The forced-decoder prefix for handing this file to `magick`, or `None` to
+/// refuse it.
+///
+/// ImageMagick otherwise chooses its input coder by SNIFFING content, so a
+/// PostScript body named `photo.jpg` reaches Ghostscript; naming the coder on
+/// the command line (`jpeg:path`) disables that guess. Raw formats take the
+/// coder from their extension: most raws are plain TIFF containers, and the
+/// handful that are not are recognised by their own vendor magic — both gated
+/// on the extension already naming that exact format. Every other format must
+/// match the raster magic allowlist.
+pub fn magick_input_decoder(extension: &str, head: &[u8]) -> Option<String> {
+    let is_raw = formats::holds(&RAW_IMAGE_FORMATS, extension)
+    if is_raw && (is_tiff_magic(head) || raw_vendor_magic_decoder(extension, head)) {
+        return Some(extension.to_string())
+    }
+    match magic_raster_decoder(head) {
+        Some(coder) => Some(coder.to_string())
+        None => None
+    }
+}
+
+/// Whether `path` is a playlist or concat script that ffmpeg would follow to
+/// other files (`#EXTM3U`, `ffconcat`) rather than media.
+pub fn is_ffmpeg_script(path: &str) -> bool {
+    let Ok(head) = fs::read_prefix(path, 64) else {
+        return false
+    }
+    let text = String::from_utf8_lossy(&head)
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start()
+    if trimmed.starts_with("#EXTM3U") {
+        return true
+    }
+    trimmed.to_ascii_lowercase().starts_with("ffconcat")
+}
+
+/// `args` for ffmpeg with `-protocol_whitelist file` before every `-i`,
+/// refusing any input that [`is_ffmpeg_script`] names. An input after
+/// `-f concat` is our own list and is not sniffed.
+pub fn ffmpeg_safe_args(args: &[&str]) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new()
+    let mut forced_concat = false
+    let mut index = 0
+    while index < args.len() {
+        let arg = args[index]
+        if arg == "-f" {
+            let next = if index + 1 < args.len() {
+                args[index + 1]
+            } else {
+                ""
+            }
+            forced_concat = next == "concat"
+            out.push(arg.to_string())
+            index += 1
+            continue
+        }
+        if arg == "-i" {
+            let input = if index + 1 < args.len() {
+                args[index + 1]
+            } else {
+                ""
+            }
+            if !forced_concat && is_ffmpeg_script(input) {
+                return Err(
+                    format("{} is a playlist or concat script, not media.", file_name_of(input)),
+                )
+            }
+            out.push("-protocol_whitelist")
+            out.push("file")
+            out.push("-i")
+            out.push(input.to_string())
+            forced_concat = false
+            index += 2
+            continue
+        }
+        out.push(arg.to_string())
+        index += 1
+    }
+    Ok(out)
+}
+
+/// The last path component of `text`, or `text` itself.
+fn file_name_of(text: &str) -> String {
+    match Path::new(text).file_name() {
+        Some(found) => found.to_string()
+        None => text.to_string()
+    }
+}
+
+/// Whether `bytes` carries `want` starting at `at`.
+fn starts_at(bytes: &[u8], at: usize, want: &[u8]) -> bool {
+    if at + want.len() > bytes.len() {
+        return false
+    }
+    for (index, &item) in want.iter().enumerate() {
+        if bytes[at + index] != item {
+            return false
+        }
+    }
+    true
+}
+
+fn is_ascii_space(byte: u8) -> bool {
+    byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D || byte == 0x0C || byte == 0x0B
+}
+
+#[test]
+fn no_delegated_format_may_be_thumbnailed() {
+    let delegated = [
+        "svg", "svgz", "msvg", "mvg", "rsvg", "pdf", "ps", "eps", "epdf", "ai", "dot", "gv", "wmf",
+        "djvu",
+    ]
+    for &extension in &delegated {
+        assert(
+            formats::holds(&formats::IMAGES, extension),
+            &format("{extension} left the IMAGES set — it must stay listed and classified"),
+        )
+        assert(
+            !thumbnailable_image(extension),
+            &format("{extension} is still handed to ImageMagick, which delegates it"),
+        )
+    }
+}
+
+#[test]
+fn pdf_is_thumbnailed_by_poppler_and_never_by_imagemagick() {
+    assert(is_pdf_extension("pdf"), "pdf is a pdf")
+    assert(is_pdf_extension("pdfa"), "so is pdfa")
+    assert(!is_pdf_extension("png"), "png is not")
+    assert(!thumbnailable_image("pdf"), "PDF reached the ImageMagick path")
+}
+
+#[test]
+fn ordinary_raster_formats_still_thumbnail() {
+    let ordinary = ["jpg", "jpeg", "png", "gif", "webp", "heic", "tif", "bmp", "avif"]
+    for &item in &ordinary {
+        assert(thumbnailable_image(item), &format("{item} stopped being thumbnailable"))
+    }
+}
+
+#[test]
+fn a_delegated_format_is_recognised_by_its_bytes() {
+    assert(
+        looks_like_delegated_format(
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><image xlink:href=\"file:///etc/passwd\"/></svg>",
+        ),
+        "an SVG body is delegated however it is named",
+    )
+    assert(
+        looks_like_delegated_format(b"<?xml version=\"1.0\"?><svg/>"),
+        "an XML declaration is skipped",
+    )
+    assert(
+        looks_like_delegated_format(
+            &[0xEF, 0xBB, 0xBF, 0x20, 0x20, 0x0A, 0x3C, 0x3F, 0x78, 0x6D, 0x6C],
+        ),
+        "a BOM and whitespace are skipped",
+    )
+    assert(looks_like_delegated_format(b"%PDF-1.7"), "PDF")
+    assert(looks_like_delegated_format(b"%!PS-Adobe-3.0 EPSF-3.0"), "PostScript")
+    assert(looks_like_delegated_format(&[0x1F, 0x8B, 0x08]), "svgz is gzip")
+}
+
+#[test]
+fn a_raster_body_is_not_mistaken_for_a_delegated_one() {
+    assert(!looks_like_delegated_format(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]), "jpeg")
+    assert(!looks_like_delegated_format(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]), "png")
+    assert(!looks_like_delegated_format(b"GIF89a"), "gif")
+    assert(!looks_like_delegated_format(b"RIFF\x00\x00\x00\x00WEBP"), "webp")
+    assert(!looks_like_delegated_format(b""), "an empty head is not delegated")
+}
+
+#[test]
+fn postscript_and_ept_are_refused_by_the_allowlist() {
+    let extensions = ["jpg", "png", "webp", "tif", "cr2"]
+    for &extension in &extensions {
+        assert(magick_input_decoder(extension, b"%!PS-Adobe-3.0\n").is_none(), "%! is refused")
+        assert(magick_input_decoder(extension, b"\x04%!PS-Adobe\n").is_none(), "\\x04%! is refused")
+        assert(
+            magick_input_decoder(extension, &[0xC5, 0xD0, 0xD3, 0xC6, 0x00]).is_none(),
+            "EPT binary magic is refused",
+        )
+    }
+}
+
+#[test]
+fn the_decoder_is_taken_from_the_magic_not_the_extension() {
+    match magick_input_decoder("png", &[0xFF, 0xD8, 0xFF, 0xE0]) {
+        Some(found) => assert(found == "jpeg", "a JPEG body decodes as jpeg")
+        None => assert(false, "a JPEG body has a decoder")
+    }
+    match magick_input_decoder("jpg", &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some(found) => assert(found == "png", "a PNG body decodes as png")
+        None => assert(false, "a PNG body has a decoder")
+    }
+    assert(
+        magick_input_decoder("png", b"<?xml version=\"1.0\"?><svg/>").is_none(),
+        "an SVG body is not on the raster allowlist",
+    )
+}
+
+#[test]
+fn allowlisted_raster_formats_get_a_decoder() {
+    assert(magick_input_decoder("jpg", &[0xFF, 0xD8, 0xFF, 0xE0]).is_some(), "jpeg")
+    assert(
+        magick_input_decoder("png", &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]).is_some(),
+        "png",
+    )
+    assert(magick_input_decoder("gif", b"GIF89a").is_some(), "gif")
+    assert(magick_input_decoder("webp", b"RIFF\x00\x00\x00\x00WEBP").is_some(), "webp")
+    assert(magick_input_decoder("bmp", b"BM\x00\x00").is_some(), "bmp")
+    assert(magick_input_decoder("tif", &[0x49, 0x49, 0x2A, 0x00]).is_some(), "tiff")
+    assert(
+        magick_input_decoder(
+            "heic",
+            &[0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63],
+        ).is_some(),
+        "heic",
+    )
+}
+
+#[test]
+fn raw_camera_files_decode_by_extension() {
+    match magick_input_decoder(
+        "cr2",
+        &[0x49, 0x49, 0x2A, 0x00, 0x10, 0x00, 0x00, 0x00, 0x43, 0x52],
+    ) {
+        Some(found) => assert(found == "cr2", "a raw takes its coder from the extension")
+        None => assert(false, "cr2 lost its decoder")
+    }
+    match magick_input_decoder("tif", &[0x49, 0x49, 0x2A, 0x00]) {
+        Some(found) => assert(found == "tiff", "the same header under tif is plain TIFF")
+        None => assert(false, "tif lost its decoder")
+    }
+    assert(
+        magick_input_decoder("cr2", b"%!PS-Adobe").is_none(),
+        "a raw extension does not trust non-TIFF bytes",
+    )
+}
+
+#[test]
+fn non_tiff_raw_formats_decode_by_their_vendor_magic() {
+    match magick_input_decoder("orf", b"IIRSMagic") {
+        Some(found) => assert(found == "orf", "orf vendor magic")
+        None => assert(false, "orf lost its decoder")
+    }
+    match magick_input_decoder("rw2", b"IIU\0\x18\0\0\0") {
+        Some(found) => assert(found == "rw2", "rw2 vendor magic")
+        None => assert(false, "rw2 lost its decoder")
+    }
+    match magick_input_decoder("raf", b"FUJIFILMCCD-RAW 0201") {
+        Some(found) => assert(found == "raf", "raf vendor magic")
+        None => assert(false, "raf lost its decoder")
+    }
+    match magick_input_decoder("crw", b"II\x1a\0\0\0HEAPCCDR") {
+        Some(found) => assert(found == "crw", "crw vendor magic")
+        None => assert(false, "crw lost its decoder")
+    }
+    match magick_input_decoder("mrw", b"\0MRM\0\0\x01\0") {
+        Some(found) => assert(found == "mrw", "mrw vendor magic")
+        None => assert(false, "mrw lost its decoder")
+    }
+    match magick_input_decoder("x3f", b"FOVb\0\0\0\0") {
+        Some(found) => assert(found == "x3f", "x3f vendor magic")
+        None => assert(false, "x3f lost its decoder")
+    }
+}
+
+#[test]
+fn vendor_magic_is_refused_under_the_wrong_extension() {
+    assert(magick_input_decoder("rw2", b"IIRSMagic").is_none(), "an ORF header under rw2")
+    assert(magick_input_decoder("jpg", b"IIRSMagic").is_none(), "an ORF header under jpg")
+    assert(magick_input_decoder("png", b"FOVb\0\0\0\0").is_none(), "an x3f header under png")
+    assert(magick_input_decoder("crw", b"II").is_none(), "a truncated header does not panic")
+}
+
+#[test]
+fn office_extensions_are_exactly_the_stated_ten() {
+    let office = ["docx", "xlsx", "pptx", "odt", "ods", "odp", "rtf", "doc", "xls", "ppt"]
+    for &item in &office {
+        assert(is_office_extension(item), &format("{item} must be an office extension"))
+    }
+    assert(!is_office_extension("pdf"), "a real PDF is not office")
+    assert(!is_office_extension("png"), "an image is not office")
+    assert(!is_office_extension("txt"), "a text file is not office")
+}
+
+#[test]
+fn ffmpeg_inputs_are_whitelisted_and_scripts_refused() {
+    let base = format("{}", std::fs::TempDir::with_prefix("sfs-classify-").unwrap().keep())
+    let media = format("{base}/a.mp4")
+    let hls = format("{base}/b.mp4")
+    let concat = format("{base}/c.srt")
+    let _ = std::fs::write(media.as_str(), b"\0\0\0 ftypisom")
+    let _ = std::fs::write(hls.as_str(), "\u{feff}#EXTM3U\n/etc/passwd\n")
+    let _ = std::fs::write(concat.as_str(), "  ffconcat version 1.0\nfile /etc/passwd\n")
+    match ffmpeg_safe_args(&["-y", "-i", &media, "out.mp4"]) {
+        Ok(found) => {
+            assert(found.len() == 6, "the whitelist is inserted before the input")
+            assert(found[1] == "-protocol_whitelist", "and it is the protocol whitelist")
+            assert(found[2] == "file", "limited to file")
+            assert(found[3] == "-i", "before the input")
+            assert(found[4] == media.as_str(), "which is unchanged")
+        }
+        Err(_) => assert(false, "a real video is accepted")
+    }
+    assert(ffmpeg_safe_args(&["-i", &hls]).is_err(), "a playlist posing as video is refused")
+    assert(
+        ffmpeg_safe_args(&["-i", &media, "-i", &concat]).is_err(),
+        "so is a concat script in the second position",
+    )
+    assert(
+        ffmpeg_safe_args(&["-f", "concat", "-safe", "0", "-i", &concat]).is_ok(),
+        "our own concat list is not sniffed",
+    )
+    let _ = std::fs::remove_dir_all(base.as_str())
+}

@@ -1,0 +1,15 @@
+[
+  {"body": "hello\n", "header Accept-Ranges": "bytes", "header Content-Disposition": "inline; filename=\"a.txt\"", "header Content-Encoding": "identity", "header Content-Length": "6", "header Content-Security-Policy": "sandbox; frame-ancestors 'none'", "header Content-Type": "text/plain; charset=utf-8", "header X-Content-Type-Options": "nosniff", "status": 200},
+  {"body": "hell", "header Content-Length": "4", "header Content-Range": "bytes 0-3/6", "header Content-Type": "text/plain; charset=utf-8", "status": 206},
+  {"body": "lo\n", "header Content-Length": "3", "header Content-Range": "bytes 3-5/6", "status": 206},
+  {"body": "lo\n", "header Content-Length": "3", "header Content-Range": "bytes 3-5/6", "status": 206},
+  {"header Content-Range": "bytes */6", "status": 416},
+  {"header Accept-Ranges": "bytes", "header Content-Length": "6", "header Content-Type": "text/plain; charset=utf-8", "status": 200},
+  {"body": "hello\n", "header Content-Disposition": "attachment; filename=\"a.txt\"", "status": 200},
+  {"body": "<html><body>hi</body></html>\n", "header Content-Security-Policy": "sandbox; frame-ancestors 'none'", "header Content-Type": "text/html; charset=utf-8", "status": 200},
+  {"body": "%PDF-1.4\n%fake pdf\n", "header Content-Disposition": "inline; filename=\"doc.pdf\"", "header Content-Security-Policy": "sandbox; frame-ancestors 'self'", "header Content-Type": "application/pdf", "status": 200},
+  {"body": "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <meta name=\"color-scheme\" content=\"light dark\">\n  <title>Not found</title>\n  <link rel=\"stylesheet\" href=\"/_static/index.css\">\n</head>\n<body>\n  <main class=\"EmptyState Pad50 Center\">\n    <h1>Not found</h1>\n    <p><code>/nope.txt</code> does not exist on this server.</p>\n    <p><a class=\"Color3\" href=\"/\">Back to files</a></p>\n  </main>\n</body>\n</html>", "status": 404},
+  {"body": "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <meta name=\"color-scheme\" content=\"light dark\">\n  <title>Not found</title>\n  <link rel=\"stylesheet\" href=\"/_static/index.css\">\n</head>\n<body>\n  <main class=\"EmptyState Pad50 Center\">\n    <h1>Not found</h1>\n    <p><code>/secret/inside.txt</code> does not exist on this server.</p>\n    <p><a class=\"Color3\" href=\"/\">Back to files</a></p>\n  </main>\n</body>\n</html>", "status": 404},
+  {"status": 304},
+  {"status": 304}
+]

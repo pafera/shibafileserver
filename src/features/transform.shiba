@@ -1,0 +1,475 @@
+//! `/_fileapi/transformimage` — persistent rotate / flip / crop.
+//!
+//! Unlike Convert, this REPLACES the file by default: the user asked for the
+//! photo to be upright, and a second sideways copy beside the first is not what
+//! that means. `mode: "new"` asks for the copy.
+//!
+//! Two tools, chosen by the INPUT rather than by the request: `jpegtran` for a
+//! JPEG that needs exactly one quarter turn or mirror (lossless, and it has no
+//! delegates at all), `magick` for everything else, with the forced decoder
+//! and the private `policy.xml` every other spawn in this server gets.
+use std::json
+use std::process::Command
+use std::time::Duration
+
+use pkg::auth::scope
+use pkg::features::page
+use pkg::features::quota
+use pkg::fsops::naming
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::fsops::upload
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::media::classify
+use pkg::media::generate
+use pkg::media::thumbcache
+use pkg::media::tools
+use pkg::media::transcode
+use pkg::media::transform
+use pkg::sys::fs
+use pkg::sys::proc
+use pkg::util::error::SfsError
+use pkg::util::percent
+
+/// How much of a tool's stderr is kept for the failure line.
+const TOOL_OUTPUT_CAP: usize = 64 * 1024
+
+/// How many names `publish_new` will try before giving up.
+const PUBLISH_TRIES: usize = 16
+
+/// The keys a transform body may carry.
+const KNOWN_KEYS: [&'static str; 6] = ["filepath", "rotate", "flip", "crop", "mode", "csrf_token"]
+
+/// The body `/_fileapi/transformimage` takes.
+///
+/// Fields in the order they are refused; `crop` is read by hand.
+#[derive(Deserialize)]
+struct TransformRequest {
+    #[json(default, error = "invalid type for `filepath`: expected a string")]
+    filepath: String
+    #[json(default, error = "invalid type for `rotate`: expected an integer")]
+    rotate: i64
+    #[json(default, error = "invalid type for `flip`: expected a string")]
+    flip: String
+    #[json(default, error = "invalid type for `mode`: expected a string")]
+    mode: String
+    /// Read by hand after the rest.
+    #[json(skip)]
+    crop: Option<transform::CropRect>
+}
+
+// =====================================================================
+/// `POST /_fileapi/transformimage`.
+pub fn transformimage(context: &Context, request: &mut Request) -> Response {
+    let parsed = parse_transform_request(request)?
+    if parsed.filepath.is_empty() {
+        return Response::error("invalid-request", "Invalid request: filepath is required")
+    }
+    let Ok(decoded) = percent::decode(&parsed.filepath) else {
+        return Response::error("invalid-path", "Invalid path")
+    }
+    let spec = match transform::transform_spec(
+        parsed.rotate,
+        &parsed.flip,
+        parsed.crop,
+        &parsed.mode,
+    ) {
+        Ok(found) => found
+        Err(why) => {
+            return Response::error("invalid-request", &format("Invalid request: {why}"))
+        }
+    }
+    let serverroot = page::served_root(context, request)
+    let flags = context.config().flags
+    let audience = request.principal.audience()
+    // A path that does not resolve is `NotFound`, whose message is the bare
+    // "Not found": the client already knows which file it asked for, and the
+    // response never echoes it back. A replace edits the file the user
+    // selected; a copy only needs it to be readable. `entry_for_write` resolves
+    // a symlink leaf to the link itself, which is what "replace this entry"
+    // means.
+    let fullpath = if spec.replace {
+        let Ok(found) = resolve::entry_for_write(&serverroot, &decoded, flags, audience) else {
+            return Response::error("not-found", "Not found")
+        }
+        found
+    } else {
+        let Some(found) = resolve::read_with_flags(&serverroot, &decoded, flags, audience) else {
+            return Response::error("not-found", "Not found")
+        }
+        found
+    }
+    let Ok(meta) = fs::stat(&fullpath) else {
+        return Response::error("not-found", "Not found")
+    }
+    if !meta.is_file() {
+        return Response::error(
+            "unsupported",
+            "Unsupported: only a regular image file can be transformed",
+        )
+    }
+    let (_, extension) = transcode::split_extension(&fullpath)
+    let extension = extension.to_lowercase()
+    let refusal = format(
+        "Unsupported: {} is not an image format that can be transformed",
+        parsed.filepath,
+    )
+    // The same pair of checks `/_thumbnailer` and `convertimage` apply, and for
+    // the same reason: ImageMagick picks its input coder by SNIFFING the bytes,
+    // so an SVG saved as `holiday.png` still reaches rsvg and resolves any
+    // `file:///…` href written inside it — an arbitrary local file read through a
+    // WRITE-tier route. Extension and magic bytes are both checked; neither
+    // alone closes it.
+    if !classify::thumbnailable_image(&extension) {
+        return Response::error("unsupported", &refusal)
+    }
+    let head = generate::read_file_head(&fullpath)
+    if classify::looks_like_delegated_format(&head) {
+        return Response::error("unsupported", &refusal)
+    }
+    let Some(decoder) = classify::magick_input_decoder(&extension, &head) else {
+        return Response::error("unsupported", &refusal)
+    }
+    // No faithful encoder for this format, so no transform: writing a HEIC back
+    // out as something else would silently change the format the user keeps.
+    if let None = transform::output_coder(&decoder) {
+        return Response::error(
+            "unsupported",
+            &format("Unsupported: {} cannot be saved back in its own format", parsed.filepath),
+        )
+    }
+    let dest = if spec.replace {
+        fullpath.clone()
+    } else {
+        new_destination(&serverroot, &fullpath, audience)?
+    }
+    // The tool writes to a staging name and the result is published by a
+    // no-replace rename, so a crash or a kill mid-transform leaves the original
+    // intact rather than half-rewritten.
+    let Some(staging) = upload::unique_staging_path(&dest) else {
+        return Response::error("invalid-path", "Invalid path")
+    }
+    // Waits on jpegtran/magick: leave the worker pool.
+    let _ = std::net::detach()
+    let tool = match render(&decoder, &spec, &fullpath, &staging) {
+        Ok(found) => found
+        Err(why) => {
+            drop_staging(&staging)
+            return Response::error(why.code, &why.message)
+        }
+    }
+    let newlen = match fs::stat(&staging) {
+        Ok(found) => found.len()
+        Err(_) => 0
+    }
+    if newlen == 0 {
+        drop_staging(&staging)
+        return Response::error("io-failed", "the image tool wrote nothing")
+    }
+    // Only the GROWTH is admitted: replacing a 4 MB photo with a 3 MB one takes
+    // nothing out of the quota, and charging it would refuse an edit that frees
+    // space.
+    let mut growth = newlen
+    if spec.replace {
+        if meta.len() < newlen {
+            growth = newlen - meta.len()
+        } else {
+            growth = 0
+        }
+    }
+    if let Some(response) = quota::admission(context, request, &dest, growth) {
+        drop_staging(&staging)
+        return response
+    }
+    let mut published = dest.clone()
+    if spec.replace {
+        if let Err(why) = upload::publish_replacing(&staging, &dest, &context.config().serverroot) {
+            drop_staging(&staging)
+            return Response::error(why.code, &why.message)
+        }
+    } else {
+        match publish_new(&serverroot, &fullpath, &staging, &dest, audience) {
+            Ok(found) => published = found
+            Err(why) => {
+                drop_staging(&staging)
+                return Response::error(why.code, &why.message)
+            }
+        }
+    }
+    // The cached thumbnail is of the OLD pixels, so it is dropped before anything
+    // can serve it; the audit entry is what the search cache and the watcher
+    // listen to.
+    let config = context.config()
+    thumbcache::invalidate_source(&config.serverroot, &config.thumbdir, &published)
+    let mut changed: Vec<String> = Vec::new()
+    changed.push(published.clone())
+    scope::audit(&request.principal, "transformed an image", changed.as_slice())
+    let shown = resolve::display_path(&serverroot, &published)
+    let object = json!({"path": &shown, "tool": &tool, "replaced": spec.replace})
+    Response::json(200, &object)
+}
+
+// =====================================================================
+/// Runs the transform into `staging` and answers which tool did it.
+///
+/// `jpegtran` is tried only for a JPEG whose EXIF orientation is already baked
+/// in — `-copy all` carries the tag it found, so transforming a photo that still
+/// needs its orientation applied would carry the stale tag into the new pixels
+/// and the viewer would turn it twice. A `jpegtran` that is missing or refuses
+/// this particular file is not a reason to fail: `magick` does the same
+/// transform, just not losslessly.
+fn render(decoder: &str, spec: &transform::TransformSpec, src: &str, staging: &str) -> Result<
+    String,
+    SfsError,
+> {
+    let mut upright = true
+    if let Some(found) = exif::read(src) {
+        if found.orientation != 0 && found.orientation != 1 {
+            upright = false
+        }
+    }
+    if decoder == "jpeg" && upright {
+        if let Some(args) = transform::jpegtran_args(spec, src, staging) {
+            let Err(_) = run_tool("jpegtran", args.as_slice()) else {
+                return Ok("jpegtran")
+            }
+            drop_staging(staging)
+        }
+    }
+    let args = transform::magick_args(decoder, src, spec, staging)
+    match run_tool("magick", args.as_slice()) {
+        Ok(_) => Ok("magick")
+        Err(why) => Err(why)
+    }
+}
+
+/// Runs one tool to completion under the transform deadline.
+fn run_tool(program: &str, args: &[String]) -> Result<(), SfsError> {
+    let mut command = Command::new(program)
+    if program == "magick" {
+        command.args(&generate::MAGICK_LIMITS)
+        if let Some(dir) = generate::magick_configure_path() {
+            let _set = command.env("MAGICK_CONFIGURE_PATH", &dir)
+        }
+    }
+    command.args(as_refs(args).as_slice())
+    command.process_group(0)
+    let output = match proc::run_capture(
+        &mut command,
+        Duration::from_secs(transform::TRANSFORM_TIMEOUT_SECS),
+        TOOL_OUTPUT_CAP,
+    ) {
+        Ok(found) => found
+        Err(why) => {
+            return match why.kind() {
+                std::io::ErrorKind::NotFound => {
+                    tools::note_missing(program)
+                    Err(SfsError::unsupported(&tools::describe_missing(program)))
+                }
+                _ => {
+                    Err(SfsError::new("io-failed", format("could not use {program}: {why}")))
+                }
+            }
+        }
+    }
+    if output.timed_out {
+        return Err(
+            SfsError::new(
+                "io-failed",
+                format("{program} exceeded {}s and was killed", transform::TRANSFORM_TIMEOUT_SECS),
+            ),
+        )
+    }
+    if output.code != 0 {
+        let text = String::from_utf8_lossy(&output.stderr)
+        let mut first = text.trim()
+        if let Some(at) = first.find('\n') {
+            first = first[0..at].trim()
+        }
+        return Err(SfsError::new("io-failed", format("{program} failed: {first}")))
+    }
+    Ok(())
+}
+
+/// The `&str` view of a `Vec<String>`, for the spawn APIs that take `&[&str]`.
+fn as_refs(args: &[String]) -> Vec<&str> {
+    let mut refs: Vec<&str> = Vec::new()
+    for arg in args {
+        refs.push(arg)
+    }
+    refs
+}
+
+/// Deletes a staging file, ignoring the case where it was never written.
+fn drop_staging(staging: &str) {
+    let _gone = fs::unlink(staging)
+}
+
+/// The first free `"<stem> - Edited"` name beside the source, resolved for
+/// writing.
+fn new_destination(serverroot: &str, source: &str, audience: Audience) -> Result<String, SfsError> {
+    let Some(candidate) = naming::available_sibling_name(source, transform::NEW_FILE_WORD) else {
+        return Err(SfsError::new("destination-exists", "Destination already exists"))
+    }
+    let relative = resolve::display_path(serverroot, &candidate)
+    resolve::new_for_write(serverroot, &relative, audience)
+}
+
+/// Publishes `staging` at `dest` without replacing anything; a name taken in the
+/// meantime moves on to the next free one. Answers where it landed.
+fn publish_new(
+    serverroot: &str,
+    source: &str,
+    staging: &str,
+    dest: &str,
+    audience: Audience,
+) -> Result<String, SfsError> {
+    let mut target = dest.to_string()
+    for attempt in 0..PUBLISH_TRIES {
+        let Err(why) = fs::rename_noreplace(staging, &target) else {
+            return Ok(target)
+        }
+        if *why.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(SfsError::new("io-failed", format("could not publish: {why}")))
+        }
+        target = new_destination(serverroot, source, audience)?
+    }
+    Err(SfsError::new("destination-exists", "Destination already exists"))
+}
+
+// =====================================================================
+/// Parses the body `/_fileapi/transformimage` takes.
+fn parse_transform_request(request: &mut Request) -> Result<TransformRequest, SfsError> {
+    let body = request.read_json_default()?
+    let Some(object) = body.as_object() else {
+        return Err(
+            SfsError::new("invalid-request", "the request body was empty, too large, or unreadable"),
+        )
+    }
+    parse_transform_object(object)
+}
+
+/// The body parser over an already-extracted object, so a test can drive it.
+fn parse_transform_object(object: &json::Object) -> Result<TransformRequest, SfsError> {
+    let mut known = 0
+    for &known_key in &KNOWN_KEYS {
+        if object.contains_key(known_key) {
+            known += 1
+        }
+    }
+    if object.len() > known {
+        return Err(
+            SfsError::new(
+                "invalid-request",
+                "the request body names a field this endpoint does not take",
+            ),
+        )
+    }
+    let body = json::Value::Object(object.clone())
+    let mut parsed: TransformRequest = json::from_value(&body).map_err(
+        fn(why) { SfsError::invalid_request(why.message()) },
+    )?
+    parsed.crop = crop_field(object)?
+    Ok(parsed)
+}
+
+/// An integer field, or zero when absent.
+fn int_field(object: &json::Object, name: &str) -> Result<i64, SfsError> {
+    match object.get(name) {
+        Some(found) => {
+            match found.as_i64() {
+                Some(number) => Ok(number)
+                None => {
+                    Err(
+                        SfsError::invalid_request(
+                            &format("invalid type for `{name}`: expected an integer"),
+                        ),
+                    )
+                }
+            }
+        }
+        None => Ok(0)
+    }
+}
+
+/// One crop coordinate or extent, which the spec bounds afterwards.
+fn crop_number(object: &json::Object, name: &str) -> Result<u32, SfsError> {
+    let number = int_field(object, name)?
+    if number < 0 || number > 4294967295 {
+        return Err(
+            SfsError::invalid_request(
+                &format("invalid value for `crop.{name}`: expected a pixel offset"),
+            ),
+        )
+    }
+    Ok(u32::try_from(number)?)
+}
+
+/// The optional `crop` object.
+fn crop_field(object: &json::Object) -> Result<Option<transform::CropRect>, SfsError> {
+    let Some(value) = object.get("crop") else {
+        return Ok(None)
+    }
+    let inner = value.as_object().ok_or_else(
+        fn() { SfsError::invalid_request("invalid type for `crop`: expected an object") },
+    )?
+    Ok(
+        Some(
+            transform::CropRect {
+                x: crop_number(inner, "x")?,
+                y: crop_number(inner, "y")?,
+                width: crop_number(inner, "width")?,
+                height: crop_number(inner, "height")?,
+            },
+        ),
+    )
+}
+
+#[test]
+fn each_key_is_read_or_refused() {
+    let cases: [(&str, &str); 9] = [
+        ("{}", "|0|||none"),
+        (
+            "{\"filepath\":\"/a\",\"rotate\":-90,\"flip\":\"h\",\"mode\":\"m\",\"crop\":{\"x\":1,\"y\":2,\"width\":3,\"height\":4}}",
+            "/a|-90|h|m|1,2,3,4",
+        ),
+        (
+            "{\"rotate\":\"90\",\"filepath\":5}",
+            "Invalid request: invalid type for `filepath`: expected a string",
+        ),
+        (
+            "{\"rotate\":null,\"flip\":5}",
+            "Invalid request: invalid type for `rotate`: expected an integer",
+        ),
+        (
+            "{\"rotate\":90,\"mode\":[],\"crop\":1}",
+            "Invalid request: invalid type for `mode`: expected a string",
+        ),
+        ("{\"rotate\":90.0}", "Invalid request: invalid type for `rotate`: expected an integer"),
+        ("{\"crop\":null}", "Invalid request: invalid type for `crop`: expected an object"),
+        (
+            "{\"flip\":null,\"crop\":{\"x\":-1}}",
+            "Invalid request: invalid type for `flip`: expected a string",
+        ),
+        (
+            "{\"crop\":{\"x\":-1}}",
+            "Invalid request: invalid value for `crop.x`: expected a pixel offset",
+        ),
+    ]
+    for case in &cases {
+        let body = json::from_str::<json::Value>(case.0).unwrap()
+        let got = match parse_transform_object(body.as_object().unwrap()) {
+            Ok(found) => {
+                let crop = match found.crop {
+                    Some(rect) => format("{},{},{},{}", rect.x, rect.y, rect.width, rect.height)
+                    None => "none"
+                }
+                format("{}|{}|{}|{}|{crop}", found.filepath, found.rotate, found.flip, found.mode)
+            }
+            Err(why) => why.message
+        }
+        assert_eq(got.as_str(), case.1)
+    }
+}

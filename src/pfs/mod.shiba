@@ -1,0 +1,894 @@
+//! `pfs` — the command-line client for this server and PaferaFileServer. The
+//! binary is `src/bin/pfs.shiba`.
+//!
+//! API tokens were added so non-people callers stop storing the real write
+//! password in cleartext, but a token on its own does not make scripting
+//! pleasant: every mutating route wants a CSRF token, and a CSRF token is bound
+//! to a session, so a credential-only client is refused by a gate that was
+//! never about it. This does that ceremony once, so a shell script does not
+//! have to do it wrongly.
+//!
+//! It is a client, not a library: no state, no config file, no cache. The
+//! credential comes from the environment and nothing is written anywhere.
+//!
+//! Two things it deliberately does not do:
+//!
+//! **It does not accept a password on the command line.** `argv` is readable by
+//! every user on the machine, so a `--password` flag would put the credential
+//! in `ps` output.
+//!
+//! **It does not disable certificate verification.** A `--insecure` flag would
+//! be used once by somebody in a hurry and then live in a script forever.
+//! Instead `--pin <sha256>` / `PFS_PIN` name the server's certificate exactly:
+//! trust on first *naming*, not first *connection*.
+use std::env
+use std::json
+use std::net::SocketAddr
+use std::process
+
+use pkg::config::paths
+use pkg::httpcore::client
+use pkg::httpcore::client::Transport
+use pkg::httpcore::response::reason
+use pkg::sys::fs
+use pkg::util::percent
+
+/// The header a PaferaFileServer credential travels in.
+const PASSWORD_HEADER: &str = "X-Shiba-Password"
+
+/// The CSRF header the browser sends and this client reproduces.
+const CSRF_HEADER: &str = "X-CSRF-Token"
+
+/// Entries `pfs` asks for in one `getfolders` page.
+const LIST_PAGE: usize = 5000
+
+/// The most this client reads back from one response.
+const MAX_BODY: u64 = 256 * 1024 * 1024
+
+/// Exit status for a usage error.
+const USAGE_EXIT: i32 = 2
+
+/// A connected client: the base URL, the credential, and the session this
+/// process established to satisfy CSRF.
+struct Client {
+    base: String
+    host: String
+    addr: SocketAddr
+    token: String
+    csrf: String
+    cookie: String
+    transport: Transport
+}
+
+impl Client {
+    /// Establishes a session and fetches its CSRF token.
+    fn connect(base: String, token: String, pin: Option<String>) -> Result<Client, String> {
+        let target = client::parse_url(&base)?
+        let secure = target.scheme == "https"
+        let transport = if secure {
+            let Some(found) = pin else {
+                // A PaferaFileServer signs its own certificate, so there is
+                // no CA to fall back on. Refusing up front, by name, is the
+                // whole point of the flag.
+                return Err(
+                    format(
+                        "{base} is HTTPS, but no certificate pin was given. ShibaFileServer signs its own certificate, so pfs cannot verify it without one. Find the fingerprint in the server's startup log, its QR-code panel, or `shibafileserver doctor`, then pass it with --pin <sha256> or PFS_PIN=<sha256>.",
+                    ),
+                )
+            }
+            let fingerprint = normalize_fingerprint(&found)?
+            Transport::FixedPin(fingerprint)
+        } else {
+            Transport::Plain
+        }
+        let addresses = client::resolve(&target.host, target.port)?
+        let Some(found) = addresses.first() else {
+            return Err(format("could not resolve {}", target.host))
+        }
+        let addr = found.clone()
+        let host_header = client::host_header(&target)
+        let mut client = Client {
+            base,
+            host: host_header,
+            addr,
+            token,
+            csrf: String::new(),
+            cookie: String::new(),
+            transport,
+        }
+        // `/_fileapi/csrftoken` is public and mints a session; every mutating
+        // route then wants both back.
+        let mut extra: Vec<(String, String)> = Vec::new()
+        extra.push((PASSWORD_HEADER.to_string(), client.token.clone()))
+        let incoming = client::send_on(
+            &client.addr,
+            &client.host,
+            "POST",
+            "/_fileapi/csrftoken",
+            &extra,
+            &[],
+            MAX_BODY,
+            &client.transport,
+        )?
+        client.cookie = match incoming.head.headers.get("Set-Cookie") {
+            Some(found) => {
+                match found.split(';').next() {
+                    Some(pair) => pair.to_string()
+                    None => String::new()
+                }
+            }
+            None => String::new()
+        }
+        let mut incoming = incoming
+        let text = incoming.read_all(1024 * 1024)?
+        let decoded = String::from_utf8_lossy(&text)
+        let Ok(parsed) = json::parse(&decoded) else {
+            return Err(format("{} did not answer with JSON", client.base))
+        }
+        client.csrf = match parsed.get_str("csrf_token") {
+            Some(found) => found.to_string()
+            None => String::new()
+        }
+        if client.csrf.is_empty() {
+            return Err(
+                format("{} did not issue a CSRF token — is it a ShibaFileServer?", client.base),
+            )
+        }
+        Ok(client)
+    }
+    /// Sends one request with the credential, the CSRF token and the session
+    /// cookie attached.
+    fn send(&self, method: &str, path: &str, content_type: &str, body: &[u8]) -> Result<
+        client::Incoming,
+        String,
+    > {
+        let mut extra: Vec<(String, String)> = Vec::new()
+        extra.push((PASSWORD_HEADER.to_string(), self.token.clone()))
+        extra.push((CSRF_HEADER.to_string(), self.csrf.clone()))
+        if !self.cookie.is_empty() {
+            extra.push(("Cookie", self.cookie.clone()))
+        }
+        if !content_type.is_empty() {
+            extra.push(("Content-Type", content_type.to_string()))
+        }
+        client::send_on(
+            &self.addr,
+            &self.host,
+            method,
+            path,
+            &extra,
+            body,
+            MAX_BODY,
+            &self.transport,
+        )
+    }
+    /// POSTs a JSON body and returns the parsed answer.
+    ///
+    /// The `errors` array is turned into an `Err` here rather than left for
+    /// each caller: this server answers most refusals with HTTP 200 and an
+    /// `errors` key, so a client that only checked the status would report
+    /// every permission denial as a success.
+    fn post_json(&self, path: &str, body: &json::Value) -> Result<json::Value, String> {
+        let text = json::to_string(body)
+        let mut incoming = self.send("POST", path, "application/json", text.as_bytes())?
+        let status = incoming.head.status
+        let answer = incoming.read_all(MAX_BODY as usize)?
+        let decoded = String::from_utf8_lossy(&answer)
+        if status < 200 || status >= 300 {
+            return Err(format("{path} answered HTTP {}: {}", status_line(status), decoded.trim()))
+        }
+        let Ok(parsed) = json::parse(&decoded) else {
+            return Err(format("{path} did not answer with JSON"))
+        }
+        if let Some(found) = parsed.get("errors") {
+            return Err(join_strings(found))
+        }
+        Ok(parsed)
+    }
+    /// POSTs to a streaming NDJSON route and reports its outcome.
+    fn post_stream(&self, path: &str, body: &json::Value) -> Result<(), String> {
+        let text = json::to_string(body)
+        let mut incoming = self.send("POST", path, "application/json", text.as_bytes())?
+        let status = incoming.head.status
+        let answer = incoming.read_all(MAX_BODY as usize)?
+        let decoded = String::from_utf8_lossy(&answer)
+        if status < 200 || status >= 300 {
+            return Err(format("{path} answered HTTP {}: {}", status_line(status), decoded.trim()))
+        }
+        let mut failures: Vec<String> = Vec::new()
+        let mut exit = 0
+        for line in decoded.split('\n') {
+            let Ok(parsed) = json::parse(line.trim()) else {
+                continue
+            }
+            match parsed.get_str("t") {
+                Some("x") => failures.push(format_item_failure(&parsed))
+                Some("C") => {
+                    for conflict in format_conflicts(&parsed) {
+                        failures.push(conflict)
+                    }
+                }
+                Some("d") => {
+                    exit = parsed.get_i64("c").unwrap_or(0)
+                }
+                _ => {}
+            }
+        }
+        if !failures.is_empty() {
+            return Err(failures.join("\n"))
+        }
+        if exit != 0 {
+            return Err(format("the server reported exit code {exit}"))
+        }
+        Ok(())
+    }
+}
+
+/// Joins a JSON array of strings with `"; "`.
+fn join_strings(value: &json::Value) -> String {
+    let mut parts: Vec<String> = Vec::new()
+    if let Some(items) = value.as_array() {
+        for item in items {
+            if let Some(found) = item.as_str() {
+                parts.push(found.to_string())
+            }
+        }
+    }
+    if parts.is_empty() {
+        return "the server refused the request"
+    }
+    parts.join("; ")
+}
+
+/// One per-item NDJSON failure line, as `"path: message [code]"`.
+fn format_item_failure(value: &json::Value) -> String {
+    let message = match value.get_str("l") {
+        Some(found) => found.to_string()
+        None => "failed"
+    }
+    let path = value.get_str("p")
+    let code = value.get_str("k")
+    match (path, code) {
+        (Some(p), Some(k)) => {
+            format("{p}: {message} [{k}]")
+        }
+        (Some(p), None) => format("{p}: {message}")
+        (None, Some(k)) => format("{message} [{k}]")
+        (None, None) => message
+    }
+}
+
+/// One line per conflict record.
+fn format_conflicts(value: &json::Value) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new()
+    if let Some(items) = value.get_array("c") {
+        for item in items {
+            let source = match item.get_str("source") {
+                Some(found) => found.to_string()
+                None => "?"
+            }
+            let dest = match item.get_str("dest") {
+                Some(found) => found.to_string()
+                None => "?"
+            }
+            lines.push(
+                format("{source}: not done, {dest} already exists (remove or rename it first)"),
+            )
+        }
+    }
+    lines
+}
+
+/// Whether the page just received completed the listing.
+fn listing_complete(offset: usize, got: usize, total: u64, truncated: bool) -> bool {
+    !truncated || got == 0 || offset as u64 >= total
+}
+
+/// Every directory name and file entry of one remote directory, paged.
+fn full_listing(client: &Client, dirname: &str) -> Result<(Vec<String>, Vec<json::Value>), String> {
+    let mut dirs: Vec<String> = Vec::new()
+    let mut files: Vec<json::Value> = Vec::new()
+    let mut offset: usize = 0
+    loop {
+        let request = json!({
+            "dirname": dirname,
+            "includefiles": 1,
+            "offset": offset,
+            "limit": LIST_PAGE,
+        })
+        let answer = client.post_json("/_fileapi/getfolders", &request)?
+        let mut got: usize = 0
+        if let Some(page) = answer.get_array("dirs") {
+            for item in page {
+                if let Some(found) = item.as_str() {
+                    dirs.push(found.to_string())
+                    got += 1
+                }
+            }
+        }
+        if let Some(page) = answer.get_array("files") {
+            for item in page {
+                files.push(item.clone())
+                got += 1
+            }
+        }
+        let total = match answer.get_i64("totaldirs") {
+            Some(found) => u64::saturating_from(found)
+            None => 0
+        } +
+            match answer.get_i64("totalfiles") {
+                Some(found) => u64::saturating_from(found)
+                None => 0
+            }
+        let truncated = answer.get_bool("truncated").unwrap_or(false)
+        offset += got
+        if listing_complete(offset, got, total, truncated) {
+            return Ok((dirs, files))
+        }
+    }
+}
+
+/// `ls` — one line per entry, directories first, in the server's order.
+fn list(client: &Client, path: &str) -> Result<(), String> {
+    let listed = full_listing(client, path)?
+    let (dirs, files) = listed
+    for name in &dirs {
+        println("{name}/")
+    }
+    for entry in &files {
+        let name = match entry.get_str("filename") {
+            Some(found) => found.to_string()
+            None => String::new()
+        }
+        let size = entry.get_i64("size").unwrap_or(0)
+        // Tab-separated, size first: `pfs ls | awk` is the point.
+        println("{size}\t{name}")
+    }
+    Ok(())
+}
+
+/// Percent-encodes each segment of a path, leaving `/` literal.
+fn encode_path(path: &str) -> String {
+    let mut parts: Vec<String> = Vec::new()
+    for segment in path.split('/') {
+        parts.push(percent::encode_component(segment))
+    }
+    parts.join("/")
+}
+
+/// `get` — downloads one file.
+fn get(client: &Client, remote: &str, local: &str) -> Result<(), String> {
+    let encoded = encode_path(remote)
+    let mut incoming = client.send("GET", &encoded, "", &[])?
+    if incoming.head.status != 200 {
+        return Err(format("{remote} answered HTTP {}", status_line(incoming.head.status)))
+    }
+    // Written to a temporary beside the target and renamed, so an interrupted
+    // download does not leave a truncated file wearing the name of a complete
+    // one.
+    let staging = format("{local}.pfs-part")
+    let mut buffer: Vec<u8> = Vec::new()
+    for filled in 0..65_536 {
+        buffer.push(0)
+    }
+    let mut written: u64 = 0
+    let mut file = match fs::create_new(&staging, 420) {
+        Ok(found) => found
+        Err(why) => {
+            return Err(format("could not write {staging}: {}", why.message()))
+        }
+    }
+    loop {
+        let read = match incoming.read(&mut buffer) {
+            Ok(found) => found
+            Err(why) => {
+                let _ = fs::unlink(&staging)
+                return Err(format("could not read {remote}: {why}"))
+            }
+        }
+        if read == 0 {
+            break
+        }
+        if let Err(why) = file.write_all(&buffer[..read]) {
+            let _ = fs::unlink(&staging)
+            return Err(format("could not write {staging}: {}", why.message()))
+        }
+        written += read as u64
+    }
+    if let Err(why) = fs::rename(&staging, local) {
+        return Err(format("could not write {local}: {}", why.message()))
+    }
+    eprintln("Saved {written} bytes to {local}")
+    Ok(())
+}
+
+/// `put` — uploads one file into a remote directory.
+fn put(client: &Client, local: &str, remotedir: &str) -> Result<(), String> {
+    let bytes = fs::read_file(local).map_err(
+        fn(why) { format("could not read {local}: {}", why.message()) },
+    )?
+    let filename = match paths::last_separator(&local) {
+        Some(at) => String::from(&local[at + 1..])
+        None => local.to_string()
+    }
+    if filename.is_empty() {
+        return Err(format("{local} has no filename"))
+    }
+    // The same two-segment shape the browser builds: the leaf and the
+    // destination directory, each percent-encoded exactly once.
+    let path = format(
+        "/_fileapi/upload/{}/{}",
+        percent::encode_component(&filename),
+        percent::encode_component(remotedir),
+    )
+    let mut incoming = client.send("POST", &path, "application/octet-stream", &bytes)?
+    let status = incoming.head.status
+    let text = incoming.read_all(MAX_BODY as usize)?
+    let decoded = String::from_utf8_lossy(&text)
+    if status < 200 || status >= 300 {
+        return Err(format("upload answered HTTP {}: {}", status_line(status), decoded.trim()))
+    }
+    let Ok(parsed) = json::parse(&decoded) else {
+        eprintln("Uploaded {filename}")
+        return Ok(())
+    }
+    if let Some(found) = parsed.get("errors") {
+        return Err(join_strings(found))
+    }
+    // The server hashes the body as it streams past, so this is the digest of
+    // what actually arrived.
+    if let Some(found) = parsed.get_str("sha256") {
+        println("{found}  {filename}")
+        return Ok(())
+    }
+    eprintln("Uploaded {filename}")
+    Ok(())
+}
+
+/// `rm` — soft-deletes the named paths.
+fn remove(client: &Client, paths: &[String], permanent: bool) -> Result<(), String> {
+    let mut items: Vec<json::Value> = Vec::new()
+    for path in paths {
+        items.push(json::Value::text(path))
+    }
+    let body = json!({
+        "files": items,
+        // 0 is the trash: a soft delete is undoable and a permanent one is not,
+        // and a CLI is where a typo is most likely.
+        "permanentdelete": if permanent {
+            1
+        } else {
+            0
+        },
+    })
+    client.post_stream("/_fileapi/delete", &body)
+}
+
+/// `mkdir` — creates a directory.
+fn mkdir(client: &Client, path: &str) -> Result<(), String> {
+    let body = json!({"foldername": path})
+    let _answer = client.post_json("/_fileapi/newfolder", &body)?
+    Ok(())
+}
+
+/// `share` — mints a public link and prints its URL.
+fn share(client: &Client, path: &str, days: i64) -> Result<(), String> {
+    let body = json!({"command": "create", "path": path, "expiresdays": days})
+    let answer = client.post_json("/_fileapi/shares", &body)?
+    match answer.get_str("url") {
+        Some(found) => {
+            println("{found}")
+            Ok(())
+        }
+        None => Err("the server did not return a share URL")
+    }
+}
+
+/// True when `path` lists as a folder on the server.
+fn is_remote_dir(client: &Client, path: &str) -> bool {
+    let body = json!({"dirname": path, "limit": 1})
+    client.post_json("/_fileapi/getfolders", &body).is_ok()
+}
+
+/// `mv <src> <new-path>` — renames one entry.
+fn rename(client: &Client, from: &str, to: &str) -> Result<(), String> {
+    let mut map = json::Object::new()
+    map.insert(encode_path(from), json::Value::text(&encode_path(to)))
+    let body = json!({"filemap": map})
+    client.post_stream("/_fileapi/rename", &body)
+}
+
+/// `mv` / `cp` — both go through `/_fileapi/move`, where `copy: 1` selects a
+/// copy rather than a second route.
+fn move_or_copy(client: &Client, sources: &[String], dest: &str, copy: bool) -> Result<(), String> {
+    // `mv a b` with one source and a `b` that is not a folder renames.
+    if !copy && sources.len() == 1 && !is_remote_dir(client, dest) {
+        return rename(client, &sources[0], dest)
+    }
+    let mut items: Vec<json::Value> = Vec::new()
+    for source in sources {
+        items.push(json::Value::text(source))
+    }
+    let body = json!({
+        "files": items,
+        "todir": dest,
+        "copy": if copy {
+            1
+        } else {
+            0
+        },
+    })
+    client.post_stream("/_fileapi/move", &body)
+}
+
+/// `search` — `/_fileapi/search`, always in `stream: 1` mode.
+fn search(client: &Client, term: &str, path: &str, content: bool) -> Result<(), String> {
+    let body = json!({
+        "searchterm": term,
+        "foldername": path,
+        "content": if content {
+            1
+        } else {
+            0
+        },
+        "stream": 1,
+    })
+    let text = json::to_string(&body)
+    let mut incoming = client.send("POST", "/_fileapi/search", "application/json", text.as_bytes())?
+    let status = incoming.head.status
+    if status < 200 || status >= 300 {
+        return Err(format("/_fileapi/search answered HTTP {}", status_line(status)))
+    }
+    let answer = incoming.read_all(MAX_BODY as usize)?
+    let mut failure: Option<String> = None
+    let mut exit = 0
+    let decoded = String::from_utf8_lossy(&answer)
+    for line in decoded.split('\n') {
+        let Ok(parsed) = json::parse(line.trim()) else {
+            continue
+        }
+        match parsed.get_str("t") {
+            Some("r") => {
+                if let Some(rows) = parsed.get_array("e") {
+                    for row in rows {
+                        let name = match row.get_str("filename") {
+                            Some(found) => found.to_string()
+                            None => String::new()
+                        }
+                        let size = row.get_i64("size").unwrap_or(0)
+                        println("{size}\t{name}")
+                    }
+                }
+            }
+            Some("x") => failure = Some(format_item_failure(&parsed))
+            Some("d") => {
+                exit = parsed.get_i64("c").unwrap_or(0)
+            }
+            _ => {}
+        }
+    }
+    if let Some(found) = failure {
+        return Err(found)
+    }
+    if exit != 0 {
+        return Err(format("the server reported exit code {exit}"))
+    }
+    Ok(())
+}
+
+/// `watch` — `/_fileapi/watch`, an SSE stream. One line per event.
+fn watch(client: &Client, path: &str) -> Result<(), String> {
+    let target = format("/_fileapi/watch?path={}", percent::encode_component(path))
+    let mut incoming = client.send("GET", &target, "", &[])?
+    if incoming.head.status != 200 {
+        return Err(format("/_fileapi/watch answered HTTP {}", status_line(incoming.head.status)))
+    }
+    eprintln("Watching {path}. Press Ctrl+C to stop.")
+    let mut buffer: Vec<u8> = Vec::new()
+    let mut chunk: Vec<u8> = Vec::new()
+    for filled in 0..8192 {
+        chunk.push(0)
+    }
+    loop {
+        let Ok(read) = incoming.read(&mut chunk) else {
+            return Ok(())
+        }
+        if read == 0 {
+            return Ok(())
+        }
+        buffer.extend_from_slice(&chunk[..read])
+        loop {
+            let mut end: Option<usize> = None
+            for (at, &item) in buffer.iter().enumerate() {
+                if item == b'\n' {
+                    end = Some(at)
+                    break
+                }
+            }
+            let Some(stop) = end else {
+                break
+            }
+            let line = String::from_utf8_lossy(&buffer[..stop])
+            buffer = buffer[stop + 1..].to_vec()
+            let trimmed = line.trim()
+            if trimmed.starts_with("data:") {
+                println("{}", trimmed.trim_start_matches("data:").trim())
+            }
+        }
+    }
+}
+
+/// Normalizes a user-supplied fingerprint to the canonical colon-separated
+/// uppercase hex spelling the server prints.
+fn normalize_fingerprint(input: &str) -> Result<String, String> {
+    let mut hex = String::new()
+    for character in input.chars() {
+        if character.is_whitespace() || character == ':' {
+            continue
+        }
+        hex.push(character)
+    }
+    let mut valid = hex.len() == 64
+    for character in hex.chars() {
+        let digit = (character >= '0' && character <= '9') ||
+            (character >= 'a' && character <= 'f') ||
+            (character >= 'A' && character <= 'F')
+        if !digit {
+            valid = false
+        }
+    }
+    if !valid {
+        return Err(
+            format(
+                "'{input}' is not a SHA-256 fingerprint (64 hex characters, optionally colon-separated — the value the server prints at startup and shows beside its QR code)",
+            ),
+        )
+    }
+    let upper = hex.to_uppercase()
+    let mut pairs: Vec<String> = Vec::new()
+    let bytes = upper.as_bytes()
+    let mut at = 0
+    while at + 2 <= bytes.len() {
+        pairs.push(String::from_utf8_lossy(&bytes[at..at + 2]))
+        at += 2
+    }
+    Ok(pairs.join(":"))
+}
+
+/// `--days` value: absent means 7; anything but a positive integer is an error.
+fn parse_days(value: Option<String>) -> Result<i64, String> {
+    let Some(raw) = value else {
+        return Ok(7)
+    }
+    match raw.parse::<i64>() {
+        Ok(days) => {
+            if days > 0 {
+                return Ok(days)
+            }
+            Err(format("--days needs a positive whole number, got '{raw}'"))
+        }
+        Err(_) => {
+            Err(format("--days needs a positive whole number, got '{raw}'"))
+        }
+    }
+}
+
+/// Pulls a `--flag value` pair out of the argument list.
+fn take_option(args: &mut Vec<String>, flag: &str) -> Option<String> {
+    let mut index = 0
+    while index < args.len() {
+        if args[index] == flag {
+            let _removed = args.remove(index)
+            if index < args.len() {
+                return Some(args.remove(index))
+            }
+            return None
+        }
+        index += 1
+    }
+    None
+}
+
+/// Pulls a bare `--flag` out of the argument list.
+fn take_flag(args: &mut Vec<String>, flag: &str) -> bool {
+    let mut index = 0
+    while index < args.len() {
+        if args[index] == flag {
+            let _removed = args.remove(index)
+            return true
+        }
+        index += 1
+    }
+    false
+}
+
+/// `403 Forbidden`, as reqwest's `StatusCode` prints it.
+fn status_line(status: u16) -> String {
+    let phrase = match reason(status) {
+        "Unknown" => "<unknown status code>"
+        found => found
+    }
+    format("{status} {phrase}")
+}
+
+fn usage() {
+    eprintln(
+        "pfs — command-line client for ShibaFileServer {}\n\n  pfs ls [remote-path]\n  pfs get <remote-path> [local-path]\n  pfs put <local-path> [remote-dir]   replaces an existing file of that\n                                      name; the old copy goes to the\n                                      server's trash (restorable)\n  pfs mkdir <remote-path>\n  pfs rm [--permanent] <remote-path>...\n  pfs mv <src>... <dest>              <dest> a folder, or (one <src>) a\n                                      new path to rename to\n  pfs cp <src>... <dest>\n  pfs search <term> [remote-path] [--content]\n  pfs watch <remote-path>\n  pfs share <remote-path> [--days N]\n\nEnvironment:\n  PFS_SERVER   base URL of the server, e.g. http://192.168.1.20:9999\n  PFS_TOKEN    an API token (see `shibafileserver newtoken`), a named\n               account's password, or one of the shared passwords\n  PFS_PIN      certificate fingerprint to pin, for an HTTPS server (or\n               pass --pin <sha256>). Required whenever PFS_SERVER is\n               https://: find the fingerprint in the server's startup\n               log, its QR-code panel, or `shibafileserver doctor`.\n\nThe credential is read from the environment and never from the command\nline: argv is readable by every user on the machine.",
+        "0.1.1",
+    )
+}
+
+/// The `pfs` command line (argv after the program name); `src/bin/pfs.shiba`
+/// is the `[[bin]]` that calls it.
+pub fn run(args: Vec<String>) -> i32 {
+    let mut args = args
+    // Global, so it can appear before or after the command name.
+    let pin_arg = take_option(&mut args, "--pin")
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+        usage()
+        process::exit(USAGE_EXIT)
+    }
+    let command = args.remove(0)
+    let base = env::var("PFS_SERVER").unwrap_or_default()
+    let token = env::var("PFS_TOKEN").unwrap_or_default()
+    let mut pin = pin_arg
+    if let None = pin {
+        if let Ok(found) = env::var("PFS_PIN") {
+            if !found.is_empty() {
+                pin = Some(found)
+            }
+        }
+    }
+    if base.is_empty() {
+        eprintln("PFS_SERVER is not set. Point it at the server, e.g.")
+        eprintln("  export PFS_SERVER=http://192.168.1.20:9999")
+        process::exit(1)
+    }
+    // Trailing slashes are stripped once, so every path built below joins onto
+    // a bare authority.
+    let trimmed_base = base.trim_end_matches('/')
+    let client = match Client::connect(trimmed_base.to_string(), token, pin) {
+        Ok(found) => found
+        Err(why) => {
+            eprintln("{why}")
+            process::exit(1)
+        }
+    }
+    let outcome = match command.as_str() {
+        "ls" => {
+            let path = match args.first() {
+                Some(found) => found.clone()
+                None => "/"
+            }
+            list(&client, &path)
+        }
+        "get" => {
+            match args.first() {
+                Some(remote) => {
+                    let local = match args.get(1) {
+                        Some(found) => found.clone()
+                        None => {
+                            match remote.rfind('/') {
+                                Some(at) => String::from(&remote[at + 1..])
+                                None => remote.clone()
+                            }
+                        }
+                    }
+                    get(&client, remote, &local)
+                }
+                None => Err("get needs a remote path")
+            }
+        }
+        "put" => {
+            match args.first() {
+                Some(local) => {
+                    let remotedir = match args.get(1) {
+                        Some(found) => found.clone()
+                        None => "/"
+                    }
+                    put(&client, local, &remotedir)
+                }
+                None => Err("put needs a local file")
+            }
+        }
+        "mkdir" => {
+            match args.first() {
+                Some(path) => mkdir(&client, path)
+                None => Err("mkdir needs a path")
+            }
+        }
+        "rm" => {
+            let permanent = take_flag(&mut args, "--permanent")
+            if args.is_empty() {
+                Err("rm needs at least one path")
+            } else {
+                remove(&client, &args, permanent)
+            }
+        }
+        "share" => {
+            match parse_days(take_option(&mut args, "--days")) {
+                Err(why) => Err(why)
+                Ok(days) => {
+                    match args.first() {
+                        Some(path) => share(&client, path, days)
+                        None => Err("share needs a path")
+                    }
+                }
+            }
+        }
+        "mv" | "cp" => {
+            if args.len() < 2 {
+                Err(format("{command} needs at least one source and a destination"))
+            } else {
+                let copy = command == "cp"
+                let mut sources: Vec<String> = Vec::new()
+                let mut index = 0
+                while index + 1 < args.len() {
+                    sources.push(args[index].clone())
+                    index += 1
+                }
+                let dest = args[args.len() - 1].clone()
+                move_or_copy(&client, &sources, &dest, copy)
+            }
+        }
+        "search" => {
+            let content = take_flag(&mut args, "--content")
+            match args.first() {
+                Some(term) => {
+                    let path = match args.get(1) {
+                        Some(found) => found.clone()
+                        None => "/"
+                    }
+                    search(&client, term, &path, content)
+                }
+                None => Err("search needs a term")
+            }
+        }
+        "watch" => {
+            match args.first() {
+                Some(path) => watch(&client, path)
+                None => Err("watch needs a path")
+            }
+        }
+        other => {
+            eprintln("Unknown command: {other}")
+            usage()
+            return USAGE_EXIT
+        }
+    }
+    match outcome {
+        Ok(_) => 0
+        Err(why) => {
+            eprintln("{why}")
+            1
+        }
+    }
+}
+
+#[test]
+fn a_listing_page_is_complete_on_any_of_three_clauses() {
+    assert(listing_complete(3, 3, 3, false), "the ordinary case")
+    assert(listing_complete(0, 0, 0, true), "a reply claiming more and sending nothing")
+    assert(listing_complete(5000, 5000, 5000, true), "the totals say it is done")
+    assert(!listing_complete(5000, 5000, 9000, true), "there is another page")
+}
+
+#[test]
+fn a_fingerprint_is_normalized_to_the_servers_spelling() {
+    let lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let Ok(found) = normalize_fingerprint(lower) else {
+        panic("a 64-hex fingerprint is accepted")
+    }
+    assert(found.starts_with("01:23:45:67"), "uppercase, colon-separated")
+    assert(found.len() == 95, "32 pairs and 31 colons")
+    assert(normalize_fingerprint("abc").is_err(), "a short value is a typo")
+    assert(normalize_fingerprint("zz").is_err(), "not hex")
+}
+
+#[test]
+fn a_days_option_is_positive_or_the_default() {
+    assert(parse_days(None) == Ok(7), "the default")
+    assert(parse_days(Some("3")) == Ok(3), "a value")
+    assert(parse_days(Some("0")).is_err(), "zero is refused")
+    assert(parse_days(Some("x")).is_err(), "text is refused")
+}

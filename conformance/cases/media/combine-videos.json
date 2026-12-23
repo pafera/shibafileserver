@@ -1,0 +1,15 @@
+{
+  "fixture": "media",
+  "config": {"writepassword": "w"},
+  "requires": ["ffmpeg"],
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/combine",
+      "json": {"filepaths": ["/clip.mp4", "/clip-b.mp4"]},
+      "compare": ["status"]
+    },
+    {"fs": "/clip - combined.mp4", "compare": ["exists"]}
+  ]
+}

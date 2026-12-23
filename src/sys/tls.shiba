@@ -1,0 +1,146 @@
+//! The glue over the `tls` package: the accept side, and the TLS stream as a
+//! [`Stream`].
+use std::io
+use std::io::Read
+use std::io::Write
+use std::net::TcpStream
+use std::sync::Arc
+use std::time::Duration
+
+use tls::TlsContext
+use tls::TlsStream
+
+use pkg::sys::stream::PlainStream
+use pkg::sys::stream::Stream
+
+/// A TLS session as a [`Stream`].
+pub struct Secure { stream: TlsStream }
+
+impl Secure {
+    pub fn new(stream: TlsStream) -> Secure {
+        Secure { stream }
+    }
+}
+
+impl Stream for Secure {
+    fn read(&mut self, buffer: &mut [u8]) -> Result<usize, io::Error> {
+        self.stream.read(buffer)
+    }
+    fn write(&mut self, buffer: &[u8]) -> Result<usize, io::Error> {
+        self.stream.write(buffer)
+    }
+    fn flush(&mut self) -> Result<(), io::Error> {
+        self.stream.flush()
+    }
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<(), io::Error> {
+        self.stream.set_read_timeout(timeout)
+    }
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> Result<(), io::Error> {
+        self.stream.set_write_timeout(timeout)
+    }
+    fn shutdown(&self) {
+        self.stream.shutdown()
+    }
+}
+
+/// How an accepted socket becomes a stream.
+///
+/// The accept loop asks this rather than branching on TLS itself, so a plain
+/// and a secure server run the same connection code.
+pub struct Acceptor { tls: Option<Arc<TlsContext>> }
+
+/// How long a client may take to complete its handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::new(10, 0)
+
+impl Acceptor {
+    pub fn plain() -> Acceptor {
+        Acceptor { tls: None }
+    }
+    pub fn secure(context: Arc<TlsContext>) -> Acceptor {
+        Acceptor { tls: Some(context) }
+    }
+    pub fn is_secure(&self) -> bool {
+        self.tls.is_some()
+    }
+    /// Wraps an accepted socket, running the handshake when this acceptor is
+    /// secure. A failed handshake is a log line, not a panic: a browser that
+    /// speaks plaintext to the TLS port must not take the server down.
+    pub fn wrap(&self, socket: TcpStream) -> Result<Box<dyn Stream>, String> {
+        self.wrap_within(socket, HANDSHAKE_TIMEOUT)
+    }
+    /// [`Acceptor::wrap`], a silent client failing after `limit`; the caller
+    /// sets its own read timeout afterwards.
+    fn wrap_within(&self, socket: TcpStream, limit: Duration) -> Result<Box<dyn Stream>, String> {
+        // Nagle off, plain or TLS: a response is written whole and wanted now.
+        let _ = socket.set_nodelay(true)
+        let Some(context) = &self.tls else {
+            return Ok(Box::new(PlainStream::new(socket)))
+        }
+        let _ = socket.set_read_timeout(Some(limit))
+        let mut stream = context.accept(socket)?
+        // A request is framed by its head and `Content-Length` or chunks, so a
+        // client that drops without close_notify cannot truncate one unseen;
+        // it is end of stream.
+        stream.allow_unclean_eof(true)
+        Ok(Box::new(Secure::new(stream)))
+    }
+}
+
+#[test]
+fn a_generated_pair_matches_and_hashes() {
+    let mut names: Vec<String> = Vec::new()
+    names.push("localhost")
+    names.push("127.0.0.1")
+    let pair = tls::generate(&names).unwrap()
+    let cert = pair.0
+    let key = pair.1
+    assert(
+        String::from_utf8_lossy(&cert).starts_with("-----BEGIN CERTIFICATE-----"),
+        "a PEM certificate",
+    )
+    assert(
+        String::from_utf8_lossy(&key).starts_with("-----BEGIN PRIVATE KEY-----"),
+        "a PKCS#8 PEM key",
+    )
+    assert(tls::pair_matches(&cert, &key), "the key belongs to the certificate")
+    assert(!tls::pair_matches(&cert, b"-----BEGIN PRIVATE KEY-----\n"), "and a junk key does not")
+    let Some(fingerprint) = tls::pem_fingerprint(&cert) else {
+        assert(false, "the certificate hashes")
+        return
+    }
+    assert(fingerprint.len() == 32, "SHA-256 is 32 bytes")
+    assert(tls::pem_fingerprint(b"not a certificate").is_none(), "and junk hashes to nothing")
+}
+
+#[test]
+fn a_context_refuses_a_pair_that_does_not_belong_together() {
+    let mut names: Vec<String> = Vec::new()
+    names.push("localhost")
+    let first = tls::generate(&names).unwrap()
+    let second = tls::generate(&names).unwrap()
+    let mixed = TlsContext::new(first.0.as_slice(), second.1.as_slice())
+    assert(mixed.is_err(), "a certificate with another key is refused")
+    let context = TlsContext::new(first.0.as_slice(), first.1.as_slice())
+    assert(context.is_ok(), "and the matching pair is accepted")
+}
+
+#[test]
+fn a_silent_client_fails_its_handshake_in_time() {
+    let mut names: Vec<String> = Vec::new()
+    names.push("localhost")
+    let (cert, key) = tls::generate(&names).unwrap()
+    let acceptor = Acceptor::secure(Arc::new(TlsContext::new(&cert, &key).unwrap()))
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap()
+    let _client = TcpStream::connect(&listener.local_addr().unwrap().to_string()).unwrap()
+    let (socket, _) = listener.accept().unwrap()
+    let started = std::time::Instant::now()
+    assert(acceptor.wrap_within(socket, Duration::from_millis(200)).is_err(), "no handshake")
+    let waited = started.elapsed()
+    assert(waited >= Duration::from_millis(150) && waited < Duration::from_secs(5), "bounded")
+}
+
+#[test]
+fn the_shim_reports_the_openssl_it_was_built_against() {
+    let text = tls::version()
+    assert(text.contains("OpenSSL"), "the version line names OpenSSL")
+}

@@ -1,0 +1,6 @@
+//! The module list for `pkg::peers`.
+pub use pkg::peers::client
+pub use pkg::peers::discovery
+pub use pkg::peers::egress
+pub use pkg::peers::rsync
+pub use pkg::peers::send

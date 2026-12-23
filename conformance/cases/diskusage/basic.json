@@ -1,0 +1,31 @@
+{
+  "fixture": "listing",
+  "config": {"writepassword": "w"},
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/diskusage",
+      "json": {"path": "/"},
+      "compare": ["status", "json_sorted"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/diskusage",
+      "json": {"path": "/b"},
+      "compare": ["status", "json_sorted"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/diskusage",
+      "json": {"dirname": "/"},
+      "compare": ["status", "json_sorted"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/diskusage",
+      "json": {"path": "/nope"},
+      "compare": ["status", "json"]
+    }
+  ]
+}

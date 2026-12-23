@@ -1,0 +1,141 @@
+//! Bounded concurrency for the external generators.
+//!
+//! The in-flight registry dedupes concurrent requests for *the same* thumbnail
+//! but placed no limit across *different* ones, so opening a folder of 500
+//! videos spawned up to 500 concurrent `ffmpeg` processes: on a phone that is
+//! an out-of-memory kill, and on an unsecured server it is a one-request
+//! resource-exhaustion DoS by an unauthenticated client.
+//!
+//! Two pools rather than one, because an `ffmpeg` keyframe extraction is one to
+//! two orders of magnitude more expensive than a `magick` resize. Sharing meant a
+//! folder mixing photos and videos rendered its photos at *video* speed: every
+//! cheap thumbnail queued behind whichever expensive one held the permit.
+use std::sync::Condvar
+use std::sync::Mutex
+use std::sync::OnceLock
+use std::thread
+use std::time::Duration
+
+/// How long an acquire blocks before re-checking.
+const WAIT_SLICE_MS: u64 = 250
+
+/// A counting semaphore.
+pub struct Slots {
+    free: Mutex<usize>
+    wake: Condvar
+    video: bool
+}
+
+impl Slots {
+    /// A pool of `count` permits.
+    pub fn new(count: usize, video: bool) -> Slots {
+        Slots {
+            free: Mutex::new(count),
+            wake: Condvar::new(),
+            video,
+        }
+    }
+    /// Takes one permit, waiting while the pool is empty.
+    pub fn acquire(&self) -> Slot {
+        {
+            let mut guard = self.free.lock()
+            let mut held = *guard > 0
+            while !held {
+                let slice = Duration::from_millis(WAIT_SLICE_MS)
+                let _timed_out = self.wake.wait_timeout(&mut guard, slice)
+                held = *guard > 0
+            }
+            let left = *guard - 1
+            *guard = left
+        }
+        Slot { video: self.is_video() }
+    }
+    /// Releases one permit. Called by [`Slot`]'s drop.
+    fn release(&self) {
+        {
+            let mut guard = self.free.lock()
+            let left = *guard + 1
+            *guard = left
+        }
+        self.wake.notify_one()
+    }
+    /// Whether this pool is the video one, so a released slot knows where to go.
+    fn is_video(&self) -> bool {
+        self.video
+    }
+}
+
+/// One held permit, released when dropped.
+pub struct Slot { video: bool }
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let pool = if self.video {
+            video_pool()
+        } else {
+            image_pool()
+        }
+        pool.release()
+    }
+}
+
+static IMAGE: OnceLock<Slots> = OnceLock::new()
+
+static VIDEO: OnceLock<Slots> = OnceLock::new()
+
+/// Usable CPU count, with a floor of 1.
+pub fn cpu_count() -> usize {
+    let count = thread::available_parallelism()
+    if count < 1 {
+        return 1
+    }
+    count
+}
+
+/// The image pool: one permit per CPU.
+pub fn image_pool() -> &'static Slots {
+    IMAGE.get_or_init(make_image_pool)
+}
+
+fn make_image_pool() -> Slots {
+    Slots::new(cpu_count(), false)
+}
+
+/// The video pool: half the CPU count, floor 1.
+pub fn video_pool() -> &'static Slots {
+    VIDEO.get_or_init(make_video_pool)
+}
+
+fn make_video_pool() -> Slots {
+    let half = cpu_count() / 2
+    if half < 1 {
+        return Slots::new(1, true)
+    }
+    Slots::new(half, true)
+}
+
+/// Takes a permit from the pool `video` names.
+pub fn acquire(video: bool) -> Slot {
+    if video {
+        video_pool().acquire()
+    } else {
+        image_pool().acquire()
+    }
+}
+
+#[test]
+fn the_pools_are_sized_from_the_cpu_count() {
+    assert(cpu_count() >= 1, "a machine has at least one CPU")
+    assert(image_pool().is_video() == false, "the image pool is not the video one")
+    assert(video_pool().is_video(), "the video pool knows itself")
+}
+
+#[test]
+fn a_permit_is_released_when_its_slot_drops() {
+    // The image pool has at least one permit on any machine, so this never
+    // blocks; the point is that the drop returns it.
+    let first = acquire(false)
+    drop(first)
+    let second = acquire(false)
+    drop(second)
+}

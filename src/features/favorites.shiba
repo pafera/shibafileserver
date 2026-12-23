@@ -1,0 +1,794 @@
+//! Favorite folders, saved searches, the "copy to Favorites" action and the
+//! public-URL answer.
+//!
+//! One state file holds the first two (`shibafileserverfavorites.cfg`), and
+//! both are scoped the same way: a path is resolved against the caller's own
+//! root and stored relative to the global one, so a scoped account can neither
+//! plant a bookmark outside its subtree nor read one.
+use std::json
+use std::sync::LazyLock
+use std::sync::Mutex
+use std::sync::atomic::AtomicBool
+
+use pkg::auth::scope::AccessLevel
+use pkg::config::paths
+use pkg::config::persist
+use pkg::features::page
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::sys::fs
+use pkg::sys::rand
+use pkg::sys::time
+use pkg::util::log
+use pkg::util::percent
+
+/// The state file, in the config directory.
+pub const FAVORITES_FILE: &str = "shibafileserverfavorites.cfg"
+
+/// The folder `addfavoritefile` copies into, under the served root.
+const FAVORITES_FOLDER: &str = "Favorites"
+
+/// Most saved searches the shared store holds.
+const MAX_SAVED_SEARCHES: usize = 200
+
+/// Longest saved-search name, in characters.
+const MAX_NAME_CHARS: usize = 100
+
+/// Longest saved-search term, in bytes.
+const MAX_TERM_BYTES: usize = 1000
+
+// ---------------------------------------------------------------------------
+// The store
+// ---------------------------------------------------------------------------
+struct Favorites {
+    /// Root-relative folder bookmarks, relative to the global root.
+    folders: Vec<String>
+    /// Saved searches, as stored: unknown fields survive a rewrite.
+    searches: Vec<json::Value>
+}
+
+static STORE: LazyLock<Mutex<Favorites>> = LazyLock::new(load)
+
+static DIRTY: AtomicBool = AtomicBool::new(false)
+
+static REGISTERED: Mutex<bool> = Mutex::new(false)
+
+/// Reads the file once, on first use.
+fn load() -> Mutex<Favorites> {
+    let mut store = Favorites {
+        folders: Vec::new(),
+        searches: Vec::new(),
+    }
+    let path = paths::state_path(FAVORITES_FILE)
+    let value = persist::load_value("favorites", &path)
+    if let Some(found) = value.get("favorites") {
+        if let Some(items) = found.as_array() {
+            for item in items {
+                if let Some(text) = item.as_str() {
+                    store.folders.push(text.to_string())
+                }
+            }
+        }
+    }
+    if let Some(found) = value.get("savedsearches") {
+        if let Some(items) = found.as_array() {
+            for item in items {
+                if item.as_object().is_some() {
+                    store.searches.push(item.clone())
+                }
+            }
+        }
+    }
+    Mutex::new(store)
+}
+
+fn mark_dirty() {
+    DIRTY.store(true)
+    let mut registered = REGISTERED.lock()
+    if !*registered {
+        *registered = true
+        persist::register(flush)
+    }
+}
+
+/// Writes the file if it has an unwritten change.
+pub fn flush(_force: bool) {
+    let dirty = DIRTY.swap(false)
+    if !dirty {
+        return
+    }
+    let (folders, searches) = {
+        let mut store = STORE.lock()
+        (store.folders.clone(), store.searches.clone())
+    }
+    let document = json!({
+        "favorites": json::Value::array(
+            folders.iter().map(fn(text) -> json::Value { json::Value::text(text) }).collect(),
+        ),
+        "savedsearches": searches,
+    })
+    let path = paths::state_path(FAVORITES_FILE)
+    let payload = persist::encode(&document, true)
+    if let Err(why) = paths::write_atomic(&path, payload.as_bytes()) {
+        DIRTY.store(true)
+        log::write_line(&format("[favorites] could not write {path}: {}", why.message()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scoping
+// ---------------------------------------------------------------------------
+/// The global root, canonicalized, as stored paths are spelled relative to it.
+fn global_root(context: &Context) -> String {
+    resolve::display_root(&context.serverroot())
+}
+
+/// The caller's own root, canonicalized.
+fn scoped_root(context: &Context, request: &Request) -> String {
+    resolve::display_root(&page::served_root(context, request))
+}
+
+/// Whether `stored` (relative to the global root) is inside `scope`.
+fn within(globalroot: &str, stored: &str, scope: &str) -> bool {
+    let Some(absolute) = resolve::lexical(globalroot, stored) else {
+        return false
+    }
+    resolve::under(&absolute, scope)
+}
+
+/// `stored` re-expressed relative to `scope`.
+fn rebased(globalroot: &str, stored: &str, scope: &str) -> Option<String> {
+    let absolute = resolve::lexical(globalroot, stored)?
+    if !resolve::under(&absolute, scope) {
+        return None
+    }
+    Some(resolve::display_path(scope, &absolute))
+}
+
+/// A refusal with one message and a code.
+fn error_response(code: &'static str, message: &str) -> Response {
+    Response::error(code, message)
+}
+
+/// `{"code":"unspecified","errors": [...]}` with status 400, which is what
+/// a partial failure answers.
+fn errors_response(errors: &[String]) -> Response {
+    let mut items: Vec<json::Value> = Vec::new()
+    for message in errors {
+        items.push(json::Value::text(message))
+    }
+    let body = json!({"code": "unspecified", "errors": items})
+    Response::json(400, &body)
+}
+
+// ---------------------------------------------------------------------------
+// `POST /_fileapi/favoritefolders`
+// ---------------------------------------------------------------------------
+/// The request body: a command, and the path it acts on.
+struct FoldersRequest {
+    command: String
+    path: String
+}
+
+fn parse_folders(value: &json::Value) -> Result<FoldersRequest, String> {
+    let Some(object) = value.as_object() else {
+        return Err("invalid type: expected a map")
+    }
+    for (key, _value) in object.iter() {
+        let known = key == "command" || key == "path" || key == "dirname" || key == "foldername" ||
+            key == "filename" ||
+            key == "filepath" ||
+            key == "csrf_token"
+        if !known {
+            return Err(format("unknown field `{key}`"))
+        }
+    }
+    let command = match object.get("command") {
+        Some(found) => {
+            let Some(text) = found.as_str() else {
+                return Err("`command` is not a string")
+            }
+            text.to_string()
+        }
+        None => "list"
+    }
+    if command != "list" && command != "add" && command != "remove" {
+        return Err(format("unknown variant `{command}`, expected one of `list`, `add`, `remove`"))
+    }
+    let names: [&'static str; 5] = ["path", "dirname", "foldername", "filename", "filepath"]
+    let mut path = String::new()
+    let mut index = 0
+    while index < names.len() {
+        match object.get(names[index]) {
+            Some(found) => {
+                let Some(text) = found.as_str() else {
+                    return Err("`path` is not a string")
+                }
+                path = text.to_string()
+                index = names.len()
+            }
+            None => index += 1
+        }
+    }
+    Ok(
+        FoldersRequest {
+            command,
+            path,
+        },
+    )
+}
+
+/// The bookmarks this caller can see, relative to its own root.
+fn visible_folders(context: &Context, request: &Request) -> Vec<String> {
+    let globalroot = global_root(context)
+    let scope = scoped_root(context, request)
+    let mut out: Vec<String> = Vec::new()
+    let mut store = STORE.lock()
+    for stored in &store.folders {
+        if let Some(found) = rebased(&globalroot, stored, &scope) {
+            out.push(found)
+        }
+    }
+    out
+}
+
+/// `POST /_fileapi/favoritefolders`.
+pub fn favorite_folders(context: &Context, request: &mut Request) -> Response {
+    let body = request.read_json_default()?
+    let parsed = match parse_folders(&body) {
+        Ok(found) => found
+        Err(message) => {
+            return error_response("invalid-request", &format("Invalid request: {message}"))
+        }
+    }
+    if parsed.command == "list" {
+        if !page::may_read(context, request) {
+            return error_response(
+                "permission-denied",
+                "Favorites require login. Please log in first.",
+            )
+        }
+        let answer = json!({
+            "favorites": json::Value::array(
+                visible_folders(context, request).iter().map(
+                    fn(text) -> json::Value { json::Value::text(text) },
+                ).collect(),
+            ),
+        })
+        return Response::json(200, &answer)
+    }
+    if !page::can_write(request) {
+        return error_response("permission-denied", "Editing favorites requires login.")
+    }
+    if parsed.path.is_empty() {
+        return error_response("invalid-request", "Missing path")
+    }
+    let scope = scoped_root(context, request)
+    let globalroot = global_root(context)
+    let audience = request.principal.audience()
+    // Resolved against the CALLER's root first, so a scoped caller cannot
+    // bookmark a folder it cannot see.
+    let Some(resolved) = resolve::strict(&scope, &parsed.path, audience) else {
+        return error_response("not-found", "Folder not found")
+    }
+    let stored = resolve::display_path(&globalroot, &resolved)
+    {
+        let mut store = STORE.lock()
+        let mut present = false
+        for entry in &store.folders {
+            let absolute = resolve::lexical(&globalroot, entry)
+            if let Some(found) = absolute {
+                if found == resolved || entry.as_str() == stored.as_str() {
+                    present = true
+                }
+            }
+        }
+        if parsed.command == "add" {
+            if !present {
+                store.folders.push(stored)
+            }
+        } else {
+            let mut kept: Vec<String> = Vec::new()
+            for entry in &store.folders {
+                let absolute = resolve::lexical(&globalroot, entry)
+                let same = match absolute {
+                    Some(found) => {
+                        found == resolved || entry.as_str() == stored.as_str()
+                    }
+                    None => entry.as_str() == stored.as_str()
+                }
+                if !same {
+                    kept.push(entry.clone())
+                }
+            }
+            store.folders = kept
+        }
+    }
+    mark_dirty()
+    flush(true)
+    let answer = json!({
+        "favorites": json::Value::array(
+            visible_folders(context, request).iter().map(
+                fn(text) -> json::Value { json::Value::text(text) },
+            ).collect(),
+        ),
+    })
+    Response::json(200, &answer)
+}
+
+// ---------------------------------------------------------------------------
+// `POST /_fileapi/savedsearches`
+// ---------------------------------------------------------------------------
+/// The request body: a command, an id, and the entry to save.
+#[derive(Deserialize)]
+struct SearchesRequest {
+    #[json(default = "list_command", error = "`command` is not a string", check = "known_command")]
+    command: String
+    #[json(default, error = "`id` is not a string")]
+    id: String
+    #[json(default, error = "`name` is not a string")]
+    name: String
+    #[json(default, error = "`folder` is not a string")]
+    folder: String
+    #[json(default, error = "`searchterm` is not a string")]
+    searchterm: String
+    #[json(default, error = "`content` is not an integer")]
+    content: i64
+    #[json(default = "no_filters")]
+    filters: json::Value
+}
+
+fn list_command() -> String {
+    "list".to_string()
+}
+
+fn no_filters() -> json::Value {
+    json!({})
+}
+
+fn known_command(command: &String) -> Result<(), String> {
+    if command != "list" && command != "save" && command != "delete" {
+        return Err(format("unknown variant `{command}`, expected one of `list`, `save`, `delete`"))
+    }
+    Ok(())
+}
+
+fn parse_searches(value: &json::Value) -> Result<SearchesRequest, String> {
+    let Some(object) = value.as_object() else {
+        return Err("invalid type: expected a map")
+    }
+    for (key, _value) in object.iter() {
+        let known = key == "command" || key == "id" || key == "name" || key == "folder" ||
+            key == "searchterm" ||
+            key == "content" ||
+            key == "filters" ||
+            key == "csrf_token"
+        if !known {
+            return Err(format("unknown field `{key}`"))
+        }
+    }
+    json::from_value(value).map_err(fn(why) { why.message().to_string() })
+}
+
+/// Whether a `filters` object asks for anything at all.
+fn filters_active(value: &json::Value) -> bool {
+    match value.as_object() {
+        Some(object) => object.len() > 0
+        None => false
+    }
+}
+
+/// The searches this caller can see, with `folder` relative to its own root.
+fn visible_searches(context: &Context, request: &Request) -> Vec<json::Value> {
+    let globalroot = global_root(context)
+    let scope = scoped_root(context, request)
+    let mut out: Vec<json::Value> = Vec::new()
+    let mut store = STORE.lock()
+    for entry in &store.searches {
+        let stored = text_of(entry, "folder")
+        let Some(folder) = rebased(&globalroot, &stored, &scope) else {
+            continue
+        }
+        if let Some(object) = entry.as_object() {
+            let mut copy = object.clone()
+            copy.insert("folder", json::Value::text(&folder))
+            out.push(json::Value::Object(copy))
+        }
+    }
+    out
+}
+
+fn text_of(record: &json::Value, name: &str) -> String {
+    match record.get(name) {
+        Some(found) => {
+            match found.as_str() {
+                Some(text) => text.to_string()
+                None => String::new()
+            }
+        }
+        None => String::new()
+    }
+}
+
+/// `POST /_fileapi/savedsearches`.
+pub fn saved_searches(context: &Context, request: &mut Request) -> Response {
+    let body = request.read_json_default()?
+    let parsed = match parse_searches(&body) {
+        Ok(found) => found
+        Err(message) => {
+            return error_response("invalid-request", &format("Invalid request: {message}"))
+        }
+    }
+    if !page::may_read(context, request) {
+        return error_response(
+            "permission-denied",
+            "Saved searches require login. Please log in first.",
+        )
+    }
+    if parsed.command != "list" && !page::can_write(request) {
+        return error_response("permission-denied", "Editing saved searches requires login.")
+    }
+    let globalroot = global_root(context)
+    let scope = scoped_root(context, request)
+    let audience = request.principal.audience()
+    if parsed.command == "save" {
+        let name = parsed.name.trim().to_string()
+        if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
+            return error_response(
+                "invalid-request",
+                &format("A name of 1 to {MAX_NAME_CHARS} characters is required"),
+            )
+        }
+        for ch in name.chars() {
+            if ch.is_control() {
+                return error_response(
+                    "invalid-request",
+                    &format("A name of 1 to {MAX_NAME_CHARS} characters is required"),
+                )
+            }
+        }
+        if parsed.searchterm.len() > MAX_TERM_BYTES {
+            return error_response("invalid-request", "The search term is too long")
+        }
+        if parsed.searchterm.trim().is_empty() && !filters_active(&parsed.filters) {
+            return error_response("invalid-request", "A saved search needs a term or a filter")
+        }
+        let folder = if parsed.folder.is_empty() {
+            "/".to_string()
+        } else {
+            parsed.folder.clone()
+        }
+        let Some(resolved) = resolve::strict(&scope, &folder, audience) else {
+            return error_response("not-found", "Folder not found")
+        }
+        let is_dir = match fs::stat(&resolved) {
+            Ok(meta) => meta.is_dir()
+            Err(_) => false
+        }
+        if !is_dir {
+            return error_response("not-found", "Folder not found")
+        }
+        let globalfolder = resolve::display_path(&globalroot, &resolved)
+        // The guard is scoped: `flush` locks the same store, and holding it
+        // across the call deadlocks this thread against itself.
+        {
+            let mut store = STORE.lock()
+            let mut replaced = false
+            for index in 0..store.searches.len() {
+                let same_name = text_of(&store.searches[index], "name") == name
+                let same_folder = text_of(&store.searches[index], "folder") == globalfolder
+                if same_name && same_folder {
+                    let id = text_of(&store.searches[index], "id")
+                    if let Some(object) = store.searches[index].as_object() {
+                        let mut copy = object.clone()
+                        copy.insert("content", json::Value::boolean(parsed.content != 0))
+                        copy.insert("filters", parsed.filters.clone())
+                        copy.insert("folder", json::Value::text(&globalfolder))
+                        copy.insert("id", json::Value::text(&id))
+                        copy.insert("name", json::Value::text(&name))
+                        copy.insert("searchterm", json::Value::text(&parsed.searchterm))
+                        store.searches[index] = json::Value::Object(copy)
+                    }
+                    replaced = true
+                }
+            }
+            if !replaced {
+                if store.searches.len() >= MAX_SAVED_SEARCHES {
+                    return error_response(
+                        "invalid-request",
+                        &format("At most {MAX_SAVED_SEARCHES} saved searches"),
+                    )
+                }
+                let entry = json!({
+                    "content": parsed.content != 0,
+                    "filters": parsed.filters,
+                    "folder": &globalfolder,
+                    "id": &rand::hex_text(16),
+                    "name": &name,
+                    "searchterm": &parsed.searchterm,
+                })
+                store.searches.push(entry)
+            }
+        }
+        mark_dirty()
+        flush(true)
+        let answer = json!({"savedsearches": visible_searches(context, request)})
+        return Response::json(200, &answer)
+    }
+    if parsed.command == "delete" {
+        let mut removed = false
+        {
+            let mut store = STORE.lock()
+            let mut kept: Vec<json::Value> = Vec::new()
+            for entry in &store.searches {
+                let same_id = text_of(entry, "id") == parsed.id
+                let visible = match rebased(&globalroot, &text_of(entry, "folder"), &scope) {
+                    Some(_) => true
+                    None => false
+                }
+                if same_id && visible {
+                    removed = true
+                    continue
+                }
+                kept.push(entry.clone())
+            }
+            store.searches = kept
+        }
+        if !removed {
+            return error_response("not-found", "Saved search not found")
+        }
+        mark_dirty()
+        flush(true)
+        let answer = json!({"savedsearches": visible_searches(context, request)})
+        return Response::json(200, &answer)
+    }
+    let answer = json!({"savedsearches": visible_searches(context, request)})
+    Response::json(200, &answer)
+}
+
+// ---------------------------------------------------------------------------
+// `POST /_fileapi/addfavoritefile`
+// ---------------------------------------------------------------------------
+/// `POST /_fileapi/addfavoritefile`: copy files into `<root>/Favorites`.
+pub fn add_favorite_file(context: &Context, request: &mut Request) -> Response {
+    let body = request.read_json_default()?
+    let Some(object) = body.as_object() else {
+        return error_response("invalid-request", "Invalid request: expected a map")
+    }
+    for (key, _value) in object.iter() {
+        if key != "files" && key != "csrf_token" {
+            return error_response(
+                "invalid-request",
+                &format("Invalid request: unknown field `{key}`"),
+            )
+        }
+    }
+    let mut files: Vec<String> = Vec::new()
+    if let Some(found) = object.get("files") {
+        let Some(items) = found.as_array() else {
+            return error_response("invalid-request", "Invalid request: `files` is not a list")
+        }
+        for item in items {
+            let Some(text) = item.as_str() else {
+                return error_response(
+                    "invalid-request",
+                    "Invalid request: a `files` entry is not a string",
+                )
+            }
+            files.push(text.to_string())
+        }
+    }
+    if files.is_empty() {
+        return error_response("invalid-request", "Missing params")
+    }
+    if !page::can_write(request) {
+        return error_response("permission-denied", "Move requires login. Please log in first.")
+    }
+    let config = context.config()
+    if (config.flags & pkg::config::flags::DISABLE_MOVE) != 0 {
+        return error_response("feature-disabled", "Move is disabled by server configuration.")
+    }
+    let serverroot = page::served_root(context, request)
+    let audience = request.principal.audience()
+    let mut errors: Vec<String> = Vec::new()
+    let favorites = resolve::join(&serverroot, FAVORITES_FOLDER)
+    if let Err(why) = fs::mkdir_all(&favorites) {
+        return error_response(
+            "io-failed",
+            &format("Could not create Favorites folder: {}", why.message()),
+        )
+    }
+    for raw in &files {
+        let Ok(filepath) = percent::decode(raw) else {
+            errors.push(format("Skipping invalid path entry: {raw}"))
+            continue
+        }
+        let Some(from) = resolve::read_with_flags(
+            &serverroot,
+            &filepath,
+            config.flags,
+            audience,
+        ) else {
+            errors.push(format("{raw} was not found"))
+            continue
+        }
+        let name = match paths::last_separator(&from) {
+            Some(at) => String::from(&from[at + 1..])
+            None => from.clone()
+        }
+        let mut target = resolve::join(&favorites, &name)
+        if fs::exists(&target) {
+            // `stem-N.ext`, numbering until free.
+            let (stem, dotted) = split_extension(&name)
+            let mut counter = 1
+            loop {
+                target = format("{favorites}/{stem}-{counter}{dotted}")
+                if !fs::exists(&target) {
+                    break
+                }
+                counter += 1
+            }
+        }
+        if let Err(why) = fs::copy_file(&from, &target, true) {
+            errors.push(
+                format(
+                    "Could not copy {} to {}: {}",
+                    resolve::display_path(&serverroot, &from),
+                    resolve::display_path(&serverroot, &target),
+                    why.message(),
+                ),
+            )
+        }
+    }
+    if errors.len() > 0 {
+        return errors_response(&errors)
+    }
+    Response::ok_empty()
+}
+
+/// `name` split into its stem and its `.ext`, keeping the dot with the
+/// extension. A name with no extension has an empty second half.
+fn split_extension(name: &str) -> (String, String) {
+    match name.rfind('.') {
+        Some(at) => {
+            match at {
+                0 => (name.to_string(), String::new())
+                _ => (String::from(&name[..at]), String::from(&name[at..]))
+            }
+        }
+        None => (name.to_string(), String::new())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `POST /_fileapi/publicurl`
+// ---------------------------------------------------------------------------
+/// `POST /_fileapi/publicurl`: the address this server answers on.
+///
+/// READ-gated: the caller already reached this server, but the *preferred*
+/// address may differ from the interface they used, so it is not anonymous.
+pub fn public_url(context: &Context, _request: &mut Request) -> Response {
+    let config = context.config()
+    let scheme = pkg::tls_setup::scheme(&config)
+    let url = format(
+        "{scheme}://{}:{}{}",
+        pkg::sys::host::preferred_ip(),
+        config.port,
+        config.basepath,
+    )
+    let mut answer = json::Object::new()
+    // The fingerprint is what the QR panel shows beside the code, and it is
+    // null on a plain server, where there is no certificate to compare.
+    match pkg::tls_setup::certificate_fingerprint() {
+        Some(text) => {
+            answer.insert("fingerprint", json::Value::text(&text))
+        }
+        None => answer.insert("fingerprint", json::Value::Null)
+    }
+    answer.insert("scheme", json::Value::text(scheme))
+    answer.insert("url", json::Value::text(&url))
+    Response::json(200, &json::Value::Object(answer))
+}
+
+// ---------------------------------------------------------------------------
+/// A fresh directory under the temp dir, canonicalized after it exists.
+fn scratch(tag: &str) -> String {
+    let base = format(
+        "{}",
+        std::fs::TempDir::with_prefix(&format("sfs-fav-{tag}-")).unwrap().keep(),
+    )
+    resolve::display_root(&base)
+}
+
+#[test]
+fn an_extension_splits_at_its_last_dot() {
+    assert(split_extension("a.txt").0 == "a", "the stem")
+    assert(split_extension("a.txt").1 == ".txt", "the dotted extension")
+    assert(split_extension("README").1.is_empty(), "no extension")
+    assert(split_extension("a.tar.gz").0 == "a.tar", "the last dot wins")
+    assert(split_extension(".hidden").0 == ".hidden", "a leading dot is not an extension")
+}
+
+#[test]
+fn a_rebased_path_is_none_outside_the_scope() {
+    let globalroot = scratch("rebased")
+    assert(within(&globalroot, "/a.txt", &globalroot), "inside")
+    let inside = rebased(&globalroot, "/a.txt", &globalroot)
+    assert(inside.unwrap() == "/a.txt", "and rebases to itself")
+    let outside = rebased(&globalroot, "/a.txt", "/somewhere/else")
+    assert(outside.is_none(), "outside a scope that does not contain it")
+}
+
+#[test]
+fn only_a_non_empty_filter_object_counts_as_a_filter() {
+    let mut empty = json::Object::new()
+    assert(!filters_active(&json::Value::Object(empty.clone())), "an empty object")
+    empty.insert("minsize", json::Value::int(10))
+    assert(filters_active(&json::Value::Object(empty)), "one field")
+    assert(!filters_active(&json::Value::Null), "and null")
+}
+
+#[test]
+fn each_search_key_is_read_or_refused() {
+    let cases: [(&str, &str); 30] = [
+        ("{}", "list|||||0|{}"),
+        (
+            "{\"command\":\"save\",\"id\":\"i\",\"name\":\"n\",\"folder\":\"/f\",\"searchterm\":\"t\",\"content\":1,\"filters\":{\"a\":1}}",
+            "save|i|n|/f|t|1|{\"a\":1}",
+        ),
+        ("{\"command\":\"delete\",\"csrf_token\":\"x\"}", "delete|||||0|{}"),
+        ("{\"command\":5}", "`command` is not a string"),
+        ("{\"command\":null}", "`command` is not a string"),
+        (
+            "{\"command\":\"x\",\"id\":5}",
+            "unknown variant `x`, expected one of `list`, `save`, `delete`",
+        ),
+        ("{\"command\":\"\"}", "unknown variant ``, expected one of `list`, `save`, `delete`"),
+        ("{\"id\":5}", "`id` is not a string"),
+        ("{\"id\":null}", "`id` is not a string"),
+        ("{\"name\":1,\"id\":2}", "`id` is not a string"),
+        ("{\"name\":[]}", "`name` is not a string"),
+        ("{\"folder\":{}}", "`folder` is not a string"),
+        ("{\"searchterm\":true,\"content\":\"x\"}", "`searchterm` is not a string"),
+        ("{\"content\":\"1\"}", "`content` is not an integer"),
+        ("{\"content\":null}", "`content` is not an integer"),
+        ("{\"content\":1.5}", "`content` is not an integer"),
+        ("{\"content\":true}", "`content` is not an integer"),
+        ("{\"content\":18446744073709551615}", "`content` is not an integer"),
+        ("{\"content\":7.0}", "`content` is not an integer"),
+        ("{\"content\":-1}", "list|||||-1|{}"),
+        (
+            "{\"content\":\"x\",\"command\":\"zzz\"}",
+            "unknown variant `zzz`, expected one of `list`, `save`, `delete`",
+        ),
+        ("{\"filters\":null}", "list|||||0|null"),
+        ("{\"filters\":5}", "list|||||0|5"),
+        ("{\"filters\":\"x\",\"content\":\"y\"}", "`content` is not an integer"),
+        ("{\"filters\":[1]}", "list|||||0|[1]"),
+        ("{\"other\":1}", "unknown field `other`"),
+        ("{\"command\":5,\"other\":1}", "unknown field `other`"),
+        ("[1]", "invalid type: expected a map"),
+        ("null", "invalid type: expected a map"),
+        ("\"s\"", "invalid type: expected a map"),
+    ]
+    for case in &cases {
+        let body = json::from_str::<json::Value>(case.0).unwrap()
+        let got = match parse_searches(&body) {
+            Ok(found) => format(
+                "{}|{}|{}|{}|{}|{}|{}",
+                found.command,
+                found.id,
+                found.name,
+                found.folder,
+                found.searchterm,
+                found.content,
+                json::to_string(&found.filters),
+            )
+            Err(why) => why
+        }
+        assert_eq(got.as_str(), case.1)
+    }
+}

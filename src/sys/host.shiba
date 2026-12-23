@@ -1,0 +1,97 @@
+//! What the machine calls itself, and whether a descriptor is a terminal.
+use std::env
+use std::io
+
+/// The machine's host name, or `localhost` when it has none.
+pub fn hostname() -> String {
+    env::hostname().unwrap_or("localhost")
+}
+
+/// Whether `fd` is a terminal.
+pub fn isatty(fd: i32) -> bool {
+    if fd == 0 {
+        return io::stdin_is_terminal()
+    }
+    if fd == 1 {
+        return io::stdout_is_terminal()
+    }
+    if fd == 2 {
+        return io::stderr_is_terminal()
+    }
+    false
+}
+
+/// The address another machine on this network can reach, for a link someone
+/// else will open.
+///
+/// A share URL built from `127.0.0.1` is a link that works only on the server
+/// itself, which is the one place it is not needed. PaferaFileServer reads the
+/// interface list (`ifconfig` on macOS, `ip addr` on Linux) and prefers a
+/// private-range address; a missing tool costs the LAN URL, never the server,
+/// so every failure here falls back to loopback.
+pub fn preferred_ip() -> String {
+    let output = if env::consts::OS == "macos" {
+        let Ok(found) = std::process::Command::new("ifconfig").output() else {
+            return "127.0.0.1"
+        }
+        String::from_utf8_lossy(&found.stdout)
+    } else {
+        let Ok(found) = std::process::Command::new("ip").arg("addr").output() else {
+            return "127.0.0.1"
+        }
+        String::from_utf8_lossy(&found.stdout)
+    }
+    let mut addresses: Vec<String> = Vec::new()
+    for line in output.split('\n') {
+        let marker = if env::consts::OS == "macos" {
+            "netmask"
+        } else {
+            "inet"
+        }
+        if !line.contains(marker) {
+            continue
+        }
+        let tokens: Vec<&str> = line.trim().split(' ').collect()
+        if tokens.len() < 2 {
+            continue
+        }
+        // macOS spells the address as the second token; `ip addr` spells it
+        // `inet <addr>/<prefix>`, so the prefix comes off here.
+        let mut address = tokens[1].to_string()
+        if let Some(at) = address.find('/') {
+            address = String::from(&address[..at])
+        }
+        if address == "127.0.0.1" || address.is_empty() {
+            continue
+        }
+        addresses.push(address)
+    }
+    best_address(&addresses)
+}
+
+/// The most useful address of `addresses`, preferring a private range.
+pub fn best_address(addresses: &[String]) -> String {
+    let prefixes: [&'static str; 3] = ["192.168", "172.16", "10."]
+    for prefix in prefixes {
+        for address in addresses {
+            if address.starts_with(prefix) {
+                return address.clone()
+            }
+        }
+    }
+    if addresses.len() > 0 {
+        return addresses[0].clone()
+    }
+    "127.0.0.1"
+}
+
+#[test]
+fn the_best_address_prefers_a_private_range() {
+    let list = Vec::from(&["10.0.0.5".to_string(), "172.16.0.5", "192.168.1.5", "203.0.113.5"])
+    assert(best_address(&list) == "192.168.1.5", "192.168 wins")
+    let fewer = Vec::from(&["10.0.0.5".to_string(), "203.0.113.5"])
+    assert(best_address(&fewer) == "10.0.0.5", "then 10.")
+    let none = Vec::from(&["203.0.113.5".to_string(), "198.51.100.7"])
+    assert(best_address(&none) == "203.0.113.5", "then the first")
+    assert(best_address(&Vec::new()) == "127.0.0.1", "and loopback when empty")
+}

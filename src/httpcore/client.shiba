@@ -1,0 +1,466 @@
+//! The outbound half of the HTTP core, over the `http` package.
+//!
+//! The package does the wire work (one `Connection: close` request, framed body
+//! read as a stream, TLS). What stays here is the peer-pin policy (`peerpins`,
+//! first contact via `peer_fingerprint`), a connection to an address
+//! `peers::egress` has already vetted, and the `Incoming` shape the callers
+//! use.
+//!
+//! Redirects are never followed: `peers::egress` re-vets every hop, and a
+//! client that followed one on its own would be a way around the address
+//! check. `send_with` answers the 3xx to the caller instead.
+use std::io::Read
+use std::net::IpAddr
+use std::net::SocketAddr
+use std::net::TcpStream
+use std::time::Duration
+
+use http::Body
+use http::Client
+use http::Headers
+pub use http::Target
+pub use http::host_header
+pub use http::parse_url
+pub use http::resolve
+use tls::TlsStream
+
+/// How long a connection may take to establish.
+pub const CONNECT_TIMEOUT: Duration = Duration::new(15, 0)
+
+/// How long one read may block. This bounds a peer that has stopped talking,
+/// not one that is slow to answer.
+pub const READ_TIMEOUT: Duration = Duration::new(60, 0)
+
+/// How a connection is secured.
+pub enum Transport {
+    /// Plain TCP.
+    Plain
+    /// TLS, with the leaf certificate checked against the pin store before the
+    /// request is written. A peer whose certificate changed never learns what
+    /// was about to be asked of it.
+    Pinned
+    /// TLS, with the leaf certificate checked against THIS fingerprint and
+    /// nothing else — the `pfs` client's `--pin`, where the caller supplies
+    /// the trust decision instead of a store remembering one.
+    FixedPin(String)
+    /// TLS against the system trust store, with the host name checked. This is
+    /// the mode for a URL that names no peer to pin.
+    Verified
+}
+
+/// The status and headers of a response, once its head has been read.
+pub struct Head {
+    pub status: u16
+    pub headers: Headers
+}
+
+/// A response whose body is still on the socket.
+///
+/// The body is read in pieces because the callers that matter — a URL download,
+/// a peer's file — stream into a file rather than into memory.
+pub struct Incoming {
+    pub head: Head
+    body: Body
+    /// The SHA-256 of the peer's leaf certificate, uppercase colon hex, when
+    /// the connection was TLS. The caller pins this after a good exchange.
+    pub peer_fingerprint: Option<String>
+}
+
+impl Incoming {
+    /// Whether the whole body has been read.
+    pub fn is_finished(&self) -> bool {
+        self.body.is_finished()
+    }
+    /// The number of body bytes read so far.
+    pub fn received(&self) -> u64 {
+        self.body.received()
+    }
+    /// The declared body length, or 0 when the framing does not declare one.
+    pub fn declared_length(&self) -> u64 {
+        self.body.declared_length()
+    }
+    /// A response header, case-insensitively.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.head.headers.get(name)
+    }
+    /// The next body bytes, 0 at the end.
+    pub fn read(&mut self, buffer: &mut [u8]) -> Result<usize, String> {
+        self.body.read(buffer).map_err(fn(why) { why.to_string() })
+    }
+    /// The whole body, up to `cap` bytes.
+    pub fn read_all(&mut self, cap: usize) -> Result<Vec<u8>, String> {
+        self.body.read_all(cap)
+    }
+    /// The whole body as text, up to `cap` bytes.
+    pub fn read_text(&mut self, cap: usize) -> Result<String, String> {
+        self.body.read_text(cap)
+    }
+}
+
+/// Sends one request to `addr` and reads the response head.
+///
+/// `host` is the value of the `Host` header, not the address: a virtual host
+/// and a peer's advertised name are both the name the far end expects. `body`
+/// is sent whole; `max_body` bounds what is read back.
+pub fn send(
+    addr: &SocketAddr,
+    host: &str,
+    method: &str,
+    path: &str,
+    extra: &[(String, String)],
+    body: &[u8],
+    max_body: u64,
+) -> Result<Incoming, String> {
+    send_on(addr, host, method, path, extra, body, max_body, &Transport::Plain)
+}
+
+/// `send` over a connection `transport` describes.
+pub fn send_on(
+    addr: &SocketAddr,
+    host: &str,
+    method: &str,
+    path: &str,
+    extra: &[(String, String)],
+    body: &[u8],
+    max_body: u64,
+    transport: &Transport,
+) -> Result<Incoming, String> {
+    send_with(
+        addr,
+        host,
+        method,
+        path,
+        extra,
+        body,
+        max_body,
+        CONNECT_TIMEOUT,
+        READ_TIMEOUT,
+        transport,
+    )
+}
+
+/// `send`, with the two timeouts the caller needs instead of the defaults.
+///
+/// A peer probe has five seconds to say anything at all — a /24 sweep of
+/// hosts that are simply absent would otherwise take fifteen seconds each —
+/// while a download of a large file wants the read timeout to bound a stall,
+/// not the transfer.
+pub fn send_with(
+    addr: &SocketAddr,
+    host: &str,
+    method: &str,
+    path: &str,
+    extra: &[(String, String)],
+    body: &[u8],
+    max_body: u64,
+    connect: Duration,
+    read: Duration,
+    transport: &Transport,
+) -> Result<Incoming, String> {
+    let client = client_for(addr, host, transport, connect, read)?
+    let result = client.request(
+        method,
+        &url_for(host, path, transport),
+        &with_host(extra, host),
+        body,
+    )
+    finish(result, addr, transport, max_body)
+}
+
+/// `send_with`, with the body streamed from `file`.
+///
+/// A peer upload is the reason: a video that is being copied to another
+/// machine must not be read into memory first, and the length is known from
+/// the file itself, so the request still carries a `Content-Length` rather
+/// than a chunked body.
+pub fn send_file_with(
+    addr: &SocketAddr,
+    host: &str,
+    method: &str,
+    path: &str,
+    extra: &[(String, String)],
+    file: &mut std::fs::File,
+    length: u64,
+    max_body: u64,
+    connect: Duration,
+    read: Duration,
+    transport: &Transport,
+) -> Result<Incoming, String> {
+    let client = client_for(addr, host, transport, connect, read)?
+    let result = client.request_reader(
+        method,
+        &url_for(host, path, transport),
+        &with_host(extra, host),
+        file,
+        length,
+    )
+    finish(result, addr, transport, max_body)
+}
+
+/// The package client for `addr`, pinned as `transport` says.
+///
+/// The pin is settled here, before a byte of the request is written: a peer
+/// whose certificate changed must not learn what was about to be asked of it.
+fn client_for(
+    addr: &SocketAddr,
+    host: &str,
+    transport: &Transport,
+    connect: Duration,
+    read: Duration,
+) -> Result<Client, String> {
+    let client = Client::new().connect_timeout(connect).read_timeout(read).max_redirects(0).address(
+        addr.clone(),
+    )
+    match pin_for(addr, host, transport, connect, read)? {
+        Some((bytes, _)) => Ok(
+            Client::pinned(&bytes).connect_timeout(connect).read_timeout(read).max_redirects(
+                0,
+            ).address(addr.clone()),
+        )
+        None => Ok(client)
+    }
+}
+
+/// The certificate to pin `transport`'s connection to, as bytes and text.
+fn pin_for(
+    addr: &SocketAddr,
+    host: &str,
+    transport: &Transport,
+    connect: Duration,
+    read: Duration,
+) -> Result<Option<(Vec<u8>, String)>, String> {
+    let peer = addr.to_string()
+    match transport {
+        Transport::Plain => Ok(None)
+        Transport::Verified => Ok(None)
+        Transport::FixedPin(want) => match pin_bytes(want) {
+            Some(bytes) => Ok(Some((bytes, want.clone())))
+            None => Err(format("--pin/PFS_PIN {want} is not a SHA-256 fingerprint"))
+        }
+        Transport::Pinned => {
+            let text = match pkg::peerpins::pinned(&peer) {
+                Some(pin) => pin
+                None => {
+                    // First contact: the certificate, observed, then pinned.
+                    let socket = open_socket(addr, connect, read)?
+                    let seen = tls::fingerprint_text(
+                        &TlsStream::peer_fingerprint(socket, sni_name(host))?,
+                    )
+                    pkg::peerpins::verify(&peer, &seen)?
+                    seen
+                }
+            }
+            match pin_bytes(&text) {
+                Some(bytes) => Ok(Some((bytes, text)))
+                None => Err(format("the pin for {peer} is not a SHA-256 fingerprint"))
+            }
+        }
+    }
+}
+
+/// The package's answer as an `Incoming`, a refused pin explained.
+fn finish(
+    result: Result<http::Response, String>,
+    addr: &SocketAddr,
+    transport: &Transport,
+    max_body: u64,
+) -> Result<Incoming, String> {
+    let response = result.map_err(fn(why) { explain(why, addr, transport) })?
+    let peer_fingerprint = match &response.peer_fingerprint {
+        Some(der) => Some(tls::fingerprint_text(der))
+        None => None
+    }
+    Ok(
+        Incoming {
+            head: Head {
+                status: response.status,
+                headers: response.headers,
+            },
+            body: response.body.limit(max_body),
+            peer_fingerprint,
+        },
+    )
+}
+
+/// A different certificate goes to the pin store, which logs the refusal; a
+/// fixed pin's refusal says whom to blame.
+fn explain(why: String, addr: &SocketAddr, transport: &Transport) -> String {
+    let Some(seen) = seen_in(&why) else {
+        return why
+    }
+    match transport {
+        Transport::Pinned => match pkg::peerpins::verify(&addr.to_string(), &seen) {
+            Err(logged) => logged
+            Ok(_) => why
+        }
+        Transport::FixedPin(want) => format(
+            "the server presented certificate {seen}, but --pin/PFS_PIN names {want}. Refusing to connect — this is either the wrong server or somebody between you and it.",
+        )
+        _ => why
+    }
+}
+
+/// `scheme://host/path`: the scheme `transport` speaks, the name the far end
+/// expects (the connection itself goes to the vetted address).
+fn url_for(host: &str, path: &str, transport: &Transport) -> String {
+    let scheme = match transport {
+        Transport::Plain => "http"
+        _ => "https"
+    }
+    format("{scheme}://{host}{path}")
+}
+
+/// `extra` with the `Host` header the caller named.
+fn with_host(extra: &[(String, String)], host: &str) -> Vec<(String, String)> {
+    let mut headers: Vec<(String, String)> = Vec::new()
+    headers.push(("Host".to_string(), host.to_string()))
+    for pair in extra {
+        headers.push(pair.clone())
+    }
+    headers
+}
+
+/// A connected socket to `addr`, for the first-contact probe.
+fn open_socket(addr: &SocketAddr, connect: Duration, read: Duration) -> Result<TcpStream, String> {
+    let Ok(socket) = TcpStream::connect_timeout(addr.clone(), connect) else {
+        return Err(format("could not connect to {addr}"))
+    }
+    let _ = socket.set_nodelay(true)
+    let _ = socket.set_read_timeout(Some(read))
+    let _ = socket.set_write_timeout(Some(read))
+    Ok(socket)
+}
+
+/// The certificate a refused pinned handshake names, in `fingerprint_text`'s form.
+fn seen_in(why: &str) -> Option<String> {
+    let rest = why.strip_prefix("the peer's certificate ")?
+    let (seen, _) = rest.split_once(" does not match the pin")?
+    match pin_bytes(seen) {
+        Some(_) => Some(seen.to_string())
+        None => None
+    }
+}
+
+/// `AB:CD:…` (32 bytes, either case) as bytes.
+fn pin_bytes(text: &str) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::with_capacity(32)
+    for part in text.split(':') {
+        if part.len() != 2 {
+            return None
+        }
+        out.push(u8::from_str_radix(part, 16).ok()?)
+    }
+    if out.len() == 32 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// The host without its port and brackets.
+fn bare_host(host: &str) -> &str {
+    if host.starts_with('[') {
+        return match host.split_once(']') {
+            Some(pair) => pair.0.trim_start_matches('[')
+            None => host
+        }
+    }
+    match host.rsplit_once(':') {
+        Some(pair) => pair.0
+        None => host
+    }
+}
+
+/// The name to send as SNI: the bare host, and nothing at all for an address
+/// literal, which TLS forbids as a server name.
+fn sni_name(host: &str) -> &str {
+    let bare = bare_host(host)
+    match IpAddr::parse(bare) {
+        Some(_) => ""
+        None => bare
+    }
+}
+
+/// A listener that answers one request with `response` and then closes.
+fn one_shot_server(response: &'static [u8]) -> SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap()
+    let addr = listener.local_addr().unwrap()
+    let _ = std::thread::spawn(
+        move fn() -> () {
+            if let Ok(pair) = listener.accept() {
+                let (mut stream, _peer) = pair
+                let mut buffer = [0u8; 8192]
+                let _ = stream.read(&mut buffer)
+                let _ = std::io::Write::write_all(&mut stream, response)
+            }
+        },
+    )
+    addr
+}
+
+#[test]
+fn a_body_is_read_whole_whatever_its_framing() {
+    let addr = one_shot_server(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Test: yes\r\n\r\nhello")
+    let mut incoming = send(&addr, "127.0.0.1", "GET", "/", &[], &[], 1024).unwrap()
+    assert_eq(incoming.head.status, 200)
+    assert_eq(incoming.header("x-test").unwrap(), "yes")
+    assert_eq(incoming.declared_length(), 5)
+    assert_eq(incoming.read_text(1024).unwrap().as_str(), "hello")
+    assert(incoming.is_finished(), "finished")
+    let addr = one_shot_server(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+    )
+    let mut incoming = send(&addr, "127.0.0.1", "GET", "/", &[], &[], 1024).unwrap()
+    assert_eq(incoming.read_text(1024).unwrap().as_str(), "hello world")
+    let addr = one_shot_server(b"HTTP/1.1 200 OK\r\n\r\nuntil close")
+    let mut incoming = send(&addr, "127.0.0.1", "GET", "/", &[], &[], 1024).unwrap()
+    assert_eq(incoming.read_text(1024).unwrap().as_str(), "until close")
+}
+
+#[test]
+fn a_body_over_the_cap_is_refused_rather_than_buffered() {
+    let addr = one_shot_server(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789")
+    let mut incoming = send(&addr, "127.0.0.1", "GET", "/", &[], &[], 4).unwrap()
+    assert(incoming.read_all(1024).is_err(), "over the cap")
+}
+
+/// A TLS listener on loopback that completes `count` handshakes and closes
+/// each; answers its address and the certificate's pin text.
+fn tls_server(count: usize) -> (SocketAddr, String) {
+    let mut names: Vec<String> = Vec::new()
+    names.push("localhost")
+    let (cert, key) = tls::generate(&names).unwrap()
+    let pin = tls::fingerprint_text(&tls::pem_fingerprint(&cert).unwrap())
+    let context = tls::TlsContext::new(&cert, &key).unwrap()
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap()
+    let addr = listener.local_addr().unwrap()
+    let _ = std::thread::spawn(
+        move fn() -> () {
+            for _ in 0..count {
+                if let Ok(pair) = listener.accept() {
+                    let (socket, _peer) = pair
+                    if let Ok(mut stream) = context.accept(socket) {
+                        let mut buffer = [0u8; 64]
+                        let _ = stream.read(&mut buffer)
+                    }
+                }
+            }
+        },
+    )
+    (addr, pin)
+}
+
+#[test]
+fn a_peer_is_pinned_on_first_contact_and_a_wrong_pin_is_refused() {
+    let (addr, pin) = tls_server(3)
+    let host = addr.to_string()
+    let wait = Duration::from_secs(5)
+    let (_, seen) = pin_for(&addr, &host, &Transport::Pinned, wait, wait).unwrap().unwrap()
+    assert_eq(seen, pin.clone())
+    let wrong = Transport::FixedPin(pin.clone().replace("A", "B").replace("0", "1"))
+    let result = send_with(&addr, &host, "GET", "/", &[], &[], 16, wait, wait, &wrong)
+    let Err(why) = result else {
+        panic("a wrong pin connected")
+    }
+    assert(why.contains("Refusing to connect"), &why)
+}

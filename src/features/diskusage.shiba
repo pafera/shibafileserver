@@ -1,0 +1,465 @@
+//! `POST /_fileapi/diskusage` and `POST /_fileapi/listtrash`.
+//!
+//! Both take the same `DirectoryRequest` — a path and a `stream` flag — so they
+//! share a file.
+//!
+//! `diskusage` reports the immediate children of one directory with their
+//! subtree totals, largest first: the slow ones are the big ones, so the
+//! ordering the view wants is also the ordering that makes a partial answer
+//! useful. `listtrash` walks for `.deleted` names and reports each as one row,
+//! newest deletion first, with the manifest's record of who deleted it and
+//! what it was called before.
+use std::json
+
+use pkg::config::flags
+use pkg::features::page
+use pkg::fsops::folderpolicy
+use pkg::fsops::names
+use pkg::fsops::naming
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::fsops::trash
+use pkg::fsops::walk
+use pkg::httpcore::app::Context
+use pkg::httpcore::ndjson::Emitter
+use pkg::httpcore::ndjson::streaming_response
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::sys::fs
+use pkg::sys::time
+use pkg::util::percent
+
+/// How deep a subtree total is measured.
+const DISK_USAGE_MAX_DEPTH: usize = 64
+
+/// How long one subtree total may take: 20 s.
+const DISK_USAGE_MAX_SECONDS: u64 = 20
+
+/// Rows `listtrash` reports before it says `truncated`.
+const TRASH_MAX_ENTRIES: usize = 10000
+
+/// How long the trash walk may run: 30 s.
+const TRASH_MAX_SECONDS: u64 = 30
+
+/// `FileEntry::IS_DIR`.
+const IS_DIR: i64 = 1
+
+/// `FileEntry::IS_FILE`.
+const IS_FILE: i64 = 2
+
+/// `FileEntry::IS_SYMLINK`.
+const IS_SYMLINK: i64 = 4
+
+/// Every key a directory body may carry.
+const KNOWN_KEYS: [&'static str; 6] = [
+    "path",
+    "dirname",
+    "foldername",
+    "filename",
+    "stream",
+    "csrf_token",
+]
+
+/// The `path` spellings, in the order they are tried.
+const PATH_KEYS: [&'static str; 4] = ["path", "dirname", "foldername", "filename"]
+
+/// The body, after aliases and defaults.
+struct DirectoryRequest {
+    path: String
+    stream: i64
+}
+
+/// The body, refusing an unknown key and a wrong type.
+fn parse_request(body: &json::Value) -> Result<DirectoryRequest, String> {
+    let Some(object) = body.as_object() else {
+        return Err("the request body was empty, too large, or unreadable")
+    }
+    let mut known = 0
+    for &known_key in &KNOWN_KEYS {
+        if object.contains_key(known_key) {
+            known += 1
+        }
+    }
+    if object.len() > known {
+        return Err("the request body names a field this endpoint does not take")
+    }
+    let mut path = "/".to_string()
+    for &name in &PATH_KEYS {
+        if let Some(value) = object.get(name) {
+            let Some(text) = value.as_str() else {
+                return Err(format("invalid type for `{name}`: expected a string"))
+            }
+            path = text.to_string()
+            break
+        }
+    }
+    let stream = match object.get("stream") {
+        Some(value) => {
+            let Some(found) = value.as_i64() else {
+                return Err("invalid type for `stream`: expected an integer")
+            }
+            found
+        }
+        None => 0
+    }
+    Ok(
+        DirectoryRequest {
+            path,
+            stream,
+        },
+    )
+}
+
+/// One row of a disk-usage answer, in the listing's field order.
+fn usage_row(name: &str, size: u64, entryflags: i64) -> json::Value {
+    json!({"filename": name, "size": size, "modified": 0, "flags": entryflags})
+}
+
+/// The bytes under `path`, summing regular files and stopping at the depth and
+/// time caps.
+fn directory_size(path: &str, audience: Audience) -> u64 {
+    // Hidden names are measured: `walk_allows` never pruned a dotfile, and a
+    // folder's size that omitted them would be a number the user cannot
+    // reconcile with `du`.
+    let mut options = walk::WalkOptions::new(true, audience)
+    options.max_depth = DISK_USAGE_MAX_DEPTH
+    options.max_seconds = DISK_USAGE_MAX_SECONDS
+    let mut walker = walk::Walker::new(path, options)
+    let mut total: u64 = 0
+    loop {
+        let Some(entry) = walker.next() else {
+            break
+        }
+        if (entry.flags & IS_FILE) != 0 {
+            total = total.saturating_add(entry.size)
+        }
+    }
+    total
+}
+
+/// What one `diskusage` run produced.
+#[derive(Serialize)]
+#[json(view(listing(path, total, rows = "entries")), view(summary(total, rows = "sorted")))]
+struct Usage {
+    /// The measured directory, as the client named it.
+    path: String
+    total: u64
+    rows: Vec<json::Value>
+}
+
+/// Measures one directory's children, reporting each as it finishes.
+fn measure(fullpath: &str, audience: Audience, emitter: Option<&Emitter>, dirpath: &str) -> Usage {
+    let mut usage = Usage {
+        path: dirpath.to_string(),
+        total: 0,
+        rows: Vec::new(),
+    }
+    let Ok(listing) = fs::read_dir(fullpath) else {
+        return usage
+    }
+    for child in listing {
+        let name = String::from_utf8_lossy(&child.name)
+        let childpath = resolve::join(fullpath, &name)
+        let Ok(metadata) = fs::lstat(&childpath) else {
+            continue
+        }
+        let is_dir = metadata.is_dir()
+        if folderpolicy::excluded(&childpath, is_dir, audience) {
+            continue
+        }
+        let mut entryflags = 0
+        let size = if is_dir {
+            entryflags |= IS_DIR
+            if let Some(found) = emitter {
+                found.info(&format("Measuring {name}…"))
+            }
+            directory_size(&childpath, audience)
+        } else {
+            entryflags |= IS_FILE
+            metadata.len()
+        }
+        if metadata.is_symlink() {
+            entryflags |= IS_SYMLINK
+        }
+        usage.total = usage.total.saturating_add(size)
+        let row = usage_row(&name, size, entryflags)
+        usage.rows.push(row.clone())
+        // Directories are the slow ones, so each is shipped as it lands; files
+        // are free and batch behind the next one.
+        if is_dir {
+            if let Some(found) = emitter {
+                found.results(&[row])
+            }
+        }
+    }
+    sort_by_size(&mut usage.rows)
+    usage
+}
+
+/// Largest first, which is the whole point of the view.
+fn sort_by_size(rows: &mut Vec<json::Value>) {
+    rows.sort_by(
+        fn(left, right) {
+            let left_size = match left.get("size") {
+                Some(value) => value.as_u64().unwrap_or(0)
+                None => 0
+            }
+            let right_size = match right.get("size") {
+                Some(value) => value.as_u64().unwrap_or(0)
+                None => 0
+            }
+            right_size.cmp(&left_size)
+        },
+    )
+}
+
+/// `POST /_fileapi/diskusage`.
+pub fn diskusage(context: &Context, request: &mut Request) -> Response {
+    let body = request.read_json_default()?
+    let parsed = parse_request(&body).or_code("invalid-request")?
+    if !page::may_read(context, request) {
+        return Response::error(
+            "permission-denied",
+            "Listing files requires login. Please log in first.",
+        )
+    }
+    let Ok(dirpath) = percent::decode(&parsed.path) else {
+        return Response::error("unspecified", "Invalid path encoding for path")
+    }
+    let serverroot = page::served_root(context, request)
+    let siteflags = context.config().flags
+    let audience = Audience::Served
+    let Some(fullpath) = resolve::read_with_flags(&serverroot, &dirpath, siteflags, audience) else {
+        return Response::error("unspecified", &format("Could not find {}", parsed.path))
+    }
+    if parsed.stream == 0 {
+        let usage = measure(&fullpath, audience, None, &dirpath)
+        return Response::json(200, &usage.to_json_listing())
+    }
+    let root = serverroot
+    streaming_response(
+        context,
+        Box::new(
+            move fn(emitter: Emitter) {
+                emitter.info("Calculating disk usage…")
+                let usage = measure(&fullpath, audience, Some(&emitter), &dirpath)
+                emitter.summary(&usage.to_json_summary())
+                emitter.done(0)
+                let _ = root
+            },
+        ),
+    )
+}
+
+// ---------------------------------------------------------------------------
+/// One trashed entry, as the trash view reads it.
+#[derive(Serialize)]
+struct TrashRow {
+    original_name: String
+    original_path: String
+    deleted_name: String
+    current_path: String
+    is_directory: bool
+    size: u64
+    deleted_at: i64
+    deleted_by: String
+    exact: bool
+}
+
+/// The directory part of a client path, or `/`.
+fn parent_of(path: &str) -> String {
+    match path.rfind('/') {
+        Some(0) => "/"
+        Some(at) => String::from(&path[..at])
+        None => "/"
+    }
+}
+
+/// The last component of a client path.
+fn name_of(path: &str) -> String {
+    match path.rfind('/') {
+        Some(at) => String::from(&path[at + 1..])
+        None => path.to_string()
+    }
+}
+
+/// One trash row, or `None` when the entry is not under this caller's root.
+///
+/// The manifest is keyed on the path relative to the *global* root, because a
+/// deletion performed by one account is still a deletion when a scoped account
+/// looks at its own subtree.
+fn describe_trash(
+    path: &str,
+    is_dir: bool,
+    size: u64,
+    deleted_at: i64,
+    serverroot: &str,
+    globalroot: &str,
+    audience: Audience,
+) -> Option<TrashRow> {
+    let current_path = resolve::display_path(serverroot, path)
+    if !current_path.starts_with("/") {
+        return None
+    }
+    let deleted_name = name_of(&current_path)
+    let mut original_name = match naming::preferred_restore_name(path) {
+        Some(found) => naming::file_name_of(&found)
+        None => names::undeleted_path(path).unwrap_or(deleted_name.clone())
+    }
+    let mut original_path = parent_of(&current_path)
+    let mut deleted_by = String::new()
+    let mut exact = false
+    if let Some(record) = trash::lookup(path, globalroot) {
+        exact = true
+        deleted_by = record.actor.clone()
+        // The record knows the name the entry actually had, which beats a
+        // guess at whether a ` (2)` was ours or the user's — but only when
+        // it lands inside this caller's root.
+        let absolute = format("{globalroot}/{}", record.original)
+        let shown = resolve::display_path(serverroot, &absolute)
+        if shown.starts_with("/") {
+            original_name = name_of(&shown)
+            original_path = parent_of(&shown)
+        }
+    }
+    let _ = audience
+    Some(
+        TrashRow {
+            original_name,
+            original_path,
+            deleted_name,
+            current_path,
+            is_directory: is_dir,
+            size,
+            deleted_at,
+            deleted_by,
+            exact,
+        },
+    )
+}
+
+/// What one `listtrash` run produced.
+#[derive(Serialize)]
+#[json(view(listing(rows = "entries", truncated, totalbytes)), view(summary(truncated, rows = "sorted", totalbytes)))]
+struct TrashList {
+    rows: Vec<TrashRow>
+    totalbytes: u64
+    truncated: bool
+}
+
+/// Walks for `.deleted` names under `fullpath`.
+fn collect_trash(
+    fullpath: &str,
+    serverroot: &str,
+    globalroot: &str,
+    audience: Audience,
+    emitter: Option<&Emitter>,
+) -> TrashList {
+    let mut list = TrashList {
+        rows: Vec::new(),
+        totalbytes: 0,
+        truncated: false,
+    }
+    // Dot names are visited (a `.deleted` entry can live under one) and
+    // `.deleted` names are not pruned — finding them is the point.
+    let mut options = walk::WalkOptions::new(true, audience)
+    options.prune_soft_deleted = false
+    options.max_entries = TRASH_MAX_ENTRIES
+    options.max_seconds = TRASH_MAX_SECONDS
+    let mut walker = walk::Walker::new(fullpath, options)
+    loop {
+        let Some(entry) = walker.next() else {
+            break
+        }
+        if !names::is_soft_deleted(&entry.name) {
+            continue
+        }
+        // A trashed directory is listed, restored and purged as ONE unit, so
+        // the walk must not descend into it: an entry inside it is not a
+        // second row, and its bytes would be counted twice.
+        if entry.is_dir {
+            walker.skip_current()
+        }
+        let size = if entry.is_dir {
+            directory_size(&entry.path, audience)
+        } else {
+            entry.size
+        }
+        let deleted_at = match entry.is_dir {
+            // A directory's own mtime does not move when its name does, so the
+            // manifest's record is the only exact answer; without one this is
+            // the entry's mtime.
+            true => entry.modified
+            false => entry.modified
+        }
+        let Some(row) = describe_trash(
+            &entry.path,
+            entry.is_dir,
+            size,
+            deleted_at,
+            serverroot,
+            globalroot,
+            audience,
+        ) else {
+            continue
+        }
+        list.totalbytes = list.totalbytes.saturating_add(size)
+        if let Some(found) = emitter {
+            found.results(&[row.to_json()])
+        }
+        list.rows.push(row)
+    }
+    list.truncated = walker.truncated()
+    list.rows.sort_by(fn(left, right) { right.deleted_at.cmp(&left.deleted_at) })
+    list
+}
+
+/// `POST /_fileapi/listtrash`.
+pub fn listtrash(context: &Context, request: &mut Request) -> Response {
+    let body = request.read_json_default()?
+    let parsed = parse_request(&body).or_code("invalid-request")?
+    if !page::may_read(context, request) {
+        return Response::error(
+            "permission-denied",
+            "Trash listing requires login. Please log in first.",
+        )
+    }
+    if (context.config().flags & flags::DISABLE_DELETE) != 0 {
+        return Response::error(
+            "feature-disabled",
+            "Trash listing is disabled by server configuration.",
+        )
+    }
+    let Ok(dirpath) = percent::decode(&parsed.path) else {
+        return Response::error("unspecified", "Invalid path encoding for path")
+    }
+    let serverroot = page::served_root(context, request)
+    let globalroot = context.serverroot()
+    let siteflags = context.config().flags
+    let audience = Audience::Served
+    let Some(fullpath) = resolve::read_with_flags(&serverroot, &dirpath, siteflags, audience) else {
+        return Response::error("unspecified", &format("Could not find {}", parsed.path))
+    }
+    let _ = time::now_unix()
+    if parsed.stream == 0 {
+        let list = collect_trash(&fullpath, &serverroot, &globalroot, audience, None)
+        return Response::json(200, &list.to_json_listing())
+    }
+    streaming_response(
+        context,
+        Box::new(
+            move fn(emitter: Emitter) {
+                emitter.info("Scanning for deleted files…")
+                let list = collect_trash(
+                    &fullpath,
+                    &serverroot,
+                    &globalroot,
+                    audience,
+                    Some(&emitter),
+                )
+                emitter.summary(&list.to_json_summary())
+                emitter.done(0)
+            },
+        ),
+    )
+}

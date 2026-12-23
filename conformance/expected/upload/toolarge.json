@@ -1,0 +1,7 @@
+[
+  {"status": 200},
+  {"json": {"code": "too-large", "errors": ["Upload rejected: Content-Length 31 exceeds limit of 10 bytes"]}, "status": 413},
+  {"exists": false},
+  {"listing": [".hidden", "a.txt", "b", "doc.pdf", "page.html", "secret", "trash.txt.deleted", "upload.shiba-part", "z10.txt", "z9.txt", "Ünïcode name.txt"]},
+  {"json": {"code": "too-large", "errors": ["Upload rejected: Content-Length 20 exceeds limit of 10 bytes"]}, "status": 413}
+]

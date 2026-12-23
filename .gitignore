@@ -1,0 +1,13 @@
+/target
+/conformance/.work/
+__pycache__/
+/dist
+/node_modules
+# Local server state, secrets and caches.
+/shibafileserver*.cfg
+/shibafileserver*.cfg
+/shibafileserver.crt
+/shibafileserver.key
+/shibafileserver.log
+/shibafileserver.log
+/thumbnails/

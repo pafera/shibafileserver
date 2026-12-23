@@ -1,0 +1,527 @@
+//! `/_fileapi/rsync`: hand a path to the `rsync` binary, aimed at a peer.
+//!
+//! No shell is involved: rsync is spawned with an argv, and the destination is
+//! a single `user@host:path` argument. `-s` (`--protect-args`) is always passed
+//! so the remote side receives the path as protocol data rather than as shell
+//! text, and a folder name that holds a shell metacharacter is refused outright
+//! rather than trusted to that flag — `openrsync` and rsync below 3.2.4 do not
+//! escape reliably even with it.
+use std::json
+use std::process::Command
+
+use pkg::httpcore::ndjson::Emitter
+use pkg::peers::client
+use pkg::peers::discovery
+use pkg::util::percent
+
+/// Patterns excluded when a call is flagged `sourceonly=1`: build outputs and
+/// package caches, never source. Lockfiles are deliberately left in.
+pub const SOURCE_ONLY_EXCLUDES: [&'static str; 89] = [
+    "target",
+    "dist",
+    "build",
+    "out",
+    "release",
+    "bin",
+    "obj",
+    ".build",
+    ".buildlog",
+    "node_modules",
+    ".pnp",
+    ".pnp.js",
+    ".yarn",
+    ".npm",
+    ".next",
+    ".nuxt",
+    ".swc",
+    ".turbo",
+    ".angular",
+    ".astro",
+    ".docusaurus",
+    ".parcel-cache",
+    ".vite",
+    ".cache",
+    ".eslintcache",
+    ".stylelintcache",
+    "*.tsbuildinfo",
+    "npm-debug.log*",
+    "yarn-debug.log*",
+    "yarn-error.log*",
+    "pnpm-debug.log*",
+    "__pycache__",
+    "*.pyc",
+    "*.pyo",
+    "*.pyd",
+    ".venv",
+    "venv",
+    "*.egg-info",
+    ".eggs",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".nox",
+    ".coverage",
+    "htmlcov",
+    "*.dll",
+    "*.exe",
+    "*.pdb",
+    "BenchmarkDotNet.Artifacts",
+    ".vs",
+    ".gradle",
+    "*.class",
+    ".dart_tool",
+    ".pub-cache",
+    ".pub",
+    ".flutter-plugins-dependencies",
+    "coverage",
+    "test-results",
+    "playwright-report",
+    "blob-report",
+    ".playwright-mcp",
+    ".nyc_output",
+    ".terraform",
+    "*.tfstate",
+    "*.tfstate.backup",
+    ".serverless",
+    ".idea",
+    "*.iml",
+    ".history",
+    ".sonarlint",
+    ".swiftpm",
+    ".DS_Store",
+    "Thumbs.db",
+    "ehthumbs.db",
+    "desktop.ini",
+    "*.swp",
+    "*.swo",
+    "*~",
+    "*.orig",
+    "*.bak",
+    "*.tmp",
+    "*.log",
+    "tmp",
+    ".tmp",
+    ".worktrees",
+    ".env.local",
+    ".env.*.local",
+    "/*.cfg",
+]
+
+/// The peer's rsync details, as its own `/_fileapi/version` reports them.
+pub struct Server {
+    pub ip: String
+    pub port: u16
+    pub scheme: String
+    pub hostname: String
+    pub rsyncport: i64
+    pub rsyncuser: String
+    pub serverroot: String
+}
+
+/// Rejects peer-supplied values that would become rsync option injection.
+///
+/// A malicious LAN peer controls the content of these strings, and a value
+/// with a leading `-` becomes an option.
+pub fn peer_fields_error(rsyncuser: &str, serverroot: &str, rsyncport: i64) -> Option<String> {
+    let mut user_ok = !rsyncuser.is_empty()
+    let mut first_ok = false
+    let mut index = 0
+    for character in rsyncuser.chars() {
+        let allowed = character.is_ascii_alphanumeric() || character == '.' || character == '_' ||
+            character == '-'
+        if !allowed {
+            user_ok = false
+        }
+        if index == 0 {
+            first_ok = character.is_ascii_alphanumeric()
+        }
+        index += 1
+    }
+    if !user_ok || !first_ok {
+        return Some(
+            format(
+                "Refusing rsync: peer-supplied rsync user \"{rsyncuser}\" contains invalid characters",
+            ),
+        )
+    }
+    if serverroot.starts_with('-') {
+        return Some(
+            "Refusing rsync: peer-supplied serverroot contains a leading dash or control characters",
+        )
+    }
+    if has_control(serverroot) {
+        return Some(
+            "Refusing rsync: peer-supplied serverroot contains a leading dash or control characters",
+        )
+    }
+    if rsyncport < 1 || rsyncport > 65535 {
+        return Some(
+            format("Refusing rsync: peer-supplied rsync port {rsyncport} is out of range 1..=65535"),
+        )
+    }
+    None
+}
+
+fn has_control(text: &str) -> bool {
+    for character in text.chars() {
+        if (character as u32) < 0x20 || character as u32 == 0x7F {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `text` holds a character that is not safe to send to a remote shell.
+pub fn contains_shell_metacharacter(text: &str) -> bool {
+    for character in text.chars() {
+        let risky = match character {
+            ';' => true
+            '&' => true
+            '|' => true
+            '$' => true
+            '`' => true
+            '(' => true
+            ')' => true
+            '<' => true
+            '>' => true
+            '"' => true
+            '\'' => true
+            '\n' => true
+            '\r' => true
+            '\\' => true
+            '*' => true
+            '?' => true
+            '~' => true
+            '{' => true
+            '}' => true
+            '[' => true
+            ']' => true
+            '!' => true
+            _ => (character as u32) < 0x20
+        }
+        if risky {
+            return true
+        }
+    }
+    false
+}
+
+/// `<user>@<ip>:<serverroot><todir>`, with one trailing slash on the root
+/// dropped.
+pub fn dest_target(user: &str, ip: &str, serverroot: &str, todir: &str) -> String {
+    let mut root = serverroot.to_string()
+    if root.ends_with('/') {
+        root = String::from(&root[..root.len() - 1])
+    }
+    format("{user}@{ip}:{root}{todir}")
+}
+
+/// The argv one rsync run is given, in PaferaFileServer's order.
+pub fn build_command(
+    source: &str,
+    todir: &str,
+    deletefiles: i64,
+    sourceonly: i64,
+    disablesshkeycheck: bool,
+    server: &Server,
+) -> Command {
+    let mut command = Command::new("rsync")
+    command.arg("-s")
+    if deletefiles != 0 {
+        command.arg("--delete")
+    }
+    if sourceonly != 0 {
+        for pattern in SOURCE_ONLY_EXCLUDES {
+            command.arg(&format("--exclude={pattern}"))
+        }
+    }
+    let clause = if disablesshkeycheck {
+        "-o StrictHostKeyChecking=no"
+    } else {
+        ""
+    }
+    command.arg("-ruvaP")
+    command.arg("--rsh")
+    // The trailing space is PaferaFileServer's: the clause is interpolated even
+    // when it is empty, and a peer's ssh accepts it either way.
+    command.arg(&format("ssh -p {} {clause}", server.rsyncport))
+    command.arg(source)
+    command.arg(&dest_target(&server.rsyncuser, &server.ip, &server.serverroot, todir))
+    command
+}
+
+/// `toport` as PaferaFileServer's probe URL takes it: ASCII digits, 1..=65535.
+/// Anything else fails that probe, so it answers "Could not reach".
+pub fn direct_port(toport: &str) -> Option<u16> {
+    if toport.is_empty() || !toport.bytes().all(fn(byte) { byte.is_ascii_digit() }) {
+        return None
+    }
+    match toport.parse::<u16>() {
+        Ok(0) => None
+        Ok(port) => Some(port)
+        Err(_) => None
+    }
+}
+
+/// The peer this request names, probed once for the whole list.
+///
+/// A client that supplies `toip` gets a direct probe, which is what makes a
+/// "recent server" that is not in the current LAN sweep work at all; an older
+/// client that only names a host is looked up in the sweep's cache.
+pub fn resolve_target(
+    emitter: &Emitter,
+    tohost: &str,
+    toip: &str,
+    toport: &str,
+    password: &str,
+) -> Option<Server> {
+    if !toip.is_empty() && !toport.is_empty() {
+        if !client::is_safe_peer_ip_text(toip) {
+            emitter.err(
+                &format("Refusing to contact {toip}: only RFC 1918 LAN addresses are allowed"),
+            )
+            emitter.done(-1)
+            return None
+        }
+        let Some(port) = direct_port(toport) else {
+            emitter.err(&format("Could not reach server {tohost} at {toip}:{toport}"))
+            emitter.done(-1)
+            return None
+        }
+        let Ok(answer) = client::probe_version(toip, port, password) else {
+            emitter.err(&format("Could not reach server {tohost} at {toip}:{toport}"))
+            emitter.done(-1)
+            return None
+        }
+        if answer.servicename != discovery::SERVICE_NAME {
+            emitter.err(&format("Could not reach server {tohost} at {toip}:{toport}"))
+            emitter.done(-1)
+            return None
+        }
+        let hostname = if answer.hostname.is_empty() {
+            tohost.to_string()
+        } else {
+            answer.hostname.clone()
+        }
+        let rsyncport = if answer.rsyncport == 0 {
+            22
+        } else {
+            answer.rsyncport
+        }
+        return Some(
+            Server {
+                ip: toip.to_string(),
+                port,
+                scheme: answer.scheme.clone(),
+                hostname,
+                rsyncport,
+                rsyncuser: answer.rsyncuser.clone(),
+                serverroot: answer.serverroot.clone(),
+            },
+        )
+    }
+    let Some(peer) = discovery::by_hostname(tohost) else {
+        emitter.err(&format("Could not find server {tohost}"))
+        emitter.done(-1)
+        return None
+    }
+    if !client::is_safe_peer_ip_text(&peer.ip) {
+        emitter.err(
+            &format(
+                "Refusing to contact cached peer {tohost} ({}): only RFC 1918 LAN addresses are allowed",
+                peer.ip,
+            ),
+        )
+        emitter.done(-1)
+        return None
+    }
+    Some(
+        Server {
+            ip: peer.ip.clone(),
+            port: peer.port,
+            scheme: peer.scheme.clone(),
+            hostname: peer.hostname.clone(),
+            rsyncport: if peer.rsyncport == 0 {
+                22
+            } else {
+                peer.rsyncport
+            },
+            rsyncuser: peer.rsyncuser.clone(),
+            serverroot: peer.serverroot.clone(),
+        },
+    )
+}
+
+/// Creates the destination folder on the peer, which rsync will not do itself.
+pub fn create_remote_folder(
+    emitter: &Emitter,
+    server: &Server,
+    password: &str,
+    todir: &str,
+) -> bool {
+    emitter.info(&format("📁 Creating remote folder {todir}…"))
+    if server.port == 0 {
+        emitter.err(&format("{} is not a port", server.port))
+        emitter.done(-1)
+        return false
+    }
+    let body = json!({"foldername": todir, "password": password})
+    let payload = json::to_string(&body)
+    let mut incoming = match client::request(
+        &server.ip,
+        server.port,
+        server.scheme == "https",
+        "POST",
+        "/_fileapi/newfolder",
+        password,
+        payload.as_bytes(),
+        client::SMALL_REPLY_MAX_BYTES as u64,
+        client::READ_TIMEOUT,
+    ) {
+        Ok(found) => found
+        Err(why) => {
+            emitter.err(&format("Problem creating request: {why}"))
+            emitter.done(-1)
+            return false
+        }
+    }
+    let text = incoming.read_text(client::SMALL_REPLY_MAX_BYTES).unwrap_or_default()
+    let value = json::parse(&text).unwrap_or(json::Value::Null)
+    let mut errors: Vec<String> = Vec::new()
+    if let Some(object) = value.as_object() {
+        if let Some(field) = object.get("errors") {
+            if let Some(rows) = field.as_array() {
+                for row in rows {
+                    if let Some(message) = row.as_str() {
+                        errors.push(message.to_string())
+                    }
+                }
+            }
+        }
+    }
+    if errors.len() == 0 {
+        return true
+    }
+    let mut joined = String::new()
+    for message in &errors {
+        if !joined.is_empty() {
+            joined.push('\n')
+        }
+        joined.push_str(message)
+    }
+    emitter.err(&format("Could not create {todir}: {joined}"))
+    emitter.done(-1)
+    false
+}
+
+/// The directory part of a request path, or `/`.
+pub fn todir_of(decoded: &str) -> String {
+    let Some(at) = decoded.rfind('/') else {
+        return "/"
+    }
+    if at == 0 {
+        return "/"
+    }
+    String::from(&decoded[..at])
+}
+
+/// Percent-decodes a request path and re-anchors its leading slash.
+pub fn decode_path(frompath: &str) -> Option<String> {
+    let mut raw = frompath
+    if raw.starts_with('/') {
+        raw = &raw[1..]
+    }
+    match percent::decode(raw) {
+        Ok(found) => Some(format("/{found}"))
+        Err(_) => None
+    }
+}
+
+#[test]
+fn a_peer_field_that_could_be_an_option_is_refused() {
+    assert(
+        peer_fields_error("pfs", "/srv/root", 22).is_none(),
+        "assertion failed: peer_fields_error(\\\"pfs\\\", \\\"/srv/root\\\", 22).is_none()",
+    )
+    assert(
+        peer_fields_error("a.b_c-d", "/srv/root", 22).is_none(),
+        "assertion failed: peer_fields_error(\\\"a.b_c-d\\\", \\\"/srv/root\\\", 22).is_none()",
+    )
+    assert(
+        peer_fields_error("", "/srv/root", 22).is_some(),
+        "assertion failed: peer_fields_error(\\\"\\\", \\\"/srv/root\\\", 22).is_some()",
+    )
+    assert(
+        peer_fields_error("-rf", "/srv/root", 22).is_some(),
+        "assertion failed: peer_fields_error(\\\"-rf\\\", \\\"/srv/root\\\", 22).is_some()",
+    )
+    assert(
+        peer_fields_error("a b", "/srv/root", 22).is_some(),
+        "assertion failed: peer_fields_error(\\\"a b\\\", \\\"/srv/root\\\", 22).is_some()",
+    )
+    assert(
+        peer_fields_error("pfs", "-/srv", 22).is_some(),
+        "assertion failed: peer_fields_error(\\\"pfs\\\", \\\"-/srv\\\", 22).is_some()",
+    )
+    assert(
+        peer_fields_error("pfs", "/srv/\nroot", 22).is_some(),
+        "assertion failed: peer_fields_error(\\\"pfs\\\", \\\"/srv/\\\\nroot\\\", 22).is_some()",
+    )
+    assert(
+        peer_fields_error("pfs", "/srv/root", 0).is_some(),
+        "assertion failed: peer_fields_error(\\\"pfs\\\", \\\"/srv/root\\\", 0).is_some()",
+    )
+    assert(
+        peer_fields_error("pfs", "/srv/root", 65536).is_some(),
+        "assertion failed: peer_fields_error(\\\"pfs\\\", \\\"/srv/root\\\", 65536).is_some()",
+    )
+}
+
+#[test]
+fn a_destination_with_a_shell_character_is_refused() {
+    assert(
+        !contains_shell_metacharacter("/a b/c-d_e"),
+        "assertion failed: !contains_shell_metacharacter(\\\"/a b/c-d_e\\\")",
+    )
+    assert(
+        contains_shell_metacharacter("/a;b"),
+        "assertion failed: contains_shell_metacharacter(\\\"/a;b\\\")",
+    )
+    assert(
+        contains_shell_metacharacter("/a$b"),
+        "assertion failed: contains_shell_metacharacter(\\\"/a$b\\\")",
+    )
+    assert(
+        contains_shell_metacharacter("/a\nb"),
+        "assertion failed: contains_shell_metacharacter(\\\"/a\\\\nb\\\")",
+    )
+}
+
+#[test]
+fn the_destination_drops_one_trailing_slash_from_the_root() {
+    assert_eq(
+        dest_target("pfs", "10.0.0.2", "/srv/root/", "/inbox").as_str(),
+        "pfs@10.0.0.2:/srv/root/inbox",
+    )
+    assert_eq(dest_target("pfs", "10.0.0.2", "/srv/root", "/").as_str(), "pfs@10.0.0.2:/srv/root/")
+}
+
+#[test]
+fn the_todir_is_the_parent_of_the_request_path() {
+    assert_eq(todir_of("/a/b/c.txt").as_str(), "/a/b")
+    assert_eq(todir_of("/a.txt").as_str(), "/")
+    assert_eq(todir_of("").as_str(), "/")
+}
+
+#[test]
+fn a_direct_port_out_of_range_is_refused() {
+    assert(direct_port("65536").is_none(), "65536")
+    assert(direct_port("-1").is_none(), "-1")
+    assert(direct_port("0").is_none(), "0")
+    assert(direct_port("").is_none(), "empty")
+    assert(direct_port(" 80").is_none(), "space")
+    assert(direct_port("+80").is_none(), "plus")
+    assert(direct_port("65535") == Some(65535), "65535")
+    assert(direct_port("8080") == Some(8080), "8080")
+}

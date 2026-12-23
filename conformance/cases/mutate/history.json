@@ -1,0 +1,103 @@
+{
+  "fixture": "listing",
+  "config": {"writepassword": "w"},
+  "normalize": [
+    ["\"id\":\"[^\"]*\"", "\"id\":\"ID\""],
+    ["\"timestamp\":[0-9]+", "\"timestamp\":N"],
+    ["\"when\":[0-9]+", "\"when\":N"]
+  ],
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/undolog",
+      "json": {},
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/delete",
+      "json": {"files": ["/a.txt"]},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/undolog",
+      "json": {},
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/undo",
+      "json": {"id": "no-such-id"},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/auditlog",
+      "json": {},
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/auditlog",
+      "json": {"limit": 1},
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/move",
+      "json": {"todir": "/b", "files": ["/z9.txt"]},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/auditlog",
+      "json": {"limit": 1},
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/rename",
+      "json": {"filemap": {"/z10.txt": "/ten.txt"}},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/auditlog",
+      "json": {"limit": 1},
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/duplicate",
+      "json": {"files": ["/ten.txt"]},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/auditlog",
+      "json": {"limit": 1},
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/undolog",
+      "json": {},
+      "compare": ["status"],
+      "capture": {"name": "id", "pattern": "\"id\":\"([^\"]+)\""}
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/undo",
+      "json": {"id": "{{id}}"},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/auditlog",
+      "json": {"limit": 1},
+      "compare": ["status", "json"]
+    }
+  ]
+}

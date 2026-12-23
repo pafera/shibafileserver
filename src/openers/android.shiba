@@ -1,0 +1,41 @@
+//! The Termux "Open with" backend.
+//!
+//! Android has no application list this process can read — the intent picker
+//! belongs to the OS — so discovery answers nothing and launching hands the
+//! files to `termux-open`, which raises that picker. That is not a gap: it is
+//! the only correct behaviour, because the server cannot know what is
+//! installed.
+use pkg::openers
+use pkg::openers::AppEntry
+
+/// No application list: the intent picker is the OS's.
+pub fn matched_apps_impl(_file: &str) -> Vec<AppEntry> {
+    Vec::new()
+}
+
+/// No application list, for the same reason.
+pub fn all_apps_impl() -> Vec<AppEntry> {
+    Vec::new()
+}
+
+/// No icon to resolve: nothing was listed to need one.
+pub fn resolve_icon_impl(_iconref: &str) -> Option<String> {
+    None
+}
+
+/// `termux-open <files>` — the platform's default handler, and its only one.
+pub fn launch_default(files: &[String]) -> Result<(), String> {
+    openers::spawn_silent("termux-open", files)
+}
+
+/// There is no app to name, so every launch is the default one.
+pub fn launch_app_impl(_id: &str, files: &[String]) -> Result<(), String> {
+    openers::spawn_silent("termux-open", files)
+}
+
+#[test]
+fn discovery_answers_nothing_because_the_os_owns_the_picker() {
+    assert(matched_apps_impl("/a.txt").is_empty(), "no matched list")
+    assert(all_apps_impl().is_empty(), "and no full list")
+    assert(resolve_icon_impl("anything").is_none(), "so nothing to resolve")
+}

@@ -1,0 +1,7 @@
+[
+  {"status": 200},
+  {"json_sorted": {"groups": [{"files": ["/one.txt", "/sub/four-copy.txt", "/sub/four.txt", "/two.txt"], "hash": "cfc4c95ef4efd4960ac7db2b0844f7cc2466b8193eeac4c6d733a1b3458137dd", "size": 1440}], "mincandidatebytes": 1024, "reclaimable": 4320, "truncated": false}, "status": 200},
+  {"json_sorted": {"files": [{"hash": "742ad6fcbd27c5fbf1da9895858a285f0a7f55404ffe8881762262b334a842e0", "path": "/three.txt", "size": 1353}, {"hash": "cfc4c95ef4efd4960ac7db2b0844f7cc2466b8193eeac4c6d733a1b3458137dd", "path": "/one.txt", "size": 1440}, {"hash": "cfc4c95ef4efd4960ac7db2b0844f7cc2466b8193eeac4c6d733a1b3458137dd", "path": "/sub/four-copy.txt", "size": 1440}, {"hash": "cfc4c95ef4efd4960ac7db2b0844f7cc2466b8193eeac4c6d733a1b3458137dd", "path": "/sub/four.txt", "size": 1440}, {"hash": "cfc4c95ef4efd4960ac7db2b0844f7cc2466b8193eeac4c6d733a1b3458137dd", "path": "/two.txt", "size": 1440}], "mincandidatebytes": 1024, "truncated": false}, "status": 200},
+  {"json": {"code": "invalid-request", "errors": ["Unknown duplicates mode"]}, "status": 400},
+  {"json": {"code": "invalid-request", "errors": ["Duplicate scanning needs a folder"]}, "status": 400}
+]

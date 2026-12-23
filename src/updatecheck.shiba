@@ -1,0 +1,273 @@
+//! The release check, and the `update` block `/_fileapi/health` reports.
+//!
+//! At most one check per 24 hours, and the answer is cached: health never
+//! blocks on the network, and a failure is `unknown` with a reason rather than
+//! an error.
+use std::json
+use std::sync::Arc
+use std::sync::Mutex
+use std::thread
+
+use pkg::httpcore::app::Context
+use pkg::httpcore::client
+use pkg::sys::time
+
+/// Where the release list lives unless `updatecheckurl` says otherwise.
+pub const DEFAULT_URL: &str = "https://api.github.com/repos/pafera/shibafileserver/releases/latest"
+
+/// One check per day.
+pub const INTERVAL_SECS: i64 = 86400
+
+/// How often the worker wakes, so an edit to `updatecheck` needs no restart.
+const WAKE_SECS: u64 = 3600
+
+/// The first wake, after startup has settled.
+const FIRST_WAKE_SECS: u64 = 60
+
+/// The largest answer kept.
+const MAX_BODY_BYTES: u64 = 1048576
+
+/// One check's outcome.
+pub struct Status {
+    pub status: String
+    pub latest: String
+    pub url: String
+    pub reason: String
+    pub checked: i64
+}
+
+/// The cached outcome, empty before the first check.
+static CACHE: Mutex<Vec<Status>> = Mutex::new(Vec::new())
+
+/// Starts the check thread.
+pub fn start(context: Arc<Context>) {
+    let _ = thread::spawn(
+        move fn() -> () {
+            thread::sleep(std::time::Duration::new(FIRST_WAKE_SECS, 0))
+            loop {
+                let now = time::now_unix()
+                let last = {
+                    let guard = CACHE.lock()
+                    match guard.first() {
+                        Some(found) => found.checked
+                        None => 0
+                    }
+                }
+                if now - last >= INTERVAL_SECS {
+                    check(context.get())
+                }
+                thread::sleep(std::time::Duration::new(WAKE_SECS, 0))
+            }
+        },
+    )
+}
+
+/// Runs one check and caches its outcome.
+pub fn check(context: &Context) {
+    let config = context.config()
+    let mut url = config.text("updatecheckurl", "")
+    if url.is_empty() {
+        url = DEFAULT_URL.to_string()
+    }
+    let status = fetch(&url)
+    let mut guard = CACHE.lock()
+    let slot = &mut *guard
+    slot.clear()
+    slot.push(status)
+}
+
+/// One attempt, always answering a `Status`.
+fn fetch(url: &str) -> Status {
+    let now = time::now_unix()
+    let target = match client::parse_url(url) {
+        Ok(found) => found
+        Err(why) => return unknown(why, now)
+    }
+    let transport = if target.scheme == "https" {
+        client::Transport::Verified
+    } else {
+        client::Transport::Plain
+    }
+    let Ok(addrs) = client::resolve(&target.host, target.port) else {
+        return unknown(format("{} could not be resolved", target.host), now)
+    }
+    if addrs.len() == 0 {
+        return unknown(format("{} resolved to no address", target.host), now)
+    }
+    let mut extra: Vec<(String, String)> = Vec::new()
+    extra.push(("Accept", "application/json"))
+    extra.push(("User-Agent", format("shibafileserver/{}", pkg::api::VERSION)))
+    let host = client::host_header(&target)
+    let mut incoming = match client::send_with(
+        &addrs[0],
+        &host,
+        "GET",
+        &target.path,
+        &extra,
+        &[],
+        MAX_BODY_BYTES,
+        std::time::Duration::new(10, 0),
+        std::time::Duration::new(10, 0),
+        &transport,
+    ) {
+        Ok(found) => found
+        Err(why) => return unknown(why, now)
+    }
+    if incoming.head.status < 200 || incoming.head.status >= 300 {
+        return unknown(format("the release list answered {}", incoming.head.status), now)
+    }
+    let text = match incoming.read_text(MAX_BODY_BYTES as usize) {
+        Ok(found) => found
+        Err(why) => return unknown(why, now)
+    }
+    let Ok(value) = json::parse(&text) else {
+        return unknown("the release list was not JSON", now)
+    }
+    let tag = pkg::peers::client::text_of(&value, "tag_name")
+    if tag.is_empty() {
+        return unknown("the release list named no tag", now)
+    }
+    let html = pkg::peers::client::text_of(&value, "html_url")
+    let order = compare_versions(&tag, pkg::api::VERSION)
+    if order > 0 {
+        return Status {
+            status: "available",
+            latest: tag,
+            url: html,
+            reason: String::new(),
+            checked: now,
+        }
+    }
+    Status {
+        status: "current",
+        latest: tag,
+        url: html,
+        reason: String::new(),
+        checked: now,
+    }
+}
+
+fn unknown(reason: String, now: i64) -> Status {
+    Status {
+        status: "unknown",
+        latest: String::new(),
+        url: String::new(),
+        reason,
+        checked: now,
+    }
+}
+
+/// The numeric components of a version, with a leading `v` and any
+/// pre-release suffix set aside.
+fn components(text: &str) -> (Vec<i64>, bool) {
+    let mut trimmed = text.trim()
+    if trimmed.starts_with('v') || trimmed.starts_with('V') {
+        trimmed = &trimmed[1..]
+    }
+    let mut prerelease = false
+    let mut base = trimmed
+    if let Some(at) = trimmed.find('-') {
+        prerelease = true
+        base = &trimmed[..at]
+    }
+    let mut out: Vec<i64> = Vec::new()
+    for part in base.split('.') {
+        if let Ok(found) = part.parse::<i64>() {
+            out.push(found)
+        }
+    }
+    (out, prerelease)
+}
+
+/// `1` when `a` is newer than `b`, `-1` when older, `0` when equal.
+///
+/// A pre-release sorts below its release: `1.0.0-rc1` is older than `1.0.0`.
+pub fn compare_versions(a: &str, b: &str) -> i64 {
+    let (left, left_pre) = components(a)
+    let (right, right_pre) = components(b)
+    let mut index = 0
+    loop {
+        let one = match left.get(index) {
+            Some(found) => *found
+            None => 0
+        }
+        let two = match right.get(index) {
+            Some(found) => *found
+            None => 0
+        }
+        if index >= left.len() && index >= right.len() {
+            break
+        }
+        if one > two {
+            return 1
+        }
+        if one < two {
+            return -1
+        }
+        index += 1
+    }
+    if left_pre && !right_pre {
+        return -1
+    }
+    if !left_pre && right_pre {
+        return 1
+    }
+    0
+}
+
+/// The `update` block `/_fileapi/health` reports.
+pub fn health_json(context: &Context) -> json::Value {
+    let config = context.config()
+    let mut object = json::Object::new()
+    if config.number("updatecheck", 0) <= 0 {
+        object.insert("enabled", false.to_json())
+        return json::Value::object(object)
+    }
+    object.insert("enabled", true.to_json())
+    object.insert("current", json::Value::text(pkg::api::VERSION))
+    let guard = CACHE.lock()
+    let Some(cached) = guard.first() else {
+        object.insert("status", json::Value::text("unknown"))
+        object.insert("reason", json::Value::text("not checked yet"))
+        return json::Value::object(object)
+    }
+    object.insert("status", json::Value::text(&cached.status))
+    if !cached.reason.is_empty() {
+        object.insert("reason", json::Value::text(&cached.reason))
+    }
+    if !cached.latest.is_empty() {
+        object.insert("latest", json::Value::text(&cached.latest))
+    }
+    if !cached.url.is_empty() {
+        object.insert("url", json::Value::text(&cached.url))
+    }
+    if cached.checked > 0 {
+        object.insert("checked", cached.checked.to_json())
+    }
+    json::Value::object(object)
+}
+
+#[test]
+fn a_release_is_newer_than_its_prerelease() {
+    assert_eq(compare_versions("1.0.0", "1.0.0-rc1"), 1)
+    assert_eq(compare_versions("1.0.0-rc1", "1.0.0"), -1)
+    assert_eq(compare_versions("v1.2.3", "1.2.3"), 0)
+    assert_eq(compare_versions("1.10.35", "1.9.9"), 1)
+    assert_eq(compare_versions("1.9.9", "1.10.35"), -1)
+    assert_eq(compare_versions("0.1.0", "0.1.0"), 0)
+    assert_eq(compare_versions("2", "1.99.99"), 1)
+}
+
+#[test]
+fn a_disabled_check_reports_only_that_it_is_off() {
+    let context = Context::bare("", "0.1.0", "Shiba File Server", "/tmp")
+    let value = health_json(&context)
+    let Some(object) = value.as_object() else {
+        panic("the answer is an object")
+    }
+    let Some(field) = object.get("enabled") else {
+        panic("enabled is reported")
+    }
+    assert_eq(field.as_bool(), Some(false))
+    assert(object.get("status").is_none(), "assertion failed: object.get(\\\"status\\\").is_none()")
+}

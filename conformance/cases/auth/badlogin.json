@@ -1,0 +1,8 @@
+{
+  "fixture": "basic",
+  "config": {"writepassword": "w"},
+  "steps": [
+    {"login": "wrong", "compare": ["status", "json"]},
+    {"login": "w", "compare": ["status", "json"]}
+  ]
+}

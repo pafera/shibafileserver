@@ -1,0 +1,20 @@
+[
+  {"json": {"canadmin": false, "canmanage": false, "canread": true, "canshell": false, "canwrite": true}, "status": 200},
+  {"body": "{\"favorites\":[]}", "status": 200},
+  {"body": "{\"favorites\":[\"/b\"]}", "status": 200},
+  {"body": "{\"favorites\":[\"/b\"]}", "status": 200},
+  {"body": "{\"favorites\":[]}", "status": 200},
+  {"body": "{\"code\":\"not-found\",\"errors\":[\"Folder not found\"]}", "status": 404},
+  {"body": "{\"code\":\"invalid-request\",\"errors\":[\"Invalid request: unknown variant `bogus`, expected one of `list`, `add`, `remove`\"]}", "status": 400},
+  {"body": "{\"savedsearches\":[{\"content\":false,\"filters\":{},\"folder\":\"/\",\"id\":\"ID\",\"name\":\"big texts\",\"searchterm\":\"hello\"}]}", "status": 200},
+  {"body": "{\"savedsearches\":[{\"content\":false,\"filters\":{},\"folder\":\"/\",\"id\":\"ID\",\"name\":\"big texts\",\"searchterm\":\"hello\"}]}", "status": 200},
+  {"body": "{\"code\":\"invalid-request\",\"errors\":[\"A name of 1 to 100 characters is required\"]}", "status": 400},
+  {"body": "{\"code\":\"invalid-request\",\"errors\":[\"A saved search needs a term or a filter\"]}", "status": 400},
+  {"body": "{\"savedsearches\":[]}", "status": 200},
+  {"body": "{}", "status": 200},
+  {"body": "{}", "status": 200},
+  {"content": "hello\n", "exists": true},
+  {"content": "hello\n", "exists": true},
+  {"body": "{\"code\":\"unspecified\",\"errors\":[\"/nope.txt was not found\"]}", "status": 400},
+  {"body": "{\"fingerprint\": \"<masked>\", \"scheme\": \"http\", \"url\": \"http://HOST:PORT\"}", "status": 200}
+]

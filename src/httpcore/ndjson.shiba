@@ -1,0 +1,828 @@
+//! NDJSON streaming: one JSON object per line, down a bounded channel.
+//!
+//! A mutation that touches ten thousand files narrates itself while it runs
+//! rather than answering when it is over, so the client can show progress and
+//! can stop. The key names are a contract with clients, and the conformance
+//! cases compare them line by line.
+//!
+//! The producer runs on its own thread and writes into a bounded channel; the
+//! connection thread drains it from [`NdjsonStream`]. Dropping that stream —
+//! which is what a client that went away causes — is what tells the producer
+//! to stop, so a cancelled ten-thousand-file delete does not run to completion
+//! against a dead socket.
+use std::io::Read
+use std::json
+use std::process::{Command, Stdio}
+use std::sync::Arc
+use std::sync::Receiver
+use std::sync::Sender
+use std::sync::atomic::AtomicBool
+use std::sync::atomic::AtomicI64
+use std::sync::broadcast::TryRecvError
+use std::sync::sync_channel
+use std::thread
+use std::thread::Scope
+use std::time::Duration
+
+use pkg::httpcore::app::Context
+use pkg::httpcore::response::BodyStream
+use pkg::httpcore::response::Response
+use pkg::jobs
+use pkg::jobs::JobState
+use pkg::media::tools
+use pkg::util::error::SfsError
+
+/// How many lines may sit unread before the producer blocks.
+///
+/// Deep enough that a fast producer and a slow client rarely meet, shallow
+/// enough that a client which stops reading costs a bounded amount of memory
+/// rather than the whole operation's output.
+const CHANNEL_DEPTH: usize = 128
+
+/// How long a running child is given before its liveness is re-checked, and how
+/// long a reader waits between cancellation polls.
+const CANCEL_SLICE: Duration = Duration::from_millis(200)
+
+/// Writes one NDJSON line per call.
+///
+/// Cheap to borrow and never copied: every method serializes, appends the
+/// newline, and pushes the bytes.
+pub struct Emitter {
+    tx: Option<Sender<Vec<u8>>>
+    /// Set once a send failed or the reader went away.
+    closed: Arc<AtomicBool>
+    /// Set when this emitter narrates a background job rather than a response.
+    job: Option<String>
+    /// The exit code the last `done` line carried.
+    code: Arc<AtomicI64>
+}
+
+impl Emitter {
+    /// Wraps `tx`; `closed` is shared with the reader.
+    pub fn new(tx: Sender<Vec<u8>>, closed: Arc<AtomicBool>) -> Emitter {
+        Emitter {
+            tx: Some(tx),
+            closed,
+            job: None,
+            code: Arc::new(AtomicI64::new(-1)),
+        }
+    }
+    /// An emitter whose lines go to `id`'s job log rather than to a socket.
+    ///
+    /// This is the whole of what a background job changes: the work closure is
+    /// the same one, and it still narrates itself the same way.
+    pub fn for_job(id: &str, closed: Arc<AtomicBool>) -> Emitter {
+        Emitter {
+            tx: None,
+            closed,
+            job: Some(id.to_string()),
+            code: Arc::new(AtomicI64::new(-1)),
+        }
+    }
+    /// The exit code the work finished with, readable after the work returns.
+    pub fn code_handle(&self) -> Arc<AtomicI64> {
+        self.code.clone()
+    }
+    /// True once the work should stop.
+    ///
+    /// The flag is raised by a failed send and by the reader's drop, so this
+    /// answers "has the client gone" without the producer having to try a
+    /// send it knows will fail. For a job-attached emitter the question becomes
+    /// "has this job been cancelled", which is the check every long-running
+    /// handler already makes.
+    pub fn is_closed(&self) -> bool {
+        if self.closed.load() {
+            return true
+        }
+        match &self.job {
+            Some(id) => jobs::is_cancelled(id)
+            None => false
+        }
+    }
+    /// Pushes one already-serialized line.
+    ///
+    /// A send error means the client disconnected, which is not a failure of
+    /// the operation: the line is dropped and the flag records why.
+    fn push(&self, line: &str) {
+        match &self.job {
+            // A job's line is recorded, not written: the response is one reader
+            // among zero or more, and a viewer that left is not a cancel.
+            Some(id) => jobs::append(id, line)
+            None => {
+                let mut payload = line.to_string()
+                payload.push_str("\n")
+                if let Some(tx) = &self.tx {
+                    if let Err(_) = tx.send(payload.as_bytes().to_vec()) {
+                        self.closed.store(true)
+                    }
+                }
+            }
+        }
+    }
+    /// The `j` line: which job a stream belongs to.
+    ///
+    /// Additive: a client that does not know `j` ignores it, exactly as it
+    /// ignores `p` and `k` on an error line.
+    pub fn job(&self, id: &str) {
+        let object = json!({"id": id, "t": "j"})
+        self.push(&json::to_string(&object))
+    }
+    /// One line this module did not build, such as a replayed job log entry.
+    pub fn raw(&self, line: &str) {
+        self.push(line)
+    }
+    /// An informational line (`t: i`): progress, and the success summary.
+    pub fn info(&self, message: &str) {
+        let object = json!({"l": message, "t": "i"})
+        self.push(&json::to_string(&object))
+    }
+    /// A fatal line (`t: x`) with no item attached.
+    pub fn err(&self, message: &str) {
+        let object = json!({"l": message, "t": "x"})
+        self.push(&json::to_string(&object))
+    }
+    /// One item's failure, carrying the path the client named (`p`) and the
+    /// error slug to branch on (`k`).
+    ///
+    /// The slug is what lets the UI map a failure back onto a row and offer
+    /// "retry these three"; the prose is free to be reworded.
+    pub fn item_err(&self, path: &str, kind: &str, message: &str) {
+        let object = json!({"k": kind, "l": message, "p": path, "t": "x"})
+        self.push(&json::to_string(&object))
+    }
+    /// One item's start (`t: f`), with its index in the list the client sent.
+    ///
+    /// The loop used to live in the page, one request per file, so the client
+    /// knew the boundaries for free — and lost every file after the first when
+    /// a navigation happened. The loop is here now, so the boundaries have to
+    /// be on the wire.
+    pub fn file_start(&self, index: usize, path: &str) {
+        let object = json!({"n": index, "p": path, "t": "f"})
+        self.push(&json::to_string(&object))
+    }
+    /// One item's end (`t: f` with a `c`), with its own exit code.
+    ///
+    /// The presence of `c` is what distinguishes this from
+    /// [`Emitter::file_start`], so the two are one line kind rather than two.
+    pub fn file_done(&self, index: usize, path: &str, code: i64) {
+        let object = json!({"c": code, "n": index, "p": path, "t": "f"})
+        self.push(&json::to_string(&object))
+    }
+    /// A batch of result rows (`t: r`) from a progressive read.
+    ///
+    /// Batched rather than one row per line because a search over a large tree
+    /// can match tens of thousands of files, and the framing would cost more
+    /// than the content.
+    pub fn results(&self, rows: &[json::Value]) {
+        let object = json!({"e": rows.to_vec(), "t": "r"})
+        self.push(&json::to_string(&object))
+    }
+    /// The trailing summary of a progressive read (`t: s`).
+    ///
+    /// Separate from `done` because `done` carries only an exit code, and a
+    /// truncated result set is not a failure — it is a complete answer to a
+    /// bounded question, and the client has to be told which it got.
+    pub fn summary(&self, fields: &json::Value) {
+        let object = json!({"t": "s", "v": fields})
+        self.push(&json::to_string(&object))
+    }
+    /// The conflict list (`t: C`): items whose destination already existed.
+    ///
+    /// `op` names the operation they came from, because the resolution request
+    /// has to say which one it is finishing.
+    pub fn conflicts(&self, op: &str, conflicts: &[json::Value]) {
+        let object = json!({"c": conflicts.to_vec(), "op": op, "t": "C"})
+        self.push(&json::to_string(&object))
+    }
+    /// One line of a child process's own output (`t: o` for stdout, `t: e` for
+    /// stderr).
+    ///
+    /// A line of `kind`: a conversion narrates the tool it runs, because a 90 s
+    /// encode with no output looks like a hang.
+    pub fn line(&self, kind: &str, message: &str) {
+        let object = json!({"l": message, "t": kind})
+        self.push(&json::to_string(&object))
+    }
+    /// Runs one external command, streaming its output as `o`/`e` lines, and
+    /// answers its exit code.
+    ///
+    /// A missing program is told apart from a missing file — both are ENOENT,
+    /// and "Failed to spawn process: No such file or directory" sent the user
+    /// looking for the file they had just selected and could plainly see. A
+    /// cancelled stream (or a cancelled job) kills the child's whole process
+    /// group.
+    pub fn run_command(&self, program: &str, command: &mut Command) -> i32 {
+        command.stdin(Stdio::null())
+        command.stdout(Stdio::piped())
+        command.stderr(Stdio::piped())
+        command.process_group(0)
+        let mut child = match command.spawn() {
+            Ok(found) => found
+            Err(why) => {
+                return match why.kind() {
+                    std::io::ErrorKind::NotFound => {
+                        tools::note_missing(program)
+                        self.err(&tools::describe_missing(program))
+                        -1
+                    }
+                    _ => {
+                        self.err(&format("Failed to run {program}: {why}"))
+                        -1
+                    }
+                }
+            }
+        }
+        let mut out_pipe = child.stdout.take()
+        let mut err_pipe = child.stderr.take()
+        let mut code: i32 = -1
+        thread::scope(
+            fn(scope) {
+                scope.spawn(
+                    fn() {
+                        if let Some(mut pipe) = out_pipe.take() {
+                            emit_lines(&mut pipe, self, "o")
+                        }
+                    },
+                )
+                scope.spawn(
+                    fn() {
+                        if let Some(mut pipe) = err_pipe.take() {
+                            emit_lines(&mut pipe, self, "e")
+                        }
+                    },
+                )
+                loop {
+                    match child.wait_timeout(CANCEL_SLICE) {
+                        Ok(Some(found)) => {
+                            code = found.code().unwrap_or(-1)
+                            break
+                        }
+                        Ok(None) => {
+                            if self.is_closed() {
+                                let _group = child.signal_group(9)
+                                let _killed = child.kill()
+                                if let Ok(found) = child.wait() {
+                                    code = found.code().unwrap_or(-1)
+                                }
+                                break
+                            }
+                        }
+                        Err(_) => break
+                    }
+                }
+            },
+        )
+        code
+    }
+    /// [`run_command`] with a deadline.
+    ///
+    /// The whole process group is killed once `timeout` has passed, and the
+    /// second half of the answer says that is why it stopped — a caller has to
+    /// tell a tool that failed from one that was still running when the clock
+    /// ran out, and the exit code alone cannot say which.
+    pub fn run_command_bounded(&self, program: &str, command: &mut Command, timeout: Duration) -> (
+        i32,
+        bool,
+    ) {
+        command.stdin(Stdio::null())
+        command.stdout(Stdio::piped())
+        command.stderr(Stdio::piped())
+        command.process_group(0)
+        let mut child = match command.spawn() {
+            Ok(found) => found
+            Err(why) => {
+                let code = match why.kind() {
+                    std::io::ErrorKind::NotFound => {
+                        tools::note_missing(program)
+                        self.err(&tools::describe_missing(program))
+                        -1
+                    }
+                    _ => {
+                        self.err(&format("Failed to run {program}: {why}"))
+                        -1
+                    }
+                }
+                return (code, false)
+            }
+        }
+        let mut out_pipe = child.stdout.take()
+        let mut err_pipe = child.stderr.take()
+        let mut code: i32 = -1
+        let mut timed_out = false
+        let mut waited = Duration::from_secs(0)
+        thread::scope(
+            fn(scope) {
+                scope.spawn(
+                    fn() {
+                        if let Some(mut pipe) = out_pipe.take() {
+                            emit_lines(&mut pipe, self, "o")
+                        }
+                    },
+                )
+                scope.spawn(
+                    fn() {
+                        if let Some(mut pipe) = err_pipe.take() {
+                            emit_lines(&mut pipe, self, "e")
+                        }
+                    },
+                )
+                loop {
+                    match child.wait_timeout(CANCEL_SLICE) {
+                        Ok(Some(found)) => {
+                            code = found.code().unwrap_or(-1)
+                            break
+                        }
+                        Ok(None) => {
+                            if self.is_closed() {
+                                let _group = child.signal_group(9)
+                                let _killed = child.kill()
+                                if let Ok(found) = child.wait() {
+                                    code = found.code().unwrap_or(-1)
+                                }
+                                break
+                            }
+                            waited += CANCEL_SLICE
+                            if waited >= timeout {
+                                timed_out = true
+                                let _group = child.signal_group(9)
+                                let _killed = child.kill()
+                                if let Ok(found) = child.wait() {
+                                    code = found.code().unwrap_or(-1)
+                                }
+                                break
+                            }
+                        }
+                        Err(_) => break
+                    }
+                }
+            },
+        )
+        (code, timed_out)
+    }
+    /// The completion line (`t: d`) with the batch's exit code.
+    ///
+    /// -2 is "client cancelled", -3 is "conflicts detected — the user must
+    /// resolve them", and -1 is a refusal before any item ran.
+    pub fn done(&self, code: i64) {
+        self.code.store(code)
+        let object = json!({"c": code, "t": "d"})
+        self.push(&json::to_string(&object))
+    }
+}
+
+/// Reads `pipe` line by line and emits each non-empty one as a `kind` line.
+///
+/// A line ends at `\n` or `\r`: a tool that prints progress with a bare
+/// carriage return would otherwise emit one line per completed bar, and a
+/// ffmpeg encode emits hundreds.
+fn emit_lines<R>(pipe: &mut R, emitter: &Emitter, kind: &str) where R: Read {
+    let mut buffer = [0u8; 4096]
+    let mut pending: Vec<u8> = Vec::new()
+    loop {
+        let Ok(got) = pipe.read(&mut buffer) else {
+            return
+        }
+        if got == 0 {
+            break
+        }
+        pending.extend_from_slice(&buffer[..got])
+        loop {
+            let mut cut: Option<usize> = None
+            let mut index = 0
+            while index < pending.len() {
+                if pending[index] == 0x0A || pending[index] == 0x0D {
+                    cut = Some(index)
+                    index = pending.len()
+                } else {
+                    index += 1
+                }
+            }
+            let Some(at) = cut else {
+                break
+            }
+            let segment: Vec<u8> = pending[..at].to_vec()
+            let rest: Vec<u8> = pending[at + 1..].to_vec()
+            pending = rest
+            let text = String::from_utf8_lossy(&segment)
+            if !text.is_empty() {
+                emitter.line(kind, &text)
+                if emitter.is_closed() {
+                    return
+                }
+            }
+        }
+    }
+}
+
+/// The response body half: drains the channel into chunks.
+pub struct NdjsonStream {
+    rx: Receiver<Vec<u8>>
+    closed: Arc<AtomicBool>
+}
+
+impl NdjsonStream {
+    pub fn new(rx: Receiver<Vec<u8>>, closed: Arc<AtomicBool>) -> NdjsonStream {
+        NdjsonStream {
+            rx,
+            closed,
+        }
+    }
+}
+
+impl BodyStream for NdjsonStream {
+    /// Hands over every line already queued, then waits for one more.
+    ///
+    /// Waiting only when the queue is empty keeps a fast producer to one chunk
+    /// per batch of lines instead of one chunk per line, and never blocks on a
+    /// channel that still has something in it.
+    fn next_chunk(&mut self, out: &mut Vec<u8>) -> Result<bool, SfsError> {
+        let mut got_any = false
+        loop {
+            let Ok(line) = self.rx.try_recv() else {
+                if got_any {
+                    return Ok(true)
+                }
+                break
+            }
+            out.extend_from_slice(&line)
+            got_any = true
+        }
+        match self.rx.recv() {
+            Ok(line) => {
+                out.extend_from_slice(&line)
+                Ok(true)
+            }
+            // Every emitter is gone: the operation is over.
+            Err(_) => Ok(false)
+        }
+    }
+}
+
+impl Drop for NdjsonStream {
+    /// Raises the flag the producer polls, so a client that hung up stops the
+    /// work rather than leaving it to run against nobody.
+    fn drop(&mut self) {
+        self.closed.store(true)
+    }
+}
+
+/// A refusal on a streaming route, as a stream.
+///
+/// A route whose success shape is NDJSON cannot answer a malformed body with a
+/// buffered JSON error: the client is already parsing lines, and a `{` body
+/// with no `done` line is a hang for anything waiting on the terminator. The
+/// status is 200 for the same reason — the exchange completed, and the failure
+/// is one line of it.
+pub fn stream_refusal(context: &Context, message: &str) -> Response {
+    let text = message.to_string()
+    streaming_response(
+        context,
+        Box::new(
+            move fn(emitter: Emitter) {
+                emitter.err(&text)
+                emitter.done(-1)
+            },
+        ),
+    )
+}
+
+/// Runs `work` on its own thread and answers with its lines as they arrive.
+///
+/// The thread is detached on purpose: the response body owns the only receiver,
+/// so the producer unblocks — with a send error — the moment the body is
+/// dropped, which is exactly when there is nobody left to tell.
+pub fn streaming_response(context: &Context, work: Box<dyn FnOnce(Emitter) + Send>) -> Response {
+    let (tx, rx) = sync_channel::<Vec<u8>>(CHANNEL_DEPTH)
+    let closed = Arc::new(AtomicBool::new(false))
+    let emitter = Emitter::new(tx, closed.clone())
+    let _ = thread::spawn(move fn() -> () { work(emitter) })
+    let mut response = Response::stream(200, Box::new(NdjsonStream::new(rx, closed)))
+    set_stream_headers(context, &mut response)
+    response
+}
+
+/// The headers every NDJSON response carries.
+fn set_stream_headers(context: &Context, response: &mut Response) {
+    response.set_header("Content-Type", "application/x-ndjson")
+    response.set_header("Cache-Control", "no-cache")
+    // A reverse proxy that buffers would hold every line until the end, which
+    // turns a progress stream into a slow buffered response.
+    response.set_header("X-Accel-Buffering", "no")
+    // The in-process twin of the header above: anything that compresses a
+    // trickling stream buffers it inside its deflate encoder.
+    response.set_header("Content-Encoding", "identity")
+    let config = context.config()
+    if !config.cors_origin.is_empty() {
+        response.set_header("Access-Control-Allow-Origin", &config.cors_origin)
+    }
+}
+
+/// How long a watcher of a quiet job waits before checking its client left.
+const WATCH_IDLE: Duration = Duration::from_secs(2)
+
+/// Runs `work` as a background job and answers with its live output.
+///
+/// The difference from [`streaming_response`] is where the lines go: there, to
+/// the HTTP body, so a disconnect stops the work. Here, to the job's log, so
+/// closing the tab, locking the phone or losing Wi-Fi costs the viewer and not
+/// the work.
+pub fn job_response(
+    context: &Context,
+    kind: &str,
+    title: &str,
+    filepaths: Vec<String>,
+    scope: &str,
+    work: Box<dyn FnOnce(Emitter) + Send>,
+) -> Response {
+    let id = jobs::create_scoped(kind, title, filepaths, scope)
+    let closed = Arc::new(AtomicBool::new(false))
+    let emitter = Emitter::for_job(&id, closed)
+    let code = emitter.code_handle()
+    let worker = id.clone()
+    let _ = thread::spawn(
+        move fn() -> () {
+            work(emitter)
+            jobs::finish(&worker, code.load())
+        },
+    )
+    watch_job_response_with(context, &id, 0, true)
+}
+
+/// Streams a job's output from `offset`, replaying what it has already produced
+/// and then following it live.
+///
+/// Replay-then-follow rather than follow-only, because the interesting case is
+/// a client that arrives AFTER the job started — that is what reattaching
+/// means.
+pub fn watch_job_response(context: &Context, id: &str, offset: usize) -> Response {
+    watch_job_response_with(context, id, offset, false)
+}
+
+/// [`watch_job_response`] with `at_start` set when this response IS the one that
+/// created the job.
+///
+/// The distinction is one line wide and it is a race: a job attached to at
+/// creation is never "already over" from the client's point of view, so a
+/// replay that already ended with a `d` line must not be followed by a second
+/// one. A client that attaches later gets PaferaFileServer's behaviour, which
+/// does send both.
+fn watch_job_response_with(context: &Context, id: &str, offset: usize, at_start: bool) -> Response {
+    let target = id.to_string()
+    let (tx, rx) = sync_channel::<Vec<u8>>(CHANNEL_DEPTH)
+    let closed = Arc::new(AtomicBool::new(false))
+    let emitter = Emitter::new(tx, closed.clone())
+    let _ = thread::spawn(move fn() -> () { follow_job(emitter, &target, offset, at_start) })
+    let mut response = Response::stream(200, Box::new(NdjsonStream::new(rx, closed)))
+    set_stream_headers(context, &mut response)
+    response
+}
+
+/// The replay-then-follow loop behind one watcher.
+///
+/// Subscribed in the same lock as the snapshot, so the replay and the live
+/// lines meet exactly; `seq` drops any copy and a lag re-reads the log.
+fn follow_job(emitter: Emitter, id: &str, offset: usize, at_start: bool) {
+    let Some(snap) = jobs::subscribe(id) else {
+        emitter.err("That job is no longer available")
+        emitter.done(-1)
+        return
+    }
+    emitter.job(id)
+    if snap.dropped > offset {
+        emitter.info(&format("… {} earlier line(s) are no longer retained", snap.dropped - offset))
+    }
+    // `offset` counts lines the client has already seen; `dropped` counts
+    // lines nobody can see any more. Replay starts at whichever is further.
+    let mut cursor = offset.max(snap.dropped)
+    let sent_done = replay(&emitter, &snap, &mut cursor)
+    if snap.state != JobState::Running {
+        if at_start && sent_done {
+            // The job said it was done; a second `d` would tell the client
+            // it finished twice.
+            return
+        }
+        // Already over when this client attached: its own `d` line is in the
+        // replay, and PaferaFileServer sends one more so a client that did not
+        // parse the log still gets its answer.
+        emitter.done(snap.exitcode.unwrap_or(0))
+        return
+    }
+    if sent_done {
+        return
+    }
+    let Some(mut live) = snap.live else {
+        let _ = catch_up(&emitter, id, &mut cursor)
+        return
+    }
+    loop {
+        match live.recv_timeout(WATCH_IDLE) {
+            Ok(line) => {
+                if line.seq > cursor && catch_up(&emitter, id, &mut cursor) {
+                    return
+                }
+                if line.seq < cursor {
+                    continue
+                }
+                emitter.raw(&line.text)
+                cursor += 1
+                if is_done_line(&line.text) {
+                    return
+                }
+            }
+            // Behind the buffer: the log still has what was skipped.
+            Err(TryRecvError::Lagged(_)) => {
+                if catch_up(&emitter, id, &mut cursor) {
+                    return
+                }
+            }
+            // The job ended without a `d` line of its own.
+            Err(TryRecvError::Closed) => {
+                if !catch_up(&emitter, id, &mut cursor) {
+                    emitter.done(-1)
+                }
+                return
+            }
+            Err(TryRecvError::Empty) => {
+                if emitter.is_closed() {
+                    return
+                }
+            }
+        }
+    }
+}
+
+/// Sends `snap`'s lines from `cursor` on; whether one was the `d` line.
+fn replay(emitter: &Emitter, snap: &jobs::Snapshot, cursor: &mut usize) -> bool {
+    let mut sent_done = false
+    while *cursor < snap.emitted {
+        let at = *cursor - snap.dropped
+        if at >= snap.lines.len() {
+            break
+        }
+        let line = &snap.lines[at]
+        emitter.raw(line)
+        if is_done_line(line) {
+            sent_done = true
+        }
+        *cursor += 1
+    }
+    sent_done
+}
+
+/// Re-reads the log from `cursor`; true once the stream is over, its `d` sent.
+fn catch_up(emitter: &Emitter, id: &str, cursor: &mut usize) -> bool {
+    let Some(snap) = jobs::snapshot(id) else {
+        emitter.done(-1)
+        return true
+    }
+    if snap.dropped > *cursor {
+        emitter.info(&format("… {} line(s) skipped to catch up", snap.dropped - *cursor))
+        *cursor = snap.dropped
+    }
+    if replay(emitter, &snap, cursor) {
+        return true
+    }
+    if snap.state != JobState::Running {
+        emitter.done(snap.exitcode.unwrap_or(0))
+        return true
+    }
+    false
+}
+
+fn is_done_line(line: &str) -> bool {
+    line.contains("\"t\":\"d\"")
+}
+
+#[test]
+fn every_line_kind_serializes_its_wire_shape() {
+    let (tx, rx) = sync_channel::<Vec<u8>>(16)
+    let closed = Arc::new(AtomicBool::new(false))
+    let emitter = Emitter::new(tx, closed)
+    emitter.info("hello")
+    emitter.err("fatal")
+    emitter.item_err("/a.txt", "not-found", "Not found")
+    emitter.file_start(3, "/b.txt")
+    emitter.file_done(3, "/b.txt", 1)
+    emitter.done(0)
+    let mut lines: Vec<String> = Vec::new()
+    while lines.len() < 6 {
+        let bytes = rx.recv().unwrap()
+        let text = String::from_utf8(bytes).unwrap()
+        assert(text.ends_with("\n"), "every line ends in one newline")
+        assert(!text[..text.len() - 1].contains("\n"), "exactly one line")
+        lines.push(text)
+    }
+    assert(lines[0] == "{\"l\":\"hello\",\"t\":\"i\"}\n", "info")
+    assert(lines[1] == "{\"l\":\"fatal\",\"t\":\"x\"}\n", "err")
+    assert(
+        lines[2] == "{\"k\":\"not-found\",\"l\":\"Not found\",\"p\":\"/a.txt\",\"t\":\"x\"}\n",
+        "item_err carries path and slug",
+    )
+    assert(lines[3] == "{\"n\":3,\"p\":\"/b.txt\",\"t\":\"f\"}\n", "file_start")
+    assert(
+        lines[4] == "{\"c\":1,\"n\":3,\"p\":\"/b.txt\",\"t\":\"f\"}\n",
+        "file_done adds only `c`",
+    )
+    assert(lines[5] == "{\"c\":0,\"t\":\"d\"}\n", "done")
+}
+
+#[test]
+fn conflicts_and_summary_carry_their_payload() {
+    let (tx, rx) = sync_channel::<Vec<u8>>(16)
+    let closed = Arc::new(AtomicBool::new(false))
+    let emitter = Emitter::new(tx, closed)
+    let row = json!({"p": "/x"})
+    emitter.conflicts("move", &[row])
+    let fields = json!({"truncated": true})
+    emitter.summary(&fields)
+    let first = String::from_utf8(rx.recv().unwrap()).unwrap()
+    assert(first == "{\"c\":[{\"p\":\"/x\"}],\"op\":\"move\",\"t\":\"C\"}\n", "conflicts")
+    let second = String::from_utf8(rx.recv().unwrap()).unwrap()
+    assert(second == "{\"t\":\"s\",\"v\":{\"truncated\":true}}\n", "summary")
+}
+
+#[test]
+fn a_dropped_reader_closes_the_emitter() {
+    let (tx, rx) = sync_channel::<Vec<u8>>(16)
+    let closed = Arc::new(AtomicBool::new(false))
+    let emitter = Emitter::new(tx, closed.clone())
+    assert(!emitter.is_closed(), "open before the reader goes")
+    drop(rx)
+    emitter.info("nobody is listening")
+    assert(emitter.is_closed(), "a failed send raises the flag")
+}
+
+#[test]
+fn a_line_is_dropped_rather_than_panicking_after_the_client_leaves() {
+    let (tx, rx) = sync_channel::<Vec<u8>>(16)
+    let closed = Arc::new(AtomicBool::new(false))
+    let emitter = Emitter::new(tx, closed)
+    drop(rx)
+    // The whole point: a handler mid-batch keeps calling these.
+    emitter.done(1)
+    emitter.item_err("/a", "io-failed", "gone")
+}
+
+#[test]
+fn dropping_the_response_body_raises_the_flag_the_producer_polls() {
+    let (tx, rx) = sync_channel::<Vec<u8>>(16)
+    let closed = Arc::new(AtomicBool::new(false))
+    let emitter = Emitter::new(tx, closed.clone())
+    let stream = NdjsonStream::new(rx, closed.clone())
+    assert(!emitter.is_closed(), "open while the body is alive")
+    drop(stream)
+    // This is the whole cancellation path: the connection thread drops the
+    // body, the producer sees it at its next item and stops.
+    assert(emitter.is_closed(), "the dropped body is what tells the work to stop")
+}
+
+/// Starts a watcher of `id` and returns its body, past the `j` line.
+fn test_watcher(id: &str, at_start: bool) -> Receiver<Vec<u8>> {
+    let (tx, rx) = sync_channel::<Vec<u8>>(CHANNEL_DEPTH)
+    let emitter = Emitter::new(tx, Arc::new(AtomicBool::new(false)))
+    let target = id.to_string()
+    let _ = thread::spawn(move fn() -> () { follow_job(emitter, &target, 0, at_start) })
+    let first = String::from_utf8(rx.recv().unwrap()).unwrap()
+    assert(first.contains("\"t\":\"j\""), "the job line comes first")
+    rx
+}
+
+#[test]
+fn two_watchers_see_every_live_line_promptly_and_one_done() {
+    jobs::reset_for_test()
+    let id = jobs::create("test", "live")
+    let emitter = Emitter::for_job(&id, Arc::new(AtomicBool::new(false)))
+    emitter.info("before")
+    let watchers = [test_watcher(&id, true), test_watcher(&id, false)]
+    for rx in watchers.iter() {
+        let line = String::from_utf8(rx.recv().unwrap()).unwrap()
+        assert(line.contains("before"), "the replay")
+    }
+    let mut slowest = Duration::from_millis(0)
+    for index in 0..5 {
+        let started = std::time::Instant::now()
+        emitter.info(&format("live {index}"))
+        for rx in watchers.iter() {
+            let line = String::from_utf8(rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap()
+            assert(line.contains(&format("live {index}")), "in order")
+        }
+        let took = started.elapsed()
+        if took > slowest {
+            slowest = took
+        }
+        thread::sleep(Duration::from_millis(10))
+    }
+    // The old poll averaged 50 ms a line and peaked at 100.
+    assert(slowest < Duration::from_millis(30), "a live line is not polled for")
+    emitter.done(0)
+    jobs::finish(&id, 0)
+    for rx in watchers.iter() {
+        let mut dones = 0
+        while let Ok(bytes) = rx.recv_timeout(Duration::from_secs(5)) {
+            let line = String::from_utf8(bytes).unwrap()
+            assert(line == "{\"c\":0,\"t\":\"d\"}\n", "nothing but the end")
+            dones += 1
+        }
+        assert(dones == 1, "exactly one `d`")
+    }
+}

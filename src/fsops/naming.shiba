@@ -1,0 +1,387 @@
+//! The names a mutation invents: trash names, copy names, temp names.
+//!
+//! Pure functions with no filesystem access except the availability probe, so
+//! every rule below is testable without a directory — which matters because
+//! these are the rules that decide what a user's file is called afterwards.
+//!
+//! One function per rule rather than a copy per call site: `duplicate` and the
+//! conflict resolver's keep-both branch need the same ` (Copy)` loop, and the
+//! two copies would have differed in exactly the way that matters — where the
+//! suffix goes relative to the extension. A keep-both that produced
+//! `notes.txt (Copy)` hands back a file the OS no longer opens with the right
+//! application, which is a quiet way to make a "recovered" file useless.
+use pkg::config::paths
+use pkg::fsops::names
+use pkg::sys::fs
+use pkg::sys::rand
+
+/// The suffix a soft-deleted entry carries.
+pub const TRASH_SUFFIX: &str = ".deleted"
+
+/// Longest file name, in bytes, every supported filesystem accepts.
+pub const NAME_MAX: usize = 255
+
+/// How many numbered candidates a name search tries before giving up.
+///
+/// High because it is a correctness ceiling rather than a performance one: a
+/// folder with ten thousand copies of one name is pathological, and refusing to
+/// make the ten-thousand-and-first copy is better than overwriting one.
+pub const MAX_TRIES: usize = 9999
+
+/// An extension longer than this is not an extension but part of the name, so
+/// it is treated as such rather than moved to the far side of a suffix.
+const EXT_MAX: usize = 16
+
+/// `filepath` split into stem and extension, following `Path::extension`'s
+/// rules.
+///
+/// `.hidden` has NO extension (the dot is at position 0), and `trailing.` has
+/// none either (nothing follows the dot) — the two cases where a naive `rfind`
+/// would invent one. The stem keeps the whole path, so `join`-ing the result
+/// back gives the original.
+pub fn split_extension(filepath: &str) -> (String, String) {
+    let basestart = match paths::last_separator(filepath) {
+        Some(at) => at + 1
+        None => 0
+    }
+    let basename = &filepath[basestart..]
+    match basename.rfind('.') {
+        Some(dot) => {
+            if dot > 0 && dot + 1 < basename.len() {
+                (String::from(&filepath[..basestart + dot]), String::from(&basename[dot + 1..]))
+            } else {
+                (filepath.to_string(), String::new())
+            }
+        }
+        None => (filepath.to_string(), String::new())
+    }
+}
+
+/// The extension of `name` with its dot, or empty when it has none.
+fn extension_with_dot(name: &str) -> String {
+    let (_, ext) = split_extension(name)
+    if ext.is_empty() {
+        return String::new()
+    }
+    format(".{ext}")
+}
+
+/// The directory part of `path`, or empty.
+fn parent_of(path: &str) -> String {
+    match paths::last_separator(path) {
+        Some(0) => "/"
+        Some(at) => String::from(&path[..at])
+        None => String::new()
+    }
+}
+
+/// The final component of `path`.
+pub fn file_name_of(path: &str) -> String {
+    match paths::last_separator(path) {
+        Some(at) => String::from(&path[at + 1..])
+        None => path.to_string()
+    }
+}
+
+/// Joins `dir` and `name` without doubling a separator.
+fn join(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        return name.to_string()
+    }
+    if dir == "/" {
+        return format("/{name}")
+    }
+    format("{dir}/{name}")
+}
+
+/// The `n`th trash name for `path`; `n == 1` is the plain `.deleted` one.
+///
+/// The stem is cut back at a character boundary so the `.deleted` name still
+/// fits in [`NAME_MAX`]: a 250-byte name could not be trashed at all otherwise,
+/// and "this file cannot be deleted" is not a thing a delete button may say. The
+/// manifest records the untruncated original, so the restore gives back the real
+/// name.
+pub fn trash_candidate(path: &str, n: usize) -> Option<String> {
+    let filename = file_name_of(path)
+    if filename.is_empty() {
+        return None
+    }
+    let parent = parent_of(path)
+    if n == 1 && filename.len() + TRASH_SUFFIX.len() <= NAME_MAX {
+        return Some(join(&parent, &format("{filename}{TRASH_SUFFIX}")))
+    }
+    let (mut filestem, mut ext) = split_extension(&filename)
+    if ext.len() > EXT_MAX {
+        filestem = filename.clone()
+        ext = String::new()
+    }
+    let ext_with_dot = if ext.is_empty() {
+        String::new()
+    } else {
+        format(".{ext}")
+    }
+    let counter = if n == 1 {
+        String::new()
+    } else {
+        format(" ({n})")
+    }
+    let overhead = counter.len() + ext_with_dot.len() + TRASH_SUFFIX.len()
+    if overhead > NAME_MAX {
+        return None
+    }
+    let budget = NAME_MAX - overhead
+    let mut cut = if budget < filestem.len() {
+        budget
+    } else {
+        filestem.len()
+    }
+    while cut > 0 && !filestem.is_char_boundary(cut) {
+        cut -= 1
+    }
+    let stem = &filestem[..cut]
+    Some(join(&parent, &format("{stem}{counter}{ext_with_dot}{TRASH_SUFFIX}")))
+}
+
+/// A free name beside `path`, made by inserting ` (word)` before the extension:
+/// `notes (Copy).txt`, then `notes (Copy 2).txt`, and so on.
+///
+/// The suffix goes BEFORE the extension on purpose. `notes.txt (Copy)` is a file
+/// with no extension as far as the OS is concerned.
+pub fn available_sibling_name(path: &str, word: &str) -> Option<String> {
+    let filename = file_name_of(path)
+    if filename.is_empty() {
+        return None
+    }
+    let parent = parent_of(path)
+    let (filestem, _) = split_extension(&filename)
+    let ext_with_dot = extension_with_dot(&filename)
+    let mut n = 0
+    while n <= MAX_TRIES {
+        let suffix = if n == 0 {
+            format(" ({word})")
+        } else {
+            format(" ({word} {})", n + 1)
+        }
+        let candidate = join(&parent, &format("{filestem}{suffix}{ext_with_dot}"))
+        if !fs::exists(&candidate) {
+            return Some(candidate)
+        }
+        n += 1
+    }
+    None
+}
+
+/// A unique name beside `path` for a half-finished rename, hidden from every
+/// listing by the reserved-name rule.
+///
+/// The case-only rename needs one: `notes.txt` → `Notes.txt` is a no-op on a
+/// case-insensitive filesystem, so the file has to step through a third name.
+pub fn temp_sibling(path: &str, tag: &str) -> String {
+    let parent = parent_of(path)
+    join(&parent, &format(".shiba-{tag}-{}", rand::hex_text(6)))
+}
+
+/// Renames `path` to the first free `.deleted` name and returns where it landed.
+///
+/// Never replaces an existing trash entry: the name is taken with a no-replace
+/// rename, so two concurrent deletes of same-named files each get their own
+/// entry instead of the second overwriting the first.
+pub fn move_to_trash(path: &str) -> Result<String, std::io::Error> {
+    let mut n = 1
+    while n <= MAX_TRIES {
+        let Some(candidate) = trash_candidate(path, n) else {
+            break
+        }
+        if fs::lstat(&candidate).is_ok() {
+            n += 1
+            continue
+        }
+        let Err(why) = fs::rename_noreplace(path, &candidate) else {
+            return Ok(candidate)
+        }
+        if *why.kind() == std::io::ErrorKind::AlreadyExists {
+            n += 1
+            continue
+        }
+        return Err(why)
+    }
+    // Only the file name: this message can reach the browser.
+    Err(
+        std::io::Error::other(
+            &format("Could not find an available trash name for {}", file_name_of(path)),
+        ),
+    )
+}
+
+/// The name a soft-deleted entry should get back, inferred from its own name.
+///
+/// The manifest's recorded original wins when there is one; this is the fallback
+/// for an entry the manifest does not know — an older build's trash, or a
+/// hand-made `*.deleted`. It drops only the server's own ` (N)` counter, with
+/// N >= 2, because a user's `report (final).txt` must come back as itself.
+pub fn preferred_restore_name(deletedpath: &str) -> Option<String> {
+    let literal = names::undeleted_path(deletedpath)?
+    let filename = file_name_of(&literal)
+    if filename.is_empty() {
+        return Some(literal)
+    }
+    let (filestem, ext) = split_extension(&filename)
+    let Some(open) = filestem.rfind(" (") else {
+        return Some(literal)
+    }
+    let Some(found) = filestem[open + 2..].strip_suffix(")") else {
+        return Some(literal)
+    }
+    let digits = found.to_string()
+    if digits.is_empty() || !all_digits(&digits) {
+        return Some(literal)
+    }
+    let ext_with_dot = if ext.is_empty() {
+        String::new()
+    } else {
+        format(".{ext}")
+    }
+    let unsuffixed = format("{}{ext_with_dot}", &filestem[..open])
+    let parent = parent_of(&literal)
+    Some(join(&parent, &unsuffixed))
+}
+
+/// Whether every byte of `text` is an ASCII digit.
+fn all_digits(text: &str) -> bool {
+    for byte in text.as_bytes() {
+        if *byte < b'0' || *byte > b'9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `path` is `base` or lies beneath it, by whole components.
+pub fn is_within(path: &str, base: &str) -> bool {
+    if path == base {
+        return true
+    }
+    let prefix = if base.ends_with("/") {
+        base.to_string()
+    } else {
+        format("{base}/")
+    }
+    path.starts_with(prefix.as_str())
+}
+
+#[test]
+fn an_extension_is_what_path_extension_says_it_is() {
+    let (stem, ext) = split_extension("/a/photo.jpg")
+    assert(stem == "/a/photo", "an ordinary name")
+    assert(ext == "jpg", "and its extension")
+    let (stem, ext) = split_extension("/a/.hidden")
+    assert(stem == "/a/.hidden", "a dot file has no extension")
+    assert(ext.is_empty(), "so the stem keeps the dot")
+    let (stem, ext) = split_extension("/a/trailing.")
+    assert(stem == "/a/trailing.", "nothing after the dot")
+    assert(ext.is_empty(), "is not an extension")
+    let (stem, ext) = split_extension("/a/README")
+    assert(stem == "/a/README", "no dot at all")
+    assert(ext.is_empty(), "so no extension")
+    let (stem, ext) = split_extension("/a/archive.tar.gz")
+    assert(stem == "/a/archive.tar", "only the last dot splits")
+    assert(ext == "gz", "and it is the last one")
+}
+
+#[test]
+fn a_trash_name_is_the_plain_suffix_when_it_fits() {
+    let candidate = trash_candidate("/a/notes.txt", 1).unwrap()
+    assert(candidate == "/a/notes.txt.deleted", "the plain name")
+    let second = trash_candidate("/a/notes.txt", 2).unwrap()
+    assert(second == "/a/notes (2).txt.deleted", "the counter goes before the extension")
+}
+
+#[test]
+fn a_long_name_is_cut_to_leave_room_for_the_suffix() {
+    let mut name = "/a/".to_string()
+    for index in 0..250 {
+        name.push('x')
+    }
+    name.push_str(".txt")
+    let candidate = trash_candidate(&name, 1).unwrap()
+    assert(
+        file_name_of(&candidate).len() <= NAME_MAX,
+        "the trash name fits in NAME_MAX, so the file can actually be deleted",
+    )
+    assert(
+        candidate.as_str().ends_with(".txt.deleted"),
+        "the extension and the suffix both survive",
+    )
+}
+
+#[test]
+fn a_cut_lands_on_a_character_boundary() {
+    // Three-byte characters, so a byte-budget cut lands mid-character unless it
+    // is walked back.
+    let mut name = "/a/".to_string()
+    for index in 0..100 {
+        name.push_str("日")
+    }
+    name.push_str(".txt")
+    let candidate = trash_candidate(&name, 1).unwrap()
+    assert(file_name_of(&candidate).len() <= NAME_MAX, "it fits")
+    // If the cut had split a character the name would not be valid UTF-8, and
+    // `file_name_of` reading it back at all is the assertion.
+    assert(candidate.as_str().contains("日"), "the stem is still text")
+}
+
+#[test]
+fn a_sibling_name_puts_the_word_before_the_extension() {
+    let candidate = available_sibling_name("/nonexistent-dir/x/notes.txt", "Copy").unwrap()
+    assert(candidate == "/nonexistent-dir/x/notes (Copy).txt", "the suffix goes before the dot")
+}
+
+#[test]
+fn a_sibling_name_of_a_dot_file_has_no_extension_to_split() {
+    let candidate = available_sibling_name("/nonexistent-dir/x/.hidden", "Copy").unwrap()
+    assert(
+        candidate == "/nonexistent-dir/x/.hidden (Copy)",
+        "a dot file gets the suffix at the end",
+    )
+}
+
+#[test]
+fn a_preferred_restore_name_drops_only_the_servers_own_counter() {
+    assert(
+        preferred_restore_name("/a/notes.txt.deleted").unwrap() == "/a/notes.txt",
+        "the plain name comes back",
+    )
+    assert(
+        preferred_restore_name("/a/notes (2).txt.deleted").unwrap() == "/a/notes.txt",
+        "the server's counter is dropped",
+    )
+    assert(
+        preferred_restore_name("/a/report (final).txt.deleted").unwrap() == "/a/report (final).txt",
+        "a user's own parenthetical is not the server's counter",
+    )
+    assert(
+        preferred_restore_name("/a/notes.txt").is_none(),
+        "a path that is not soft-deleted has no preferred name",
+    )
+}
+
+#[test]
+fn a_temp_sibling_is_a_reserved_name_so_it_is_never_listed() {
+    let temp = temp_sibling("/a/notes.txt", "rename")
+    assert(
+        temp.starts_with("/a/.shiba-rename-"),
+        "it sits beside the file, under a reserved prefix",
+    )
+    assert(
+        names::is_reserved_name(&file_name_of(&temp)),
+        "and is hidden from every listing by the reserved-name rule",
+    )
+}
+
+#[test]
+fn containment_is_by_whole_components() {
+    assert(is_within("/a/b", "/a"), "a child")
+    assert(is_within("/a", "/a"), "itself")
+    assert(!is_within("/ab", "/a"), "a sibling sharing a prefix is not inside")
+    assert(is_within("/a/b/c", "/a/"), "a trailing slash on the base is fine")
+}

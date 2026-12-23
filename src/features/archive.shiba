@@ -1,0 +1,241 @@
+//! `POST /_fileapi/archivelist` and `GET /_fileapi/archiveentry`: what an
+//! archive holds, and one entry's bytes.
+//!
+//! Both are read-only views of a file the caller could download whole, which is
+//! why they are READ rather than WRITE: browsing a zip must not require the
+//! password that can delete it. The bytes are parsed in process, with the same
+//! entry model that extraction uses.
+use std::json
+
+use pkg::compress::archive
+use pkg::features::page
+use pkg::features::serve
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::sys::fs
+use pkg::util::error::SfsError
+use pkg::util::percent
+
+/// The extensions a browser may display from inside an archive.
+const IMAGE_EXTENSIONS: [&'static str; 7] = ["jpg", "jpeg", "png", "gif", "webp", "avif", "bmp"]
+
+/// The bytes sniffed for a NUL when deciding "text" from "binary".
+const SNIFF_BYTES: usize = 8192
+
+/// `POST /_fileapi/archivelist`.
+pub fn archivelist(context: &Context, request: &mut Request) -> Response {
+    let body = json_body(request, &["filepath"])?
+    let raw = text_field(&body, "filepath")
+    let serverroot = page::served_root(context, request)
+    let flags = context.config().flags
+    let opened = read_archive(&serverroot, &raw, flags)?
+    let (kind, fullpath) = opened
+    let reader = archive::Reader::open_path(&kind, &fullpath)?
+    if reader.len() > archive::MAX_ENTRIES {
+        return Response::error("too-large", "Too large: archives are browsed up to 10000 entries")
+    }
+    // A name that escapes the folder, or an entry whose type cannot be checked,
+    // refuses the whole archive before a single row is described.
+    if let Some(problem) = archive::inspect(&reader) {
+        return Response::error("unsupported", &format("Unsupported: {problem}"))
+    }
+    let mut entries: Vec<json::Value> = Vec::new()
+    let mut index = 0
+    while index < reader.len() {
+        let entry = reader.entry(index)
+        index += 1
+        if let Some(problem) = archive::browse_kind_problem(&entry.name, &entry.kind) {
+            return Response::error("unsupported", &format("Unsupported: {problem}"))
+        }
+        entries.push(entry.to_json_row())
+    }
+    let out = json!({"entries": entries, "format": archive::label(&kind)})
+    Response::json(200, &out)
+}
+
+/// `GET /_fileapi/archiveentry?path=…&entry=…`.
+pub fn archiveentry(context: &Context, request: &mut Request) -> Response {
+    let raw = request.query_param("path").unwrap_or_default()
+    let name = request.query_param("entry").unwrap_or_default()
+    if let Some(problem) = archive::entry_name_is_safe(&name) {
+        return Response::error("invalid-request", &format("Invalid request: {problem}"))
+    }
+    let serverroot = page::served_root(context, request)
+    let flags = context.config().flags
+    let opened = read_archive(&serverroot, &raw, flags)?
+    let (kind, fullpath) = opened
+    let reader = archive::Reader::open_path(&kind, &fullpath)?
+    if let Some(problem) = archive::inspect(&reader) {
+        return Response::error("unsupported", &format("Unsupported: {problem}"))
+    }
+    let Some(index) = reader.find_regular(&name) else {
+        return Response::error("not-found", "Not found")
+    }
+    let entry = reader.entry(index)
+    if entry.size > archive::MAX_PREVIEW_BYTES as u64 {
+        return Response::error(
+            "too-large",
+            "Too large: archive entries are previewed up to 33554432 bytes",
+        )
+    }
+    let data = match reader.read(index, archive::MAX_PREVIEW_BYTES) {
+        Ok(found) => found
+        Err(why) => {
+            return Response::error(
+                "unsupported",
+                &format("Unsupported: could not read this entry: {why}"),
+            )
+        }
+    }
+    if data.len() > archive::MAX_PREVIEW_BYTES {
+        return Response::error(
+            "too-large",
+            "Too large: archive entries are previewed up to 33554432 bytes",
+        )
+    }
+    let Some(content_type) = preview_type(&name, data.as_slice()) else {
+        return Response::error(
+            "unsupported",
+            "Unsupported: only text and image entries can be previewed",
+        )
+    }
+    let mut response = Response::bytes(200, data)
+    response.set_header("Content-Type", &content_type)
+    response.set_header("Cache-Control", "private, max-age=300")
+    serve::harden(response, &content_type)
+}
+
+/// The type a preview of `name` may carry, or `None` when it is neither an
+/// image nor text.
+///
+/// SVG and HTML are served as `text/plain` on purpose: an entry name is
+/// attacker-controlled inside an attacker-supplied archive, so it must not be
+/// able to make this origin render markup.
+fn preview_type(name: &str, data: &[u8]) -> Option<String> {
+    let extension = match mime::extension_of(name) {
+        Some(found) => found.to_lowercase()
+        None => String::new()
+    }
+    for &image_extension in &IMAGE_EXTENSIONS {
+        if image_extension == extension {
+            return Some(mime::essence_of(mime::first_or_octet_stream(name)))
+        }
+    }
+    let end = if data.len() < SNIFF_BYTES {
+        data.len()
+    } else {
+        SNIFF_BYTES
+    }
+    for at in 0..end {
+        if data[at] == b'\0' {
+            return None
+        }
+    }
+    Some("text/plain; charset=utf-8")
+}
+
+/// The archive's format and resolved path, or the refusal.
+fn read_archive(serverroot: &str, raw: &str, flags: i64) -> Result<
+    (archive::Format, String),
+    Response,
+> {
+    let Ok(decoded) = percent::decode(raw) else {
+        return Err(Response::error("invalid-path", "Invalid path"))
+    }
+    if decoded.trim().is_empty() {
+        return Err(
+            Response::error("invalid-request", "Invalid request: an archive path is required"),
+        )
+    }
+    let fullpath = resolve::read_with_flags(
+        serverroot,
+        &decoded,
+        flags,
+        Audience::Served,
+    ).ok_or_else(fn() { Response::error("not-found", "Not found") })?
+    let Ok(meta) = fs::stat(&fullpath) else {
+        return Err(Response::error("not-found", "Not found"))
+    }
+    if !meta.is_file() {
+        return Err(Response::error("not-found", "Not found"))
+    }
+    let kind = archive::format_of(&fullpath).ok_or_else(
+        fn() {
+            Response::error(
+                "unsupported",
+                "Unsupported: only .zip, .tar, .tar.gz and .tgz can be browsed",
+            )
+        },
+    )?
+    Ok((kind, fullpath))
+}
+
+/// The JSON body, refusing an unknown key the way `deny_unknown_fields` does.
+fn json_body(request: &mut Request, known: &[&str]) -> Result<json::Value, Response> {
+    let body = request.read_json_default().map_err(
+        fn(why) { Response::error(why.code, &why.message) },
+    )?
+    let object = body.as_object().ok_or_else(
+        fn() { Response::error("invalid-request", "Invalid request: expected a JSON object") },
+    )?
+    for (key, _value) in object.iter() {
+        if key == "csrf_token" {
+            continue
+        }
+        let mut named = false
+        for &item in known {
+            if item == key {
+                named = true
+            }
+        }
+        if !named {
+            return Err(
+                Response::error(
+                    "invalid-request",
+                    &format("Invalid request: unknown field `{key}`"),
+                ),
+            )
+        }
+    }
+    Ok(body)
+}
+
+/// A string field of `body`, or the empty string when it is absent.
+fn text_field(body: &json::Value, name: &str) -> String {
+    match body.get(name) {
+        Some(found) => {
+            match found.as_str() {
+                Some(text) => text.to_string()
+                None => String::new()
+            }
+        }
+        None => String::new()
+    }
+}
+
+#[test]
+fn an_image_entry_is_typed_by_its_extension() {
+    match preview_type("a.PNG", b"not really a png") {
+        Some(found) => assert(found == "image/png", "the essence, no charset")
+        None => assert(false, "a png entry is previewable")
+    }
+}
+
+#[test]
+fn markup_inside_an_archive_is_served_as_text() {
+    match preview_type("page.html", b"<script>alert(1)</script>") {
+        Some(found) => {
+            assert(found == "text/plain; charset=utf-8", "never a document type")
+        }
+        None => assert(false, "html is text")
+    }
+}
+
+#[test]
+fn a_binary_entry_with_no_image_extension_is_refused() {
+    assert(preview_type("a.bin", b"\x00\x01").is_none(), "a NUL in the sniff is binary")
+    assert(preview_type("a.svg", b"<svg/>").is_some(), "svg is text, not an image type")
+}

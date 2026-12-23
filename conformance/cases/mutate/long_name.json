@@ -1,0 +1,34 @@
+{
+  "fixture": "listing",
+  "config": {"writepassword": "w"},
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/newfile",
+      "json": {"filename": "/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.txt"},
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/delete",
+      "json": {"files": ["/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.txt"]},
+      "compare": ["status", "body"]
+    },
+    {"fs": "/", "compare": ["listing"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/undolog",
+      "json": {},
+      "compare": ["status"],
+      "capture": {"name": "id", "pattern": "\"id\":\"([^\"]+)\""}
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/undo",
+      "json": {"id": "{{id}}"},
+      "compare": ["status", "body"]
+    },
+    {"fs": "/", "compare": ["listing"]}
+  ]
+}

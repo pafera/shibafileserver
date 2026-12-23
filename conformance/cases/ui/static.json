@@ -1,0 +1,431 @@
+{
+  "fixture": "basic",
+  "steps": [
+    {
+      "method": "GET",
+      "path": "/_static/index.css",
+      "compare": [
+        "status",
+        "headers:Content-Type,Cache-Control,ETag",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/index.css",
+      "headers": {
+        "Accept-Encoding": "gzip"
+      },
+      "decode": "gzip",
+      "compare": [
+        "status",
+        "headers:Content-Encoding,Cache-Control",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/index.css",
+      "headers": {
+        "Accept-Encoding": "gzip;q=0"
+      },
+      "compare": [
+        "status",
+        "headers:Content-Encoding",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/index.css",
+      "revalidate": true,
+      "compare": [
+        "status",
+        "headers:ETag,Cache-Control"
+      ]
+    },
+    {
+      "method": "HEAD",
+      "path": "/_static/index.css",
+      "compare": [
+        "status",
+        "headers:Content-Type,Content-Length,ETag"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/index.js",
+      "compare": [
+        "status",
+        "headers:Content-Type,Cache-Control,ETag",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/index.js",
+      "headers": {
+        "Accept-Encoding": "gzip"
+      },
+      "decode": "gzip",
+      "compare": [
+        "status",
+        "headers:Content-Encoding,Cache-Control",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/index.js",
+      "headers": {
+        "Accept-Encoding": "gzip;q=0"
+      },
+      "compare": [
+        "status",
+        "headers:Content-Encoding",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/index.js",
+      "revalidate": true,
+      "compare": [
+        "status",
+        "headers:ETag,Cache-Control"
+      ]
+    },
+    {
+      "method": "HEAD",
+      "path": "/_static/index.js",
+      "compare": [
+        "status",
+        "headers:Content-Type,Content-Length,ETag"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/lazy.js",
+      "compare": [
+        "status",
+        "headers:Content-Type,Cache-Control,ETag",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/lazy.js",
+      "headers": {
+        "Accept-Encoding": "gzip"
+      },
+      "decode": "gzip",
+      "compare": [
+        "status",
+        "headers:Content-Encoding,Cache-Control",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/lazy.js",
+      "headers": {
+        "Accept-Encoding": "gzip;q=0"
+      },
+      "compare": [
+        "status",
+        "headers:Content-Encoding",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/lazy.js",
+      "revalidate": true,
+      "compare": [
+        "status",
+        "headers:ETag,Cache-Control"
+      ]
+    },
+    {
+      "method": "HEAD",
+      "path": "/_static/lazy.js",
+      "compare": [
+        "status",
+        "headers:Content-Type,Content-Length,ETag"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/qrcode.min.js",
+      "compare": [
+        "status",
+        "headers:Content-Type,Cache-Control,ETag",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/qrcode.min.js",
+      "headers": {
+        "Accept-Encoding": "gzip"
+      },
+      "decode": "gzip",
+      "compare": [
+        "status",
+        "headers:Content-Encoding,Cache-Control",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/qrcode.min.js",
+      "headers": {
+        "Accept-Encoding": "gzip;q=0"
+      },
+      "compare": [
+        "status",
+        "headers:Content-Encoding",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/qrcode.min.js",
+      "revalidate": true,
+      "compare": [
+        "status",
+        "headers:ETag,Cache-Control"
+      ]
+    },
+    {
+      "method": "HEAD",
+      "path": "/_static/qrcode.min.js",
+      "compare": [
+        "status",
+        "headers:Content-Type,Content-Length,ETag"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/codemirror.js",
+      "compare": [
+        "status",
+        "headers:Content-Type,Cache-Control,ETag",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/codemirror.js",
+      "headers": {
+        "Accept-Encoding": "gzip"
+      },
+      "decode": "gzip",
+      "compare": [
+        "status",
+        "headers:Content-Encoding,Cache-Control",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/codemirror.js",
+      "headers": {
+        "Accept-Encoding": "gzip;q=0"
+      },
+      "compare": [
+        "status",
+        "headers:Content-Encoding",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/codemirror.js",
+      "revalidate": true,
+      "compare": [
+        "status",
+        "headers:ETag,Cache-Control"
+      ]
+    },
+    {
+      "method": "HEAD",
+      "path": "/_static/codemirror.js",
+      "compare": [
+        "status",
+        "headers:Content-Type,Content-Length,ETag"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/manifest.webmanifest",
+      "compare": [
+        "status",
+        "headers:Content-Type,Cache-Control,ETag",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/manifest.webmanifest",
+      "headers": {
+        "Accept-Encoding": "gzip"
+      },
+      "decode": "gzip",
+      "compare": [
+        "status",
+        "headers:Content-Encoding,Cache-Control",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/manifest.webmanifest",
+      "headers": {
+        "Accept-Encoding": "gzip;q=0"
+      },
+      "compare": [
+        "status",
+        "headers:Content-Encoding",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/manifest.webmanifest",
+      "revalidate": true,
+      "compare": [
+        "status",
+        "headers:ETag,Cache-Control"
+      ]
+    },
+    {
+      "method": "HEAD",
+      "path": "/_static/manifest.webmanifest",
+      "compare": [
+        "status",
+        "headers:Content-Type,Content-Length,ETag"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/icon.svg",
+      "compare": [
+        "status",
+        "headers:Content-Type,Cache-Control,ETag",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/icon.svg",
+      "headers": {
+        "Accept-Encoding": "gzip"
+      },
+      "decode": "gzip",
+      "compare": [
+        "status",
+        "headers:Content-Encoding,Cache-Control",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/icon.svg",
+      "headers": {
+        "Accept-Encoding": "gzip;q=0"
+      },
+      "compare": [
+        "status",
+        "headers:Content-Encoding",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/icon.svg",
+      "revalidate": true,
+      "compare": [
+        "status",
+        "headers:ETag,Cache-Control"
+      ]
+    },
+    {
+      "method": "HEAD",
+      "path": "/_static/icon.svg",
+      "compare": [
+        "status",
+        "headers:Content-Type,Content-Length,ETag"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/sw.js",
+      "compare": [
+        "status",
+        "headers:Content-Type,Cache-Control,ETag",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/sw.js",
+      "headers": {
+        "Accept-Encoding": "gzip"
+      },
+      "decode": "gzip",
+      "compare": [
+        "status",
+        "headers:Content-Encoding,Cache-Control",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/sw.js",
+      "headers": {
+        "Accept-Encoding": "gzip;q=0"
+      },
+      "compare": [
+        "status",
+        "headers:Content-Encoding",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/sw.js",
+      "revalidate": true,
+      "compare": [
+        "status",
+        "headers:ETag,Cache-Control"
+      ]
+    },
+    {
+      "method": "HEAD",
+      "path": "/_static/sw.js",
+      "compare": [
+        "status",
+        "headers:Content-Type,Content-Length,ETag"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/custom.css",
+      "compare": [
+        "status",
+        "headers:Content-Type,Content-Length",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_static/nope",
+      "compare": [
+        "status",
+        "headers:Content-Type",
+        "body"
+      ]
+    }
+  ]
+}

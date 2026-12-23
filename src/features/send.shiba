@@ -1,0 +1,197 @@
+//! `POST /_fileapi/send`.
+//!
+//! Every path is resolved inside the stream rather than before it: a request
+//! for five paths cannot refuse the whole transfer because the third one is
+//! missing.
+//!
+//! The only refusals before the stream are the ones that describe the REQUEST —
+//! a missing parameter, or an address that is not on the LAN — and those are
+//! plain JSON errors, because the browser reads them to put a message in the
+//! dialog.
+use std::json
+
+use pkg::features::page
+use pkg::httpcore::app::Context
+use pkg::httpcore::ndjson
+use pkg::httpcore::ndjson::Emitter
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::peers::client
+use pkg::peers::send
+
+/// Every key the body may carry.
+const KNOWN_KEYS: [&'static str; 11] = [
+    "ip",
+    "port",
+    "password",
+    "scheme",
+    "filepath",
+    "filepaths",
+    "csrf_token",
+    "path",
+    "dirname",
+    "foldername",
+    "filename",
+]
+
+/// The `filepath` spellings, in the order PaferaFileServer's aliases resolve.
+const PATH_KEYS: [&'static str; 5] = ["filepath", "dirname", "foldername", "filename", "path"]
+
+#[derive(Deserialize)]
+#[json(lenient)]
+struct SendRequest {
+    ip: String
+    port: String
+    password: String
+    scheme: String
+    /// Replaced by `filepaths` or the first `PATH_KEYS` spelling, read by
+    /// hand: their errors name the key.
+    filepaths: Vec<String>
+}
+
+fn parse_request(body: &json::Value) -> Result<SendRequest, String> {
+    let Some(object) = body.as_object() else {
+        return Err("the request body was empty, too large, or unreadable")
+    }
+    let mut known = 0
+    let mut index = 0
+    while index < KNOWN_KEYS.len() {
+        if object.contains_key(KNOWN_KEYS[index]) {
+            known += 1
+        }
+        index += 1
+    }
+    if object.len() > known {
+        return Err("the request body names a field this endpoint does not take")
+    }
+    let mut filepaths: Vec<String> = Vec::new()
+    if let Some(value) = object.get("filepaths") {
+        let Some(rows) = value.as_array() else {
+            return Err("invalid type for `filepaths`: expected an array")
+        }
+        for row in rows {
+            let Some(text) = row.as_str() else {
+                return Err("invalid type for `filepaths`: expected strings")
+            }
+            if !text.is_empty() {
+                filepaths.push(text.to_string())
+            }
+        }
+    }
+    if filepaths.len() == 0 {
+        index = 0
+        while index < PATH_KEYS.len() {
+            let name = PATH_KEYS[index]
+            index += 1
+            if let Some(value) = object.get(name) {
+                let Some(text) = value.as_str() else {
+                    return Err(format("invalid type for `{name}`: expected a string"))
+                }
+                if !text.is_empty() {
+                    filepaths.push(text.to_string())
+                }
+                break
+            }
+        }
+    }
+    let mut parsed: SendRequest = json::from_value(body).map_err(
+        fn(why) { why.message().to_string() },
+    )?
+    parsed.filepaths = filepaths
+    Ok(parsed)
+}
+
+/// `POST /_fileapi/send`.
+pub fn send_files(context: &Context, request: &mut Request) -> Response {
+    if !page::can_write(request) {
+        return Response::error(
+            "permission-denied",
+            "Sending files requires login. Please log in first.",
+        )
+    }
+    let body = request.read_json_default()?
+    let parsed = parse_request(&body).or_code("invalid-request")?
+    if parsed.ip.is_empty() || parsed.port.is_empty() || parsed.password.is_empty() ||
+        parsed.filepaths.len() == 0 {
+        return Response::error("invalid-request", "Missing params")
+    }
+    if !client::is_safe_peer_ip_text(&parsed.ip) {
+        return Response::error(
+            "invalid-request",
+            &format("Refusing to contact {}: only RFC 1918 LAN addresses are allowed", parsed.ip),
+        )
+    }
+    let serverroot = page::served_root(context, request)
+    let siteflags = context.config().flags
+    let conn = send::PeerConn {
+        ip: parsed.ip.clone(),
+        port: parsed.port.clone(),
+        password: parsed.password.clone(),
+        scheme: parsed.scheme.clone(),
+    }
+    let filepaths = parsed.filepaths.clone()
+    let work = Box::new(
+        move fn(emitter: Emitter) {
+            send::send_files(&emitter, &serverroot, siteflags, &conn, &filepaths)
+        },
+    )
+    ndjson::streaming_response(context, work)
+}
+
+#[test]
+fn a_path_alias_and_a_list_are_both_accepted() {
+    let Ok(single) = json::parse("{\"ip\":\"10.0.0.1\",\"path\":\"/a.txt\"}") else {
+        panic("the fixture should parse")
+    }
+    match parse_request(&single) {
+        Ok(parsed) => {
+            assert_eq(parsed.filepaths.len(), 1)
+            assert_eq(parsed.filepaths[0].as_str(), "/a.txt")
+        }
+        Err(why) => panic(&why)
+    }
+    let Ok(list) = json::parse("{\"filepath\":\"/a.txt\",\"filepaths\":[\"/b.txt\",\"\"]}") else {
+        panic("the fixture should parse")
+    }
+    match parse_request(&list) {
+        Ok(parsed) => {
+            assert_eq(parsed.filepaths.len(), 1)
+            assert_eq(parsed.filepaths[0].as_str(), "/b.txt")
+        }
+        Err(why) => panic(&why)
+    }
+    let Ok(unknown) = json::parse("{\"other\":1}") else {
+        panic("the fixture should parse")
+    }
+    assert(parse_request(&unknown).is_err(), "assertion failed: parse_request(&unknown).is_err()")
+}
+
+#[test]
+fn each_key_is_read_or_refused() {
+    let cases: [(&str, &str); 6] = [
+        ("{}", "||||"),
+        ("{\"ip\":1,\"port\":null,\"password\":[],\"scheme\":\"s\",\"path\":\"/a\"}", "|||s|/a"),
+        (
+            "{\"ip\":\"i\",\"port\":\"2\",\"password\":\"w\",\"filepaths\":[\"/a\",\"/b\"]}",
+            "i|2|w||/a,/b",
+        ),
+        ("{\"filepaths\":\"/a\",\"ip\":2}", "invalid type for `filepaths`: expected an array"),
+        ("{\"foldername\":0}", "invalid type for `foldername`: expected a string"),
+        ("null", "the request body was empty, too large, or unreadable"),
+    ]
+    for case in &cases {
+        let body = json::from_str::<json::Value>(case.0).unwrap()
+        let got = match parse_request(&body) {
+            Ok(found) => format(
+                "{}|{}|{}|{}|{}",
+                found.ip,
+                found.port,
+                found.password,
+                found.scheme,
+                found.filepaths.join(","),
+            )
+            Err(why) => why
+        }
+        assert_eq(got.as_str(), case.1)
+    }
+}

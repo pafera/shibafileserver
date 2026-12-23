@@ -1,0 +1,439 @@
+//! Parsing an HTTP/1.1 request off a buffered connection.
+//!
+//! The body is not read here: [`Request::body`] holds the connection's reader
+//! and writer so a handler can pull the bytes it wants and answer
+//! `Expect: 100-continue` on the same connection. Both borrows end when the
+//! request is dropped, which is what lets the connection be reused.
+use std::collections::Map
+use std::json
+
+use pkg::auth::scope::Principal
+use pkg::httpcore::body::Body
+use pkg::httpcore::body::BodyKind
+use pkg::httpcore::conn::Conn
+use pkg::httpcore::headers::Headers
+use pkg::util::error::SfsError
+
+/// The longest request line accepted.
+pub const MAX_REQUEST_LINE: usize = 8192
+
+/// The largest header section accepted, counting names, values and CRLFs.
+pub const MAX_HEADER_BYTES: usize = 65536
+
+/// The most header fields accepted; one more is 431.
+pub const MAX_HEADERS: usize = 100
+
+/// The default cap on a JSON request body, which is what `/api/upload` and the
+/// shell endpoints take.
+pub const DEFAULT_JSON_LIMIT: usize = 16 * 1024 * 1024
+
+pub struct Request<'a> {
+    pub method: String
+    /// The request-target as sent, with the basepath already stripped.
+    pub target: String
+    /// The path part of the target, still percent-encoded; each route decodes.
+    pub path: String
+    /// The query string without its `?`, still percent-encoded.
+    pub query: String
+    /// 0 for HTTP/1.0 and 1 for HTTP/1.1.
+    pub minor: u8
+    pub headers: Headers
+    /// `ip:port` of the client.
+    pub peer: String
+    /// The correlation id this request is logged under.
+    pub request_id: String
+    /// Router captures, such as `tail` or `token`.
+    pub params: Map<String, String>
+    /// Whether the client allows the connection to be reused.
+    pub keep_alive: bool
+    pub body: Body<'a>
+    /// Who this request acts as. The middleware fills it in before the router
+    /// runs; a request that never reaches the middleware is anonymous.
+    pub principal: Principal
+    /// The body, once something parsed it, so a second reader sees the same
+    /// value: the CSRF check reads the body and the handler reads it again.
+    pub json_body: Option<json::Value>
+    /// The form fields, once something parsed them, for the same reason: a
+    /// form POST carries its CSRF token in the body.
+    pub form_body: Option<Map<String, String>>
+    /// The root a `?dl=` download token authorized for this request, if one
+    /// verified. A token names the tree it was minted in, and it is the only
+    /// credential an anonymous download link carries.
+    pub download_root: Option<String>
+}
+
+impl<'a> Request<'a> {
+    /// The first value for header `name`, if any.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name)
+    }
+    /// A router capture, if the route had one by that name.
+    pub fn param(&self, name: &str) -> Option<&str> {
+        match self.params.get(&name.to_string()) {
+            Some(value) => Some(value)
+            None => None
+        }
+    }
+    /// The percent-decoded value of query parameter `name`, first match wins.
+    ///
+    /// Decoding happens per parameter rather than over the whole query, so a
+    /// value holding an encoded `&` cannot invent a parameter.
+    pub fn query_param(&self, name: &str) -> Option<String> {
+        query_param_of(&self.query, name)
+    }
+    /// Every query parameter in order, decoded.
+    pub fn query_pairs(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new()
+        if self.query.is_empty() {
+            return out
+        }
+        for pair in self.query.split('&') {
+            if pair.is_empty() {
+                continue
+            }
+            let (key, value) = match pair.find('=') {
+                Some(at) => (&pair[..at], &pair[at + 1..])
+                None => (pair, "")
+            }
+            out.push((decode_form(key), decode_form(value)))
+        }
+        out
+    }
+    /// The body parsed as JSON, refusing one larger than `limit`.
+    ///
+    /// The parsed value is kept, so a second reader (the CSRF check, then the
+    /// handler) sees the same bytes rather than an empty body.
+    pub fn read_json(&mut self, limit: usize) -> Result<json::Value, SfsError> {
+        if let Some(cached) = &self.json_body {
+            return Ok(cached.clone())
+        }
+        let text = self.body.read_text(limit)?
+        let value = json::from_str::<json::Value>(&text).map_err(
+            fn(why) {
+                SfsError::new("invalid-request", format("body is not JSON: {}", why.message()))
+            },
+        )?
+        self.json_body = Some(value.clone())
+        Ok(value)
+    }
+    /// The body parsed as JSON at the default 16 MiB limit.
+    pub fn read_json_default(&mut self) -> Result<json::Value, SfsError> {
+        self.read_json(DEFAULT_JSON_LIMIT)
+    }
+    /// The body parsed as an `application/x-www-form-urlencoded` form.
+    ///
+    /// A repeated key keeps its last value, which is what PaferaFileServer's
+    /// `HashMap` insert does. The parse is cached, because the CSRF check reads
+    /// the token from the body before the handler reads its own field.
+    pub fn read_form(&mut self, limit: usize) -> Result<Map<String, String>, SfsError> {
+        if let Some(cached) = &self.form_body {
+            return Ok(cached.clone())
+        }
+        let text = self.body.read_text(limit)?
+        let mut fields = Map::new()
+        for pair in text.split('&') {
+            if pair.is_empty() {
+                continue
+            }
+            let (key, value) = match pair.find('=') {
+                Some(at) => (&pair[..at], &pair[at + 1..])
+                None => (pair, "")
+            }
+            fields.insert(decode_form(key), decode_form(value))
+        }
+        self.form_body = Some(fields.clone())
+        Ok(fields)
+    }
+    /// Marks the connection for closing after this response.
+    pub fn close_connection(&mut self) {
+        self.keep_alive = false
+    }
+}
+
+/// Why a request could not be read far enough to answer it.
+pub struct ParseFailure {
+    /// The status to answer with; 400, 431 or 501.
+    pub status: u16
+}
+
+/// Reads one request, or `Ok(None)` when the client closed the connection
+/// cleanly between requests.
+pub fn read_request<'a>(conn: &'a mut Conn) -> Result<Option<Request<'a>>, ParseFailure> {
+    let mut line = Vec::new()
+    // RFC 9112 §2.2 lets a client send a bare CRLF before the request line.
+    loop {
+        line.clear()
+        let Ok(count) = conn.read_until(10, &mut line) else {
+            return Err(ParseFailure { status: 400 })
+        }
+        if count == 0 {
+            return Ok(None)
+        }
+        if line.len() > MAX_REQUEST_LINE {
+            return Err(ParseFailure { status: 400 })
+        }
+        if !is_blank_line(&line) {
+            break
+        }
+    }
+    let Ok(text) = String::from_utf8(line.clone()) else {
+        return Err(ParseFailure { status: 400 })
+    }
+    let (method, target, minor) = parse_request_line(trim_line(&text)).ok_or_else(
+        fn() { ParseFailure { status: 400 } },
+    )?
+    let mut headers = Headers::new()
+    let mut budget = 0usize
+    loop {
+        line.clear()
+        let Ok(count) = conn.read_until(10, &mut line) else {
+            return Err(ParseFailure { status: 400 })
+        }
+        if count == 0 {
+            return Err(ParseFailure { status: 400 })
+        }
+        budget += count
+        if budget > MAX_HEADER_BYTES {
+            return Err(ParseFailure { status: 431 })
+        }
+        if is_blank_line(&line) {
+            break
+        }
+        let Ok(field_text) = String::from_utf8(line.clone()) else {
+            return Err(ParseFailure { status: 400 })
+        }
+        let field = trim_line(&field_text)
+        // Obsolete line folding is refused rather than silently unfolded: a
+        // continuation line is a request-splitting primitive.
+        if field.starts_with(' ') || field.starts_with('\t') {
+            return Err(ParseFailure { status: 400 })
+        }
+        let Some(at) = field.find(':') else {
+            return Err(ParseFailure { status: 400 })
+        }
+        let (name, value) = (field[..at].trim(), field[at + 1..].trim())
+        if name.is_empty() || !is_token(name) {
+            return Err(ParseFailure { status: 400 })
+        }
+        headers.add(name, value)
+        if headers.len() > MAX_HEADERS {
+            return Err(ParseFailure { status: 431 })
+        }
+    }
+    let (path, query) = split_target(target)
+    let kind = body_kind(&headers, minor).map_err(fn(status) { ParseFailure { status } })?
+    let expect_continue = headers.has_token("Expect", "100-continue") && minor >= 1
+    let keep_alive = wants_keep_alive(&headers, minor)
+    Ok(
+        Some(
+            Request {
+                method,
+                target: target.to_string(),
+                path,
+                query,
+                minor,
+                headers,
+                peer: conn.peer().to_string(),
+                request_id: String::new(),
+                params: Map::new(),
+                keep_alive,
+                body: Body::new(conn, kind, expect_continue),
+                principal: Principal::anonymous(""),
+                json_body: None,
+                form_body: None,
+                download_root: None,
+            },
+        ),
+    )
+}
+
+/// The percent-decoded value of `name` in `query`, first match wins.
+///
+/// A free function as well as a method so the parser's own tests can exercise
+/// it without a connection behind it.
+pub fn query_param_of(query: &str, name: &str) -> Option<String> {
+    if query.is_empty() {
+        return None
+    }
+    for pair in query.split('&') {
+        let (key, value) = match pair.find('=') {
+            Some(at) => (&pair[..at], &pair[at + 1..])
+            None => (pair, "")
+        }
+        if decode_form(key) == name {
+            return Some(decode_form(value))
+        }
+    }
+    None
+}
+
+/// Splits `METHOD target HTTP/1.x` into its three parts.
+fn parse_request_line(text: &str) -> Option<(String, &str, u8)> {
+    let first = text.find(' ')?
+    let rest = &text[first + 1..]
+    let second = rest.rfind(' ')?
+    let target = &rest[..second]
+    let version = rest[second + 1..].trim()
+    if target.is_empty() {
+        return None
+    }
+    let method = &text[..first]
+    if !is_token(method) {
+        return None
+    }
+    let minor = match version {
+        "HTTP/1.1" => 1u8
+        "HTTP/1.0" => 0u8
+        _ => return None
+    }
+    Some((method.to_string(), target, minor))
+}
+
+/// The path and query of a request-target, without its `?`.
+fn split_target(target: &str) -> (String, String) {
+    match target.find('?') {
+        Some(at) => (String::from(&target[..at]), String::from(&target[at + 1..]))
+        None => (target.to_string(), String::new())
+    }
+}
+
+/// How the body's length is framed, refusing the framings RFC 9112 forbids.
+fn body_kind(headers: &Headers, minor: u8) -> Result<BodyKind, u16> {
+    let chunked = headers.has_token("Transfer-Encoding", "chunked")
+    if chunked {
+        // A message with both is a request-smuggling primitive, so it is
+        // refused rather than resolved in either direction.
+        if headers.contains("Content-Length") {
+            return Err(400)
+        }
+        if minor == b'\0' {
+            return Err(400)
+        }
+        return Ok(BodyKind::Chunked)
+    }
+    if headers.contains("Transfer-Encoding") {
+        // A coding the server cannot read leaves the framing unknown.
+        return Err(501)
+    }
+    match headers.get("Content-Length") {
+        Some(text) => match parse_length(text) {
+            Some(count) => Ok(
+                match count {
+                    0 => BodyKind::Empty
+                    _ => BodyKind::Sized(count)
+                },
+            )
+            None => Err(400)
+        }
+        None => Ok(BodyKind::Empty)
+    }
+}
+
+/// A `Content-Length` value, refusing a list or a non-number.
+fn parse_length(text: &str) -> Option<usize> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() || trimmed.contains(',') {
+        return None
+    }
+    match trimmed.parse::<usize>() {
+        Ok(count) => Some(count)
+        Err(_) => None
+    }
+}
+
+/// Whether the connection may carry another request after this one.
+fn wants_keep_alive(headers: &Headers, minor: u8) -> bool {
+    if headers.has_token("Connection", "close") {
+        return false
+    }
+    if minor == b'\0' {
+        return headers.has_token("Connection", "keep-alive")
+    }
+    true
+}
+
+/// Whether `line` is just a CRLF.
+fn is_blank_line(line: &[u8]) -> bool {
+    for &byte in line {
+        if byte != b'\r' && byte != b'\n' {
+            return false
+        }
+    }
+    true
+}
+
+/// A line with its CRLF, CR or LF terminator removed.
+fn trim_line(text: &str) -> &str {
+    text.trim_end_matches('\r').trim_end_matches('\n')
+}
+
+/// Whether `text` is an RFC 9110 token, which is what a method and a header
+/// name both have to be.
+pub fn is_token(text: &str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    for byte in text.as_bytes() {
+        if !is_token_byte(*byte) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_token_byte(byte: u8) -> bool {
+    if byte >= b'0' && byte <= b'9' {
+        return true
+    }
+    if byte >= b'A' && byte <= b'Z' {
+        return true
+    }
+    if byte >= b'a' && byte <= b'z' {
+        return true
+    }
+    match byte {
+        b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~' => true
+        _ => false
+    }
+}
+
+/// Percent-decodes a query component, also turning `+` into a space.
+fn decode_form(text: &str) -> String {
+    if !text.contains('%') && !text.contains('+') {
+        return text.to_string()
+    }
+    let bytes = text.as_bytes()
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len())
+    let mut index = 0
+    while index < bytes.len() {
+        let byte = bytes[index]
+        if byte == b'+' {
+            out.push(32)
+            index += 1
+        } else if byte == b'%' && index + 2 < bytes.len() {
+            match (hex_digit(bytes[index + 1]), hex_digit(bytes[index + 2])) {
+                (Some(high), Some(low)) => {
+                    out.push(high * 16 + low)
+                    index += 3
+                }
+                _ => {
+                    out.push(byte)
+                    index += 1
+                }
+            }
+        } else {
+            out.push(byte)
+            index += 1
+        }
+    }
+    String::from_utf8_lossy(&out)
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - 48)
+        b'a'..=b'f' => Some(byte - 97 + 10)
+        b'A'..=b'F' => Some(byte - 65 + 10)
+        _ => None
+    }
+}

@@ -1,0 +1,16 @@
+{
+  "fixture": "basic",
+  "config": {"writepassword": "w"},
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {"method": "POST", "path": "/_fileapi/nearbyservers", "json": {"deep": true},
+     "compare": ["status", "json"],
+     "ignore": ["/servers", "/discovery/mdns_active", "/discovery/mdns_count",
+                "/discovery/sweep_count"]},
+    {"method": "POST", "path": "/_fileapi/nearbyservers", "json": {"deep": 1},
+     "compare": ["status"]},
+    {"method": "POST", "path": "/_fileapi/nearbyservers", "json": {"deep": true, "other": 1},
+     "compare": ["status"]},
+    {"logout": true, "compare": ["status"]}
+  ]
+}

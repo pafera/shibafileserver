@@ -1,0 +1,422 @@
+//! Refuse office documents that reference content outside themselves.
+//!
+//! LibreOffice loads a *linked* graphic, OLE object, section or field include
+//! from wherever the document points, at this process's privilege, so a
+//! document could pull a host file into its preview. The profile seed is one
+//! layer; this scan is the other, run on the bytes before `soffice` sees them.
+//!
+//! Deliberately conservative: anything that cannot be vetted within the bounds
+//! below is refused, and a false positive costs only a preview. Hyperlinks
+//! (`text:a`/`draw:a`, OOXML `…/hyperlink` relationships) are allowed, because a
+//! converter never fetches them.
+use pkg::compress
+use pkg::util::html
+
+/// Most zip entries examined before the document is refused as unvettable.
+const MAX_PARTS: usize = 4096
+
+/// Most decompressed XML bytes read across all parts.
+const MAX_XML_BYTES: usize = 64 * 1024 * 1024
+
+/// Field instructions that pull in another file when a field updates.
+const FIELD_INCLUDES: [&'static str; 4] = ["includepicture", "includetext", "ddeauto", " dde "]
+
+/// Returns why `bytes` must not be converted, or `None` when it references
+/// nothing outside itself.
+///
+/// The format is sniffed, never taken from the name, because LibreOffice sniffs
+/// too.
+pub fn external_reference(bytes: &[u8]) -> Option<String> {
+    if starts_with(bytes, b"PK\x03\x04") {
+        return scan_zip(bytes)
+    }
+    if starts_with(bytes, b"{\\rtf") {
+        return scan_rtf(bytes)
+    }
+    let head = String::from_utf8_lossy(bytes)
+    let trimmed = head.trim_start_matches('\u{feff}').trim_start()
+    if trimmed.starts_with('<') {
+        return scan_xml(&head)
+    }
+    scan_raw(bytes)
+}
+
+/// ODF/OOXML: every `.xml`/`.rels` part, bounded in count and size.
+fn scan_zip(bytes: &[u8]) -> Option<String> {
+    let Ok(archive) = flate::zip::Archive::new(bytes) else {
+        return Some("unreadable zip container")
+    }
+    if archive.len() > MAX_PARTS {
+        return Some(format("more than {MAX_PARTS} parts"))
+    }
+    let mut budget = MAX_XML_BYTES
+    let mut index = 0
+    while index < archive.len() {
+        let entry = archive.entry(index)
+        let name = entry.name.to_ascii_lowercase()
+        index += 1
+        if !has_extension(&name, "xml") && !has_extension(&name, "rels") {
+            continue
+        }
+        let Ok(part) = archive.read(index - 1, budget + 1) else {
+            return Some(format("unreadable part {name}"))
+        }
+        if part.len() > budget {
+            return Some(format("more than {MAX_XML_BYTES} bytes of XML"))
+        }
+        budget -= part.len()
+        let text = String::from_utf8_lossy(&part)
+        let found = if has_extension(&name, "rels") {
+            scan_rels(&text)
+        } else {
+            scan_xml(&text)
+        }
+        if let Some(why) = found {
+            return Some(format("{name}: {why}"))
+        }
+    }
+    None
+}
+
+/// True when the last dot-separated component of `name` is `extension`.
+fn has_extension(name: &str, extension: &str) -> bool {
+    match name.rsplit_once('.') {
+        Some((_, found)) => found == extension
+        None => false
+    }
+}
+
+/// OOXML relationships: any `TargetMode="External"` that is not a hyperlink.
+fn scan_rels(text: &str) -> Option<String> {
+    for element in elements(text) {
+        let mode = attr(element, "TargetMode").unwrap_or_default()
+        if !mode.eq_ignore_ascii_case("external") {
+            continue
+        }
+        let kind = attr(element, "Type").unwrap_or_default()
+        if !kind.ends_with("/hyperlink") {
+            return Some(format("external relationship {kind}"))
+        }
+    }
+    None
+}
+
+/// ODF (packaged or flat) and OOXML parts: any `*:href` outside the package, on
+/// an element other than a hyperlink, plus include fields.
+fn scan_xml(text: &str) -> Option<String> {
+    for element in elements(text) {
+        let tag = tag_of(element)
+        if tag.eq_ignore_ascii_case("text:a") || tag.eq_ignore_ascii_case("draw:a") {
+            continue
+        }
+        for value in href_values(element) {
+            if !is_package_internal(&value) {
+                return Some(format("<{tag}> links to {value}"))
+            }
+        }
+    }
+    let lower = html::decode_entities(text).to_ascii_lowercase()
+    for field_include in &FIELD_INCLUDES {
+        if lower.contains(*field_include) {
+            return Some(format("field {}", field_include.trim()))
+        }
+    }
+    None
+}
+
+/// RTF: include fields, linked objects, or any `file:/` URL.
+fn scan_rtf(bytes: &[u8]) -> Option<String> {
+    let lower = String::from_utf8_lossy(bytes).to_ascii_lowercase()
+    let needles = ["includepicture", "includetext", "\\objautlink", "\\objlink", "file:/"]
+    for &needle in &needles {
+        if lower.contains(needle) {
+            return Some(format("contains {needle}"))
+        }
+    }
+    None
+}
+
+/// Legacy binary formats: a `file:/` URL or include field, ASCII or UTF-16LE.
+fn scan_raw(bytes: &[u8]) -> Option<String> {
+    let needles = ["file:/", "INCLUDEPICTURE", "INCLUDETEXT"]
+    for &needle in &needles {
+        let wide = wide_bytes(needle)
+        if contains_ci(bytes, needle.as_bytes()) || contains_ci(bytes, &wide) {
+            return Some(format("contains {needle}"))
+        }
+    }
+    None
+}
+
+/// `text` with a zero byte between each ASCII byte, which is how a legacy
+/// binary format spells a string.
+fn wide_bytes(text: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new()
+    for byte in text.as_bytes() {
+        out.push(*byte)
+        out.push(0)
+    }
+    out
+}
+
+fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return false
+    }
+    let mut at = 0
+    while at + needle.len() <= hay.len() {
+        let mut same = true
+        let mut index = 0
+        while index < needle.len() {
+            if lower_byte(hay[at + index]) != lower_byte(needle[index]) {
+                same = false
+                index = needle.len()
+            } else {
+                index += 1
+            }
+        }
+        if same {
+            return true
+        }
+        at += 1
+    }
+    false
+}
+
+fn lower_byte(byte: u8) -> u8 {
+    if byte >= 0x41 && byte <= 0x5A {
+        return byte + 0x20
+    }
+    byte
+}
+
+/// The inside of every `<…>` start tag, without the brackets.
+fn elements(text: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new()
+    for piece in text.split('<') {
+        let body = piece.split('>').next().unwrap_or_else(fn() { piece })
+        let skipped = body.is_empty() || body.starts_with('/') || body.starts_with('?') ||
+            body.starts_with('!')
+        if skipped {
+            continue
+        }
+        out.push(body)
+    }
+    out
+}
+
+/// The tag name at the front of `element`.
+fn tag_of(element: &str) -> &str {
+    let mut end = element.len()
+    let mut index = 0
+    let bytes = element.as_bytes()
+    while index < bytes.len() {
+        let byte = bytes[index]
+        let stops = byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D || byte == 0x2F ||
+            byte == 0x3E
+        if stops {
+            end = index
+            index = bytes.len()
+        } else {
+            index += 1
+        }
+    }
+    &element[..end]
+}
+
+/// The unquoted value of attribute `name` (exact, no prefix) in `element`.
+fn attr(element: &str, name: &str) -> Option<String> {
+    for (key, value) in attrs(element) {
+        if key == name {
+            return Some(value)
+        }
+    }
+    None
+}
+
+/// Every attribute whose local name is `href`, under any prefix.
+fn href_values(element: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    for (key, value) in attrs(element) {
+        if key.rsplit_once(':').is_some() {
+            let local = match key.rsplit_once(':') {
+                Some((_, found)) => found
+                None => &key
+            }
+            if local == "href" {
+                out.push(value)
+            }
+        } else if key == "href" {
+            out.push(value)
+        }
+    }
+    out
+}
+
+/// `(name, entity-decoded value)` pairs of a start tag.
+fn attrs(element: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new()
+    let mut rest = element
+    loop {
+        let Some(eq) = rest.find('=') else {
+            break
+        }
+        let name = match rest[..eq].split_whitespace().last() {
+            Some(found) => found.to_string()
+            None => ""
+        }
+        let after = rest[eq + 1..].trim_start()
+        let Some(found) = after.chars().next() else {
+            break
+        }
+        let quote = if found == '"' || found == '\'' {
+            found
+        } else {
+            break
+        }
+        let body = &after[1..]
+        let Some(end) = body.find(quote) else {
+            break
+        }
+        out.push((name, html::decode_entities(&body[..end])))
+        rest = &body[end + 1..]
+    }
+    out
+}
+
+/// A reference into the package itself: `Pictures/x.png`, `./Object 1`,
+/// `#Bookmark`. No scheme, no absolute path, no `..`.
+fn is_package_internal(value: &str) -> bool {
+    let trimmed = value.trim()
+    if trimmed.is_empty() || trimmed.contains(':') {
+        return false
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return false
+    }
+    for segment in trimmed.split('/') {
+        if segment == ".." {
+            return false
+        }
+    }
+    for segment in trimmed.split('\\') {
+        if segment == ".." {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `bytes` starts with `want`.
+fn starts_with(bytes: &[u8], want: &[u8]) -> bool {
+    if bytes.len() < want.len() {
+        return false
+    }
+    for (index, &item) in want.iter().enumerate() {
+        if bytes[index] != item {
+            return false
+        }
+    }
+    true
+}
+
+/// Builds a stored-only zip of `(name, body)` parts, for the tests.
+fn zip_of(parts: &[(&str, &str)]) -> Vec<u8> {
+    let mut writer = flate::zip::Writer::new()
+    for &part in parts {
+        let name = part.0
+        let body = part.1
+        let _started = writer.start_file(name, flate::zip::Method::Stored, 0)
+        let _wrote = writer.write(body.as_bytes())
+        let _ended = writer.end_file()
+    }
+    writer.finish().unwrap().into_vec()
+}
+
+const ODT_OK: &str = "<office:document-content><draw:frame><draw:image xlink:href=\"Pictures/a.png\"/></draw:frame><draw:object xlink:href=\"./Object 1\"/><text:a xlink:href=\"https://example.com/\">x</text:a></office:document-content>"
+
+#[test]
+fn a_clean_odt_passes() {
+    let doc = zip_of(
+        &[("mimetype", "application/vnd.oasis.opendocument.text"), ("content.xml", ODT_OK)],
+    )
+    assert(external_reference(&doc).is_none(), "a package-internal reference is fine")
+}
+
+#[test]
+fn an_odt_with_an_external_image_is_refused() {
+    let body = "<office:document-content><draw:image xlink:href=\"file:///tmp/x.png\"/></office:document-content>"
+    let doc = zip_of(&[("content.xml", body)])
+    let why = external_reference(&doc).unwrap_or("")
+    assert(why.contains("draw:image"), "the refusal names the element")
+}
+
+#[test]
+fn entity_encoded_and_absolute_hrefs_are_refused() {
+    let hrefs = ["file&#58;///tmp/x.png", "/tmp/x.png", "../x.png", "Pictures/../../x.png"]
+    for &href in &hrefs {
+        let body = format("<x><draw:image  xlink:href = '{href}' /></x>")
+        let doc = zip_of(&[("content.xml", &body)])
+        assert(external_reference(&doc).is_some(), &format("{href} must be refused"))
+    }
+}
+
+#[test]
+fn a_docx_external_relationship_is_refused_but_a_hyperlink_is_not() {
+    let bad = zip_of(
+        &[
+            (
+                "word/_rels/document.xml.rels",
+                "<Relationships><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"file:///tmp/x.png\" TargetMode=\"External\"/></Relationships>",
+            ),
+        ],
+    )
+    let why = external_reference(&bad).unwrap_or("")
+    assert(why.contains("image"), "the refusal names the relationship kind")
+    let ok = zip_of(
+        &[
+            (
+                "word/_rels/document.xml.rels",
+                "<Relationships><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"file:///tmp/x.png\" TargetMode=\"External\"/></Relationships>",
+            ),
+        ],
+    )
+    assert(external_reference(&ok).is_none(), "a hyperlink is never fetched")
+}
+
+#[test]
+fn include_fields_are_refused() {
+    let body = "<w:document><w:instrText> INCLUDEPICTURE \"x.png\" </w:instrText></w:document>"
+    assert(
+        external_reference(&zip_of(&[("word/document.xml", body)])).is_some(),
+        "an include field pulls another file in",
+    )
+    assert(
+        external_reference(b"{\\rtf1 {\\field{\\*\\fldinst INCLUDEPICTURE x}}}").is_some(),
+        "and so does its RTF spelling",
+    )
+    assert(external_reference(b"{\\rtf1 hello}").is_none(), "plain RTF is fine")
+}
+
+#[test]
+fn flat_xml_is_scanned_whatever_its_name() {
+    let flat = "<?xml version=\"1.0\"?><office:document><draw:image xlink:href=\"file:///tmp/x.png\"/></office:document>"
+    assert(external_reference(flat.as_bytes()).is_some(), "a flat document is scanned")
+    assert(external_reference(ODT_OK.as_bytes()).is_none(), "and a clean one passes")
+}
+
+#[test]
+fn legacy_binary_is_scanned_for_file_urls() {
+    let mut doc: Vec<u8> = vec![0xD0u8, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]
+    assert(external_reference(&doc).is_none(), "a bare header is clean")
+    doc.extend_from_slice(&wide_bytes("FILE:/"))
+    assert(external_reference(&doc).is_some(), "a UTF-16LE file URL is found")
+}
+
+#[test]
+fn a_broken_zip_is_refused() {
+    assert(
+        external_reference(b"PK\x03\x04garbage").is_some(),
+        "an unreadable container cannot be vetted",
+    )
+}

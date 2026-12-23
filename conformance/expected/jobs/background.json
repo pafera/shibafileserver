@@ -1,0 +1,10 @@
+[
+  {"status": 200},
+  {"header Content-Type": "application/x-ndjson", "lines": [{"l": "[1/3] Deleting /a.txt…", "t": "i"}, {"l": "[2/3] Deleting /z9.txt…", "t": "i"}, {"l": "[3/3] Deleting /z10.txt…", "t": "i"}, {"l": "✅ Deleted 3 file(s)", "t": "i"}, {"c": 0, "t": "d"}], "status": 200},
+  {"header Content-Type": "application/x-ndjson", "lines": [{"id": "ID", "t": "j"}, {"l": "[1/3] Deleting /doc.pdf…", "t": "i"}, {"l": "[2/3] Deleting /page.html…", "t": "i"}, {"l": "[3/3] Deleting /secret…", "t": "i"}, {"k": "not-found", "l": "Could not delete /secret: not found", "p": "/secret", "t": "x"}, {"c": 1, "t": "d"}], "status": 200},
+  {"content": "hello\n", "exists": true},
+  {"content": "%PDF-1.4\n%fake pdf\n", "exists": true},
+  {"content": null, "exists": false},
+  {"lines": [{"id": "ID", "t": "j"}, {"l": "[1/1] Deleting /b…", "t": "i"}, {"l": "✅ Deleted 1 file(s)", "t": "i"}, {"c": 0, "t": "d"}], "status": 200},
+  {"exists": false}
+]

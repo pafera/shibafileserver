@@ -1,0 +1,37 @@
+{
+  "fixture": "media",
+  "config": {"writepassword": "w"},
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/combine",
+      "json": {"filepaths": ["/photo.jpg"]},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/combine",
+      "json": {"filepaths": ["/photo.jpg", "/clip.mp4"]},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/combine",
+      "json": {"filepaths": ["/photo.jpg", "/movie.srt"]},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/combine",
+      "json": {"filepaths": []},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/combine",
+      "json": {"filepaths": ["/missing.jpg", "/photo.jpg"]},
+      "compare": ["status", "body"]
+    }
+  ]
+}

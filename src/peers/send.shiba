@@ -1,0 +1,521 @@
+//! `/_fileapi/send`: per-file transfer to a peer, with post-send verification.
+//!
+//! The shape that matters is the per-file decision: the peer's listing is
+//! fetched once per requested path and folded into a `path → (size, mtime)`
+//! map, and a file is skipped only when BOTH agree. A size-only match is what
+//! used to leave `AAAA` on the peer where `BBBB` was sent, because the two are
+//! four bytes each.
+//!
+//! The digest the peer reports for a stored file is compared against ours, and
+//! a mismatch is an error rather than a note: delivering the wrong bytes and
+//! calling it a success is the outcome this exists to prevent.
+use std::collections::Map
+use std::json
+
+use pkg::crypto
+use pkg::fsops::folderpolicy
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::fsops::walk
+use pkg::httpcore::ndjson::Emitter
+use pkg::peers::client
+use pkg::sys::fs
+use pkg::util::percent
+
+/// Where to reach a peer and the credential to present.
+pub struct PeerConn {
+    pub ip: String
+    pub port: String
+    pub password: String
+    /// Empty means plain http, which is what an older caller sends.
+    pub scheme: String
+}
+
+impl PeerConn {
+    /// The scheme for this peer's URLs, with the empty-means-http fallback.
+    pub fn scheme(&self) -> String {
+        if self.scheme.is_empty() {
+            return "http"
+        }
+        self.scheme.clone()
+    }
+    /// The `ip:port` this connection names.
+    pub fn port_number(&self) -> u16 {
+        self.port.trim().parse::<u16>().unwrap_or(0)
+    }
+}
+
+/// What the peer reported for one file.
+#[derive(Deserialize, Default)]
+#[json(lenient)]
+pub struct RemoteState {
+    pub size: i64
+    pub modified: i64
+}
+
+/// Whether a file must be re-sent, given what the peer says it holds.
+///
+/// A zero local size is a stat failure, and a zero remote mtime is a peer too
+/// old to report one: neither is evidence of sameness, so both re-send.
+pub fn needs_upload(
+    states: &Map<String, RemoteState>,
+    local_size: u64,
+    local_modified: i64,
+    lookup: &str,
+) -> bool {
+    let key = lookup.to_string()
+    let Some(remote) = states.get(&key) else {
+        return true
+    }
+    if local_size == 0 || remote.size != i64::saturating_from(local_size) {
+        return true
+    }
+    remote.modified == 0 || remote.modified != local_modified
+}
+
+/// The peer's listing for `filepath`, as a `path → state` map.
+///
+/// The body is untrusted: a failed request, a non-JSON body or a body past the
+/// cap all produce an empty map, and the send then re-sends everything rather
+/// than skipping on a guess.
+pub fn fetch_remote_sizemap(conn: &PeerConn, filepath: &str, is_file: bool) -> Map<
+    String,
+    RemoteState,
+> {
+    let mut states: Map<String, RemoteState> = Map::new()
+    let port = conn.port_number()
+    if port == 0 {
+        return states
+    }
+    let mut body = json::Object::from([("password", json::Value::text(&conn.password))])
+    if is_file {
+        body.insert("filepath", json::Value::text(filepath))
+    } else {
+        body.insert("foldername", json::Value::text(filepath))
+    }
+    let payload = json::to_string(&json::Value::Object(body))
+    let Ok(mut incoming) = client::request(
+        &conn.ip,
+        port,
+        conn.scheme() == "https",
+        "POST",
+        "/_fileapi/search",
+        &conn.password,
+        payload.as_bytes(),
+        client::SEARCH_MAX_BYTES as u64,
+        client::READ_TIMEOUT,
+    ) else {
+        return states
+    }
+    let Ok(text) = incoming.read_text(client::SEARCH_MAX_BYTES) else {
+        return states
+    }
+    let Ok(value) = json::parse(&text) else {
+        return states
+    }
+    let Some(object) = value.as_object() else {
+        return states
+    }
+    let Some(found) = object.get("files") else {
+        return states
+    }
+    let Some(rows) = found.as_array() else {
+        return states
+    }
+    for row in rows {
+        let mut name = client::text_of(row, "filename")
+        if name.is_empty() {
+            continue
+        }
+        if !name.starts_with('/') {
+            name = format("/{name}")
+        }
+        states.insert(name, json::from_value(row).unwrap_or_default())
+    }
+    states
+}
+
+/// The `errors` array of a peer answer, and the `sha256` it reported.
+fn read_answer(incoming: &mut client::Incoming, errors: &mut Vec<String>) -> Option<String> {
+    let Ok(text) = incoming.read_text(client::SMALL_REPLY_MAX_BYTES) else {
+        return None
+    }
+    let Ok(value) = json::parse(&text) else {
+        return None
+    }
+    let object = value.as_object()?
+    if let Some(field) = object.get("errors") {
+        if let Some(rows) = field.as_array() {
+            for row in rows {
+                if let Some(text) = row.as_str() {
+                    errors.push(text.to_string())
+                }
+            }
+        }
+    }
+    let digest = client::text_of(&value, "sha256")
+    if digest.is_empty() {
+        return None
+    }
+    Some(digest)
+}
+
+/// Records the peer's failure status and any `errors` it named.
+fn push_response_errors(
+    incoming: &mut client::Incoming,
+    errors: &mut Vec<String>,
+) -> Option<String> {
+    let status = incoming.head.status
+    let digest = read_answer(incoming, errors)
+    if status < 200 || status >= 300 {
+        if errors.len() == 0 {
+            errors.push(format("the peer answered {status}"))
+        }
+    }
+    digest
+}
+
+/// The first twelve characters of a digest, which is what the log lines show.
+fn short_digest(digest: &str) -> String {
+    if digest.len() <= 12 {
+        return digest.to_string()
+    }
+    String::from(&digest[..12])
+}
+
+/// Compares the digest the peer stored with the digest of our own copy.
+fn report_transfer_verification(
+    emitter: &Emitter,
+    displaypath: &str,
+    diskpath: &str,
+    remotedigest: Option<String>,
+    errors: &mut Vec<String>,
+) {
+    let Some(remote) = remotedigest else {
+        emitter.info(
+            &format("ℹ️ {displaypath} was not verified — the peer did not report a checksum"),
+        )
+        return
+    }
+    let Some(found) = crypto::sha256_file(diskpath, 0) else {
+        emitter.info(
+            &format("ℹ️ {displaypath} was not verified — the local copy could not be re-read"),
+        )
+        return
+    }
+    let local = crypto::to_hex(&found)
+    if local == remote {
+        emitter.info(&format("🔒 Verified {displaypath} — sha256 {}…", short_digest(&local)))
+        return
+    }
+    let message = format(
+        "Checksum mismatch for {displaypath}: sent {}… but the peer stored {}…",
+        short_digest(&local),
+        short_digest(&remote),
+    )
+    emitter.err(&message)
+    errors.push(message)
+}
+
+/// Streams one local file to the peer and narrates it.
+fn upload_one_file(
+    conn: &PeerConn,
+    emitter: &Emitter,
+    filename: &str,
+    filedir: &str,
+    displaypath: &str,
+    diskpath: &str,
+    errors: &mut Vec<String>,
+) {
+    emitter.info(&format("📤 Uploading {displaypath}"))
+    let before = errors.len()
+    let mut file = match std::fs::File::open(diskpath) {
+        Ok(found) => found
+        Err(why) => {
+            errors.push(format("{displaypath} could not be read: {}", why.message()))
+            return
+        }
+    }
+    let length = match file.metadata() {
+        Ok(meta) => meta.len()
+        Err(why) => {
+            errors.push(format("{displaypath} could not be read: {}", why.message()))
+            return
+        }
+    }
+    let port = conn.port_number()
+    if port == 0 {
+        errors.push(format("{} is not a port", conn.port))
+        return
+    }
+    let path = format(
+        "/_fileapi/upload/{}/{}",
+        percent::encode_component(filename),
+        percent::encode_component(filedir),
+    )
+    let mut incoming = match client::upload_file(
+        &conn.ip,
+        port,
+        conn.scheme() == "https",
+        &path,
+        &conn.password,
+        &mut file,
+        length,
+    ) {
+        Ok(found) => found
+        Err(why) => {
+            errors.push(format("{displaypath} could not be sent: {why}"))
+            return
+        }
+    }
+    let digest = push_response_errors(&mut incoming, errors)
+    if errors.len() == before {
+        emitter.info(&format("✅ Sent {displaypath}"))
+        report_transfer_verification(emitter, displaypath, diskpath, digest, errors)
+    }
+}
+
+/// Creates (or confirms) the folder `filedir/filename` on the peer.
+fn ensure_remote_folder(
+    conn: &PeerConn,
+    emitter: &Emitter,
+    filedir: &str,
+    filename: &str,
+    errors: &mut Vec<String>,
+) {
+    let foldername = format("{filedir}/{filename}")
+    emitter.info(&format("📁 Checking folder {foldername}"))
+    let port = conn.port_number()
+    if port == 0 {
+        errors.push(format("{} is not a port", conn.port))
+        return
+    }
+    let body = json!({"foldername": &foldername, "password": &conn.password})
+    let payload = json::to_string(&body)
+    let mut incoming = match client::request(
+        &conn.ip,
+        port,
+        conn.scheme() == "https",
+        "POST",
+        "/_fileapi/newfolder",
+        &conn.password,
+        payload.as_bytes(),
+        client::SMALL_REPLY_MAX_BYTES as u64,
+        client::READ_TIMEOUT,
+    ) {
+        Ok(found) => found
+        Err(why) => {
+            errors.push(format("{foldername} could not be created: {why}"))
+            return
+        }
+    }
+    let _ = push_response_errors(&mut incoming, errors)
+}
+
+/// Sends ONE path — a file, or a directory walked recursively — and answers 0,
+/// -1 when anything about it failed, or -2 when the caller left.
+fn send_one(
+    conn: &PeerConn,
+    emitter: &Emitter,
+    serverroot: &str,
+    siteflags: i64,
+    filepath: &str,
+) -> i64 {
+    let mut raw = filepath
+    if raw.starts_with('/') {
+        raw = &raw[1..]
+    }
+    let Ok(found) = percent::decode(raw) else {
+        emitter.err(&format("Invalid path encoding for {filepath}"))
+        return -1
+    }
+    let decoded = format("/{found}")
+    let audience = Audience::Served
+    let Some(fullpath) = resolve::read_with_flags(serverroot, &decoded, siteflags, audience) else {
+        emitter.err(&format("Could not find {filepath}"))
+        return -1
+    }
+    let is_file = match fs::stat(&fullpath) {
+        Ok(meta) => meta.is_file()
+        Err(_) => false
+    }
+    let is_dir = match fs::stat(&fullpath) {
+        Ok(meta) => meta.is_dir()
+        Err(_) => false
+    }
+    let filename = pkg::fsops::naming::file_name_of(&fullpath)
+    let filedir = match decoded.rfind('/') {
+        Some(at) => String::from(&decoded[..at])
+        None => String::new()
+    }
+    let states = fetch_remote_sizemap(conn, filepath, is_file)
+    let mut errors: Vec<String> = Vec::new()
+    if is_file {
+        let Ok(meta) = fs::stat(&fullpath) else {
+            emitter.err(&format("Could not find {filepath}"))
+            return -1
+        }
+        if needs_upload(&states, meta.len(), fs::mtime_secs(&meta), filepath) {
+            upload_one_file(conn, emitter, &filename, &filedir, filepath, &fullpath, &mut errors)
+        } else {
+            emitter.info(&format("⏭️ {filepath} is the same size — skipped"))
+        }
+    } else if is_dir {
+        let mut options = walk::WalkOptions::new(false, audience)
+        let mut walker = walk::Walker::new(&fullpath, options)
+        loop {
+            let Some(entry) = walker.next() else {
+                break
+            }
+            let userpath = format("{decoded}{}", entry.relative)
+            let entrydir = match userpath.rfind('/') {
+                Some(at) => String::from(&userpath[..at])
+                None => String::new()
+            }
+            if entry.is_dir {
+                ensure_remote_folder(conn, emitter, &entrydir, &entry.name, &mut errors)
+            } else if needs_upload(&states, entry.size, entry.modified, &userpath) {
+                upload_one_file(
+                    conn,
+                    emitter,
+                    &entry.name,
+                    &entrydir,
+                    &userpath,
+                    &entry.path,
+                    &mut errors,
+                )
+            } else {
+                emitter.info(&format("⏭️ Skipping {userpath} (same size)"))
+            }
+            if emitter.is_closed() {
+                return -2
+            }
+        }
+    }
+    if errors.len() > 0 {
+        let mut joined = String::new()
+        for message in &errors {
+            if !joined.is_empty() {
+                joined.push('\n')
+            }
+            joined.push_str(message)
+        }
+        emitter.err(&format("Could not send: {joined}"))
+        return -1
+    }
+    0
+}
+
+/// One request's worth of sending: every path, one line each, then `done`.
+pub fn send_files(
+    emitter: &Emitter,
+    serverroot: &str,
+    siteflags: i64,
+    conn: &PeerConn,
+    filepaths: &[String],
+) {
+    let mut codes: Vec<i64> = Vec::new()
+    for (index, item) in filepaths.iter().enumerate() {
+        if emitter.is_closed() {
+            emitter.info("⛔ Cancelled — remaining paths skipped")
+            emitter.done(-2)
+            return
+        }
+        let filepath = item.clone()
+        emitter.file_start(index, &filepath)
+        let code = send_one(conn, emitter, serverroot, siteflags, &filepath)
+        emitter.file_done(index, &filepath, code)
+        codes.push(code)
+    }
+    emitter.done(multi_item_exit_code(&codes))
+}
+
+/// The exit code of a run over several items.
+pub fn multi_item_exit_code(codes: &[i64]) -> i64 {
+    if codes.len() == 0 {
+        return -1
+    }
+    if codes.len() == 1 {
+        return codes[0]
+    }
+    for code in codes {
+        if *code != 0 {
+            return 1
+        }
+    }
+    0
+}
+
+#[test]
+fn a_same_size_file_is_skipped_only_when_the_mtime_agrees_too() {
+    let mut states: Map<String, RemoteState> = Map::new()
+    states.insert(
+        "/same.txt",
+        RemoteState {
+            size: 4,
+            modified: 1000,
+        },
+    )
+    assert(
+        !needs_upload(&states, 4, 1000, "/same.txt"),
+        "assertion failed: !needs_upload(&states, 4, 1000, \\\"/same.txt\\\")",
+    )
+    assert(
+        needs_upload(&states, 4, 900, "/same.txt"),
+        "assertion failed: needs_upload(&states, 4, 900, \\\"/same.txt\\\")",
+    )
+    assert(
+        needs_upload(&states, 5, 1000, "/same.txt"),
+        "assertion failed: needs_upload(&states, 5, 1000, \\\"/same.txt\\\")",
+    )
+    assert(
+        needs_upload(&states, 0, 1000, "/same.txt"),
+        "assertion failed: needs_upload(&states, 0, 1000, \\\"/same.txt\\\")",
+    )
+    assert(
+        needs_upload(&states, 4, 1000, "/other.txt"),
+        "assertion failed: needs_upload(&states, 4, 1000, \\\"/other.txt\\\")",
+    )
+    let mut unknown: Map<String, RemoteState> = Map::new()
+    unknown.insert(
+        "/same.txt",
+        RemoteState {
+            size: 4,
+            modified: 0,
+        },
+    )
+    assert(
+        needs_upload(&unknown, 4, 1000, "/same.txt"),
+        "assertion failed: needs_upload(&unknown, 4, 1000, \\\"/same.txt\\\")",
+    )
+}
+
+#[test]
+fn a_run_over_several_items_reports_one_failure() {
+    assert_eq(multi_item_exit_code(&[]), -1)
+    assert_eq(multi_item_exit_code(&[0]), 0)
+    assert_eq(multi_item_exit_code(&[-1]), -1)
+    assert_eq(multi_item_exit_code(&[0, 0, 0]), 0)
+    assert_eq(multi_item_exit_code(&[0, -1, 0]), 1)
+}
+
+#[test]
+fn a_digest_is_shortened_for_a_log_line() {
+    let digest = "0123456789abcdef0123456789abcdef".to_string()
+    assert_eq(short_digest(&digest).as_str(), "0123456789ab")
+    assert_eq(short_digest("abc").as_str(), "abc")
+}
+
+#[test]
+fn a_mistyped_remote_state_reads_as_zero() {
+    let rows = json!([
+        {"size": "4", "modified": -1},
+        {"size": 2.0},
+        {"size": null, "modified": 1.5},
+    ])
+    let expected: [(i64, i64); 3] = [(0, -1), (0, 0), (0, 0)]
+    for (index, row) in rows.as_array().unwrap().iter().enumerate() {
+        let state: RemoteState = json::from_value(row).unwrap_or_default()
+        assert(state.size == expected[index].0 && state.modified == expected[index].1, "row")
+    }
+}

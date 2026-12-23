@@ -1,0 +1,36 @@
+{
+  "fixture": "archive",
+  "steps": [
+    {"page": true, "path": "/", "compare": ["status"]},
+    {
+      "method": "GET",
+      "path": "/_fileapi/archiveentry?path=%2Fbundle.zip&entry=a.txt",
+      "compare": ["status", "headers:Content-Type,Cache-Control", "body"]
+    },
+    {
+      "method": "GET",
+      "path": "/_fileapi/archiveentry?path=%2Fbundle.zip&entry=pic.png",
+      "compare": ["status", "headers:Content-Type", "body"]
+    },
+    {
+      "method": "GET",
+      "path": "/_fileapi/archiveentry?path=%2Fbundle.zip&entry=nope.txt",
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "GET",
+      "path": "/_fileapi/archiveentry?path=%2Fbundle.zip&entry=..%2Fevil",
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "GET",
+      "path": "/_fileapi/archiveentry?path=%2Fbundle.tar.gz&entry=dir%2Fb.txt",
+      "compare": ["status", "headers:Content-Type", "body"]
+    },
+    {
+      "method": "GET",
+      "path": "/_fileapi/archiveentry?path=%2Fnotes.txt&entry=a.txt",
+      "compare": ["status", "body"]
+    }
+  ]
+}

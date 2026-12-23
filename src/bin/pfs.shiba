@@ -1,0 +1,11 @@
+//! `pfs`, the command-line client: a `[[bin]]` over `pkg::pfs`.
+use std::env
+use std::process
+
+fn main() {
+    let mut args = env::args()
+    if args.len() > 0 {
+        let _program = args.remove(0)
+    }
+    process::exit(pkg::pfs::run(args))
+}

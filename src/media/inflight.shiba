@@ -1,0 +1,118 @@
+//! One generation per output path, at a time.
+//!
+//! A gallery of 500 tiles is 500 concurrent requests for 500 distinct outputs,
+//! but a reload, a second browser tab or two clients scrolling the same folder
+//! ask for the *same* one — and two `magick` processes writing one output path
+//! race, leaving whichever finished last (possibly a truncated file) in the
+//! cache.
+//!
+//! The claim is keyed on the output path and covers whatever writes it: an image
+//! thumbnail, a video keyframe, or the PDF an office document is converted to
+//! once and then rasterised from. Both routes share this, so they cannot race
+//! each other into two concurrent conversions of the same document.
+use std::sync::Condvar
+use std::sync::Mutex
+use std::time::Duration
+
+/// How long a waiter blocks before re-checking, in milliseconds.
+///
+/// A `notify_all` that lands between the owner's remove and the waiter's wait is
+/// not remembered, so the wait has a deadline and the loop re-checks the
+/// registry. Without that, one missed wakeup would wedge the waiter forever.
+const WAIT_SLICE_MS: u64 = 250
+
+/// Paths being generated right now.
+static INFLIGHT: Mutex<Vec<String>> = Mutex::new(Vec::new())
+
+static WAKE: Condvar = Condvar::new()
+
+/// The right to generate one output path. Dropping it wakes the waiters.
+pub struct Claim { key: String }
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        {
+            let mut map = INFLIGHT.lock()
+            let keys = &mut *map
+            let mut index = 0
+            while index < keys.len() {
+                if keys[index] == self.key {
+                    let _dropped = keys.remove(index)
+                    index = keys.len()
+                } else {
+                    index += 1
+                }
+            }
+        }
+        WAKE.notify_all()
+    }
+}
+
+/// Claims the right to generate `key`, or waits for another request to finish it.
+///
+/// `Some(claim)` means the caller owns generation and must produce the file
+/// itself; dropping the claim on any return path wakes the waiters. `None` means
+/// another request owned it and this call waited — the caller re-checks the file,
+/// because the owner may have failed to produce one.
+pub fn claim_or_wait(key: &str) -> Option<Claim> {
+    {
+        let mut map = INFLIGHT.lock()
+        let keys = &mut *map
+        let mut index = 0
+        while index < keys.len() {
+            if keys[index] == key {
+                index = keys.len()
+                let mut held = false
+                while !held {
+                    let slice = Duration::from_millis(WAIT_SLICE_MS)
+                    let _timed_out = WAKE.wait_timeout(&mut map, slice)
+                    let keys = &mut *map
+                    let mut at = 0
+                    let mut still = false
+                    while at < keys.len() {
+                        if keys[at] == key {
+                            still = true
+                            at = keys.len()
+                        } else {
+                            at += 1
+                        }
+                    }
+                    held = !still
+                }
+                return None
+            }
+            index += 1
+        }
+        keys.push(key.to_string())
+    }
+    Some(Claim { key: key.to_string() })
+}
+
+/// How many claims are held. Test hook.
+pub fn inflight_count() -> usize {
+    let map = INFLIGHT.lock()
+    map.len()
+}
+
+#[test]
+fn a_second_claim_for_one_key_waits_for_the_first() {
+    let claim = claim_or_wait("/tmp/a.webp")
+    assert(claim.is_some(), "the first caller owns the generation")
+    assert(inflight_count() == 1, "and the key is registered")
+    drop(claim)
+    assert(inflight_count() == 0, "dropping the claim releases the key")
+    let again = claim_or_wait("/tmp/a.webp")
+    assert(again.is_some(), "a later caller can own it again")
+}
+
+#[test]
+fn a_waiter_is_released_by_the_owner_dropping_its_claim() {
+    let claim = claim_or_wait("/tmp/b.webp")
+    assert(claim.is_some(), "the owner holds it")
+    let owner = std::thread::spawn(move fn() { drop(claim) })
+    let _joined = owner.join()
+    // The waiter either finds the key gone on entry, or waits one slice for the
+    // drop; both end with it owning the generation.
+    let second = claim_or_wait("/tmp/b.webp")
+    assert(second.is_some(), "the waiter takes the claim once it is free")
+}

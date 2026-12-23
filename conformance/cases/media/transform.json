@@ -1,0 +1,46 @@
+{
+  "fixture": "media",
+  "config": {"writepassword": "w"},
+  "requires": ["magick"],
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/transformimage",
+      "json": {"filepath": "/photo.jpg", "rotate": 90, "mode": "new"},
+      "compare": ["status", "json"]
+    },
+    {"fs": "/photo - Edited.jpg", "compare": ["exists"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/transformimage",
+      "json": {"filepath": "/photo.jpg", "rotate": 45, "mode": "new"},
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/transformimage",
+      "json": {"filepath": "/photo.jpg"},
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/transformimage",
+      "json": {"filepath": "/logo.svg", "rotate": 90, "mode": "new"},
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/transformimage",
+      "json": {"filepath": "/missing.jpg", "rotate": 90, "mode": "new"},
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/transformimage",
+      "json": {"filepath": "/photo.jpg", "rotate": 90, "mode": "replace"},
+      "compare": ["status", "json"]
+    },
+    {"fs": "/photo.jpg", "compare": ["exists"]}
+  ]
+}

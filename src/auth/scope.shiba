@@ -1,0 +1,257 @@
+//! Who a request acts as.
+//!
+//! A principal is a name for the audit log, a tier, and the root its paths
+//! resolve under. The tier can be ABSENT: a caller who presented no credential
+//! may read an open server and can never write.
+use pkg::config::paths
+use pkg::features::audit
+use pkg::features::listing
+use pkg::features::search
+use pkg::fsops::folderpolicy
+use pkg::fsops::reserved::{Audience}
+use pkg::fsops::resolve
+use pkg::index::contentindex
+use pkg::index::searchindex
+
+/// The four access tiers, weakest first.
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[json(rename_all = "lowercase")]
+pub enum AccessLevel {
+    Read
+    Write
+    Admin
+    Shell
+}
+
+impl AccessLevel {
+    /// The spelling the config file and the wire use.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AccessLevel::Read => "read"
+            AccessLevel::Write => "write"
+            AccessLevel::Admin => "admin"
+            AccessLevel::Shell => "shell"
+        }
+    }
+    /// The tier `text` names, or `None` for anything else.
+    pub fn parse(text: &str) -> Option<AccessLevel> {
+        match text {
+            "read" => Some(AccessLevel::Read)
+            "write" => Some(AccessLevel::Write)
+            "admin" => Some(AccessLevel::Admin)
+            "shell" => Some(AccessLevel::Shell)
+            _ => None
+        }
+    }
+    /// Position in the tier order, for comparisons.
+    pub fn rank(&self) -> i64 {
+        match self {
+            AccessLevel::Read => 0
+            AccessLevel::Write => 1
+            AccessLevel::Admin => 2
+            AccessLevel::Shell => 3
+        }
+    }
+    /// Whether this tier reaches `want`.
+    pub fn allows(&self, want: &AccessLevel) -> bool {
+        self.rank() >= want.rank()
+    }
+    /// Whether this tier reaches further than `other`.
+    pub fn outranks(&self, other: &AccessLevel) -> bool {
+        self.rank() > other.rank()
+    }
+    /// One tier down, which is what a second factor leaves behind.
+    pub fn capped(&self) -> AccessLevel {
+        match self {
+            AccessLevel::Shell => AccessLevel::Write
+            AccessLevel::Write => AccessLevel::Read
+            _ => *self
+        }
+    }
+}
+
+/// Who a request acts as: a name for the audit log, a tier, and the root its
+/// paths resolve under.
+#[derive(Clone)]
+pub struct Principal {
+    /// The actor an audit entry records (`anonymous`, `shared`, `token:<name>`).
+    pub name: String
+    /// The tier, or `None` for a caller with no credential at all.
+    pub level: Option<AccessLevel>
+    /// The canonical root this principal may reach.
+    pub root: String
+    /// The root recorded in audit entries.
+    pub audit_scope: String
+    pub is_token: bool
+}
+
+impl Principal {
+    /// A principal whose root is `root`.
+    pub fn new(name: &str, level: Option<AccessLevel>, root: &str) -> Principal {
+        let canonical = resolve::canonical_root(root).unwrap_or_else(fn() { root.to_string() })
+        Principal {
+            name: name.to_string(),
+            level,
+            audit_scope: canonical.clone(),
+            root: canonical,
+            is_token: false,
+        }
+    }
+    /// A principal confined to `scope` under `globalroot`.
+    ///
+    /// A scope that canonicalizes outside the root keeps its uncanonical
+    /// spelling, so the resolver refuses it rather than serving it: the
+    /// confinement fails closed.
+    pub fn scoped(
+        name: &str,
+        level: Option<AccessLevel>,
+        globalroot: &str,
+        scope: &str,
+    ) -> Principal {
+        let base = resolve::canonical_root(globalroot).unwrap_or_else(
+            fn() { globalroot.to_string() },
+        )
+        let normalized = normalize_scope(scope)
+        if normalized == "/" {
+            return Principal::new(name, level, &base)
+        }
+        let joined = format("{base}{normalized}")
+        let confined = match resolve::realpath_text(&joined) {
+            Some(canonical) => {
+                if resolve::under(&canonical, &base) {
+                    canonical
+                } else {
+                    joined
+                }
+            }
+            None => joined
+        }
+        Principal {
+            name: name.to_string(),
+            level,
+            audit_scope: confined.clone(),
+            root: confined,
+            is_token: false,
+        }
+    }
+    /// The caller a request with no credential is.
+    pub fn anonymous(serverroot: &str) -> Principal {
+        Principal::new("anonymous", None, serverroot)
+    }
+    /// Whether this principal reaches `want`.
+    pub fn allows(&self, want: &AccessLevel) -> bool {
+        match &self.level {
+            Some(found) => found.allows(want)
+            None => false
+        }
+    }
+    /// Whether this principal may read the tree.
+    ///
+    /// An unsecured server is readable by anyone; once a credential exists or
+    /// `enableprivatefiles` is set, a READ tier is required.
+    pub fn can_read(&self, reads_require_auth: bool) -> bool {
+        if !reads_require_auth {
+            return true
+        }
+        self.allows(&AccessLevel::Read)
+    }
+    /// The audience the reserved-path question is asked of.
+    pub fn audience(&self) -> Audience {
+        match &self.level {
+            Some(AccessLevel::Shell) => Audience::Shell
+            _ => Audience::Served
+        }
+    }
+    /// Whether the root is narrower than the server's own, which is what bars
+    /// a caller from server-wide state (config, shutdown, revocation).
+    pub fn is_confined(&self, globalroot: &str) -> bool {
+        let base = resolve::canonical_root(globalroot).unwrap_or_else(
+            fn() { globalroot.to_string() },
+        )
+        self.root != base
+    }
+}
+
+/// `text` as a scope under a root: `/a/../b` is `/b`, and `..` cannot climb
+/// above `/`.
+pub fn normalize_scope(text: &str) -> String {
+    let mut parts: Vec<String> = Vec::new()
+    // Split as the OS will: on Windows `a\..\..` climbs, and a scope must not.
+    for segment in paths::segments(text) {
+        if segment.is_empty() || segment == "." {
+            continue
+        }
+        if segment == ".." {
+            let _ = parts.pop()
+            continue
+        }
+        parts.push(segment.to_string())
+    }
+    let mut out = "/".to_string()
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            out.push('/')
+        }
+        out.push_str(part)
+    }
+    out
+}
+
+/// The scope a configured `root` names.
+///
+/// An absolute path that canonicalizes under the served root is taken as the
+/// remainder, so a config written with `/home/me/photos` keeps working when the
+/// root moves; anything else is read as a scope relative to the root.
+pub fn resolve_configured_root(serverroot: &str, text: &str) -> String {
+    if text.is_empty() {
+        return "/"
+    }
+    let base = resolve::canonical_root(serverroot).unwrap_or_else(fn() { serverroot.to_string() })
+    if text.starts_with('/') {
+        if let Some(canonical) = resolve::realpath_text(text) {
+            if resolve::under(&canonical, &base) && canonical.len() > base.len() {
+                return String::from(&canonical[base.len()..])
+            }
+        }
+    }
+    normalize_scope(text)
+}
+
+/// Records a mutation and does the two invalidations that must follow it.
+///
+/// This is the single choke point every mutating handler passes through, and it
+/// exists because the three side effects are one obligation, not three: a
+/// handler that remembered the audit line and forgot the invalidation left the
+/// browser showing a folder as it was before the change, and one that
+/// remembered the invalidation and forgot the audit left a change nobody made.
+/// A new handler joins all three by calling this.
+///
+/// `paths` are absolute paths that changed. They are recorded root-relative, and
+/// an absolute path outside the principal's root is recorded as its final
+/// component rather than dropped, so a scoped account cannot learn the layout
+/// from a log line.
+pub fn audit(principal: &Principal, action: &str, paths: &[String]) {
+    let mut recorded: Vec<String> = Vec::new()
+    for item in paths {
+        let path = item.as_str()
+        recorded.push(resolve::display_path(&principal.root, path))
+        // The scan cache answers a repeat listing without touching the
+        // filesystem, which is right for a page load and wrong the instant a
+        // file moves: the browser re-lists immediately after a mutation.
+        listing::invalidate(path)
+        // The same argument one layer down: a search answers from the walk it
+        // completed a moment ago, and that walk predates this change.
+        search::invalidate()
+    }
+    // A folder policy file that changed changes what is visible under it.
+    folderpolicy::clear_cache()
+    // The search index's refresh hook: a mutation makes the index stale, and
+    // the refresher revalidates it by directory mtime rather than waiting for
+    // the next scheduler tick. The paths are recorded as well as the
+    // generation, because an in-place write restamps no directory.
+    searchindex::note_changed(paths)
+    // The content index re-reads the same paths, so a `content: 1` search sees
+    // the edit rather than the file it was last read at.
+    contentindex::note_changed(paths)
+    audit::record(&principal.name, action, &principal.root, &recorded)
+}

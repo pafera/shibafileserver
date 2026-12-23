@@ -1,0 +1,94 @@
+{
+  "fixture": "listing",
+  "config": {"writepassword": "w"},
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/delete",
+      "json": {"files": ["/a.txt"]},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/newfile",
+      "json": {"filename": "/a.txt"},
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/undelete",
+      "json": {"files": ["/a.txt.deleted"]},
+      "compare": ["status", "body"]
+    },
+    {"fs": "/a.txt", "compare": ["exists"]},
+    {"fs": "/a.txt.deleted", "compare": ["exists"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/resolve",
+      "json": {
+        "operation": "undelete",
+        "conflicts": [{"source": "/a.txt.deleted", "action": "keepboth"}]
+      },
+      "compare": ["status", "body"]
+    },
+    {"fs": "/a.txt", "compare": ["exists", "content"]},
+    {"fs": "/a (Restored).txt", "compare": ["exists", "content"]},
+    {"fs": "/a.txt.deleted", "compare": ["exists"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/resolve",
+      "json": {
+        "operation": "nonsense",
+        "conflicts": [{"source": "/a.txt.deleted", "action": "skip"}]
+      },
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/resolve",
+      "json": {
+        "operation": "undelete",
+        "conflicts": [{"source": "/a.txt.deleted", "action": "nonsense"}]
+      },
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/delete",
+      "json": {"files": ["/a.txt"]},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/newfile",
+      "json": {"filename": "/a.txt"},
+      "compare": ["status", "json"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/savefile",
+      "json": {"path": "/a.txt", "content": "live"},
+      "compare": ["status", "json"]
+    },
+    {"fs": "/a.txt", "compare": ["content"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/undelete",
+      "json": {"files": ["/a.txt.deleted"]},
+      "compare": ["status", "body"]
+    },
+    {"fs": "/a.txt", "compare": ["content"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/resolve",
+      "json": {
+        "operation": "undelete",
+        "conflicts": [{"source": "/a.txt.deleted", "action": "overwrite"}]
+      },
+      "compare": ["status", "body"]
+    },
+    {"fs": "/a.txt", "compare": ["exists", "content"]},
+    {"fs": "/a.txt.deleted", "compare": ["exists"]}
+  ]
+}

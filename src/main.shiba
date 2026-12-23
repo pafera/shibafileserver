@@ -1,0 +1,188 @@
+//! The server's entry point.
+use std::io
+use std::net::TcpListener
+use std::process
+use std::sync::Arc
+use std::time::Duration
+
+use api
+use cli
+use httpcore
+
+use pkg::config::load
+use pkg::config::logging
+use pkg::config::paths
+use pkg::config::persist
+use pkg::util::log
+
+fn main() {
+    let args = cli::args()
+    // `--help`, `--version`, the subcommands and an unknown argument are all
+    // resolved before the config directory, the log file or a listener exists.
+    if let Some(code) = cli::run(&args) {
+        process::exit(code)
+    }
+    let outcome = load::load(&args)
+    logging::set_log_format(&outcome.config.logformat)
+    logging::init(&paths::config_dir())
+    let resolved = paths::resolved()
+    log::write_line(
+        &format("Configuration directory: {} ({})", resolved.dir, resolved.origin.describe()),
+    )
+    if !std::fs::exists(paths::main_config_path().as_str()) {
+        log::write_line(
+            &format(
+                "No {} found in {} — starting with defaults and NO passwords set. If this server should be password-protected, check that you launched it from the right directory or pass config=<path>.",
+                resolved.mainname,
+                resolved.dir,
+            ),
+        )
+    }
+    paths::tighten_state_file_permissions()
+    if let Some(why) = &outcome.failure {
+        eprintln("refusing to start: {why}")
+        return
+    }
+    let config = outcome.config
+    // The resolvers ask whether a path is one of the server's own, which needs
+    // the served root, the config directory and the thumbnail cache.
+    pkg::fsops::reserved::install(&config.serverroot, Some(&paths::config_dir()), &config.thumbdir)
+    // The job history is read before the first request: a job that was running
+    // when the last process died must appear as interrupted, not vanish.
+    pkg::jobs::install(&config.serverroot)
+    pkg::jobs::load()
+    persist::spawn_flusher()
+    // Which optional external tools this machine can reach. A handful of `stat`
+    // calls per tool, before the listener binds, so the first line an operator
+    // sees already says which features this machine can offer.
+    pkg::media::tools::probe_optional_tools()
+    // The format discovery runs on its own thread: it spawns one subprocess per
+    // demuxer, so the server must not wait for it, and `mediaformats` stays
+    // null until it lands.
+    pkg::media::discover::start()
+    if let Err(why) = pkg::sys::signal::install_term_handlers() {
+        eprintln("cannot install the shutdown handlers: {why}")
+    }
+    pkg::sys::signal::ignore_sigpipe()
+    let context = Arc::new(
+        httpcore::Context::with_args(&config, api::VERSION, api::SERVICENAME, args),
+    )
+    let router = Arc::new(api::router())
+    // The search index is read before the first request: a stored index is the
+    // base the first refresh revalidates, and it is not served until then.
+    pkg::index::searchindex::load(&config.serverroot)
+    // The 60 s tick: the trash purge, the abandoned-file sweeps and the
+    // auto-sync tasks.
+    pkg::jobs::scheduler::spawn(Arc::clone(&context))
+    // The search index's refresher. Separate from the tick on purpose: a long
+    // walk would otherwise delay every other maintenance job behind it.
+    pkg::index::searchindex::spawn_refresher(Arc::clone(&context))
+    // The content index: a per-file trigram signature, so a `content: 1`
+    // search opens only the files that could match.
+    pkg::index::contentindex::spawn_builder(Arc::clone(&context))
+    // Outbound webhooks and the daily release check. Both are opt-in through
+    // the config, and both hold their own thread rather than a request's.
+    pkg::webhooks::start(Arc::clone(&context))
+    pkg::updatecheck::start(Arc::clone(&context))
+    let address = format("{}:{}", config.ip, config.port)
+    let listener = match TcpListener::bind(&address) {
+        Ok(listener) => listener
+        Err(why) => {
+            eprintln("cannot listen on {address}: {why}")
+            return
+        }
+    }
+    // TLS is decided before the listener binds: a certificate that cannot be
+    // read is a startup failure, not a first-request surprise.
+    let acceptor = match pkg::tls_setup::acceptor(&config) {
+        Ok(found) => Arc::new(found)
+        Err(why) => {
+            eprintln("cannot start TLS: {why}")
+            return
+        }
+    }
+    println("{} {} on {address} serving {}", api::SERVICENAME, api::VERSION, config.serverroot)
+    announce(&config)
+    let _ = pkg::compress::archive::remove_stale_spools()
+    httpcore::run(listener, context, router, acceptor)
+    pkg::compress::archive::forget_unpacked()
+    // A tool this server started is this server's to stop. The grace is short
+    // on purpose: a shutdown that waited longer would be killed by whatever
+    // asked for it.
+    let stopped = pkg::sys::proc::terminate_children(Duration::from_secs(3))
+    if stopped > 0 {
+        log::write_line(&format("stopped {stopped} child process group(s)"))
+    }
+    pkg::jobs::save()
+    persist::flush_on_shutdown()
+    println("shutting down")
+}
+
+/// The lines an operator sees before the first request, and the browser the
+/// server may open for them.
+///
+/// Two of these exist because their absence cost someone an afternoon:
+///
+/// - The URL, because the bind address is `0.0.0.0` by default and a link built
+///   from it opens nothing. This is the address another machine can reach.
+/// - The read-only warning, because with no write credential there is no
+///   credential that reaches WRITE at all: upload, delete, rename and New
+///   Folder all answer "requires login" while the login dialog rejects every
+///   input. It was one line among thirty that never mentioned it.
+fn announce(config: &pkg::config::load::StaticConfig) {
+    let systemip = pkg::sys::host::preferred_ip()
+    let mount = if config.basepath.is_empty() {
+        String::new()
+    } else {
+        format("{}/", config.basepath)
+    }
+    let url = format("{}://{systemip}:{}{mount}", pkg::tls_setup::scheme(config), config.port)
+    println(
+        "shibafileserver is now serving {} at {}:{} with URL {url}",
+        config.serverroot,
+        config.ip,
+        config.port,
+    )
+    // The fingerprint is the only thing separating this server from an
+    // interceptor when the certificate is self-signed, so it is printed where
+    // the operator already looks rather than buried behind a menu.
+    if pkg::tls_setup::enabled(config) {
+        if let Some(fingerprint) = pkg::tls_setup::certificate_fingerprint() {
+            println("Certificate fingerprint (SHA-256): {fingerprint}")
+        }
+    }
+    if !config.write_credential_exists() {
+        println(
+            "No write credential is configured, so this server is READ-ONLY for everyone — uploads, deletes, renames and new folders will all be refused, and the login dialog will reject every password. Set one with `writepassword=<secret>` (or `writepasswordfile=<path>`), or add a `users` entry with level write.",
+        )
+        println("Open {url} to set one from the browser. From this machine no code is needed.")
+        if !config.is_secured() {
+            println(
+                "Setup code for another machine: {}",
+                pkg::features::auth_endpoints::setup_token(config),
+            )
+        }
+    }
+    // The browser opens only on a terminal: a service manager, a pipe or a
+    // test harness gets the lines above and no window.
+    let noopen = pkg::config::flags::is_on(config.flags, pkg::config::flags::DISABLE_AUTO_OPEN)
+    if noopen || !pkg::sys::host::isatty(0) {
+        return
+    }
+    let local = format("{}://127.0.0.1:{}{mount}", pkg::tls_setup::scheme(config), config.port)
+    let mut command = match std::env::consts::OS {
+        "macos" => process::Command::new("open")
+        // `start` is a `cmd` builtin, not a program. The empty argument is its
+        // window title: without it, a quoted URL would be taken as the title.
+        "windows" => {
+            let mut start = process::Command::new("cmd")
+            start.args(&["/c", "start", ""])
+            start
+        }
+        _ => process::Command::new("xdg-open")
+    }
+    command.arg(&local)
+    if let Err(why) = command.spawn() {
+        log::write_line(&format("Could not auto-open browser: {why}"))
+    }
+}

@@ -1,0 +1,113 @@
+//! The session ids the operator has revoked.
+//!
+//! An id maps to the instant the entry stops mattering, the file is written
+//! synchronously because a revocation that has not reached the disk is a cookie
+//! that still works after a crash, and the table is capped so a long-running
+//! server cannot grow it without bound.
+use std::json
+use std::sync::LazyLock
+use std::sync::Mutex
+
+use pkg::config::paths
+use pkg::config::persist
+use pkg::sys::time
+use pkg::util::log
+
+/// The state file, in the config directory.
+const FILENAME: &str = "shibafileserverrevoked.cfg"
+
+/// Short name for log lines.
+const LABEL: &str = "revoked"
+
+/// The most ids the table keeps; past it the earliest expiry goes.
+const MAX_ENTRIES: usize = 4096
+
+/// The loaded table.
+struct Revocations { ids: Vec<(String, i64)> }
+
+static STATE: LazyLock<Mutex<Revocations>> = LazyLock::new(load)
+
+/// Whether `sid` was revoked and the revocation has not expired.
+pub fn is_revoked(sid: &str, now: i64) -> bool {
+    let mut guard = STATE.lock()
+    for id in &guard.ids {
+        if id.0 == sid {
+            return id.1 > now
+        }
+    }
+    false
+}
+
+/// Revokes `sid` until `until` (unix seconds), and writes the file.
+pub fn revoke(sid: &str, until: i64) {
+    let mut guard = STATE.lock()
+    let mut replaced = false
+    for index in 0..guard.ids.len() {
+        if guard.ids[index].0 == sid {
+            guard.ids[index].1 = until
+            replaced = true
+        }
+    }
+    if !replaced {
+        guard.ids.push((sid.to_string(), until))
+    }
+    let now = time::now_unix()
+    let mut kept: Vec<(String, i64)> = Vec::new()
+    for entry in &guard.ids {
+        if entry.1 > now {
+            kept.push((entry.0.clone(), entry.1))
+        }
+    }
+    while kept.len() > MAX_ENTRIES {
+        let mut earliest = 0
+        for index in 1..kept.len() {
+            if kept[index].1 < kept[earliest].1 {
+                earliest = index
+            }
+        }
+        let _ = kept.remove(earliest)
+    }
+    guard.ids = kept
+    write(&guard.ids)
+}
+
+/// Reads the file once, on first use.
+fn load() -> Mutex<Revocations> {
+    Mutex::new(Revocations { ids: read_ids() })
+}
+
+/// The unexpired revocations in the state file.
+fn read_ids() -> Vec<(String, i64)> {
+    let mut ids: Vec<(String, i64)> = Vec::new()
+    let path = paths::state_path(FILENAME)
+    let value = persist::load_value(LABEL, &path)
+    let Some(found) = value.get("ids") else {
+        return ids
+    }
+    let Some(object) = found.as_object() else {
+        return ids
+    }
+    let now = time::now_unix()
+    for (key, entry) in object.iter() {
+        if let Some(until) = entry.as_i64() {
+            if until > now {
+                ids.push((key.clone(), until))
+            }
+        }
+    }
+    ids
+}
+
+/// Writes `ids` to the state file.
+fn write(ids: &[(String, i64)]) {
+    let mut object = json::Object::new()
+    for entry in ids {
+        object.insert(entry.0.clone(), entry.1.to_json())
+    }
+    let document = json!({"ids": object})
+    let path = paths::state_path(FILENAME)
+    let payload = persist::encode(&document, true)
+    if let Err(why) = paths::write_atomic(&path, payload.as_bytes()) {
+        log::write_line(&format("[{LABEL}] could not write {path}: {}", why.message()))
+    }
+}

@@ -1,0 +1,169 @@
+//! The leaf-name rules every create, rename, upload and extract asks before a
+//! client-named file comes into existence.
+//!
+//! Every check here answers the same shape — `Option<SfsError>` — so a caller
+//! chains them and reports the first refusal, which is what makes the messages
+//! the same everywhere.
+use pkg::config::paths
+use pkg::util::error::SfsError
+
+/// Suffix of a partially written upload.
+pub const PART_SUFFIX: &str = ".shiba-part"
+
+/// Returns true iff `path` is a soft-deleted file (ends with `.deleted`).
+/// Substring matches are deliberately rejected, so `release.deleted.txt` is not
+/// treated as soft-deleted.
+pub fn is_soft_deleted(path: &str) -> bool {
+    path.ends_with(".deleted")
+}
+
+/// True for a leaf name the server reserves for its own files: `.shiba-*`
+/// (staging), `.shibapolicy`, `*.deleted` (trash) and `*.shiba-part` (staging).
+///
+/// Compared case-insensitively, because APFS and NTFS treat `.ShibaPolicy` as
+/// the policy file, and trailing dots and spaces are ignored because Windows
+/// strips them.
+pub fn is_reserved_name(name: &str) -> bool {
+    let lower = fold(name)
+    lower == ".shibapolicy" || lower.starts_with(".shiba-") || lower.ends_with(".deleted") ||
+        lower.ends_with(PART_SUFFIX)
+}
+
+/// `name` with trailing dots and spaces dropped, in lower case.
+fn fold(name: &str) -> String {
+    name.trim_end_matches(&['.', ' ']).to_ascii_lowercase()
+}
+
+/// [`is_reserved_name`] over every component of a request path, as the typed
+/// refusal a create or rename destination returns.
+pub fn reserved_name_error(path: &str) -> Option<SfsError> {
+    let flat = path.replace("\\", "/")
+    for part in flat.split('/') {
+        if is_reserved_name(part) {
+            return Some(
+                SfsError::invalid_request(
+                    &format("{part} is a name this server reserves for its own files"),
+                ),
+            )
+        }
+    }
+    None
+}
+
+/// The leading-`-` rule: a name beginning with `-` could later be passed as a
+/// bare positional argument to a tool this server shells out to and be misread
+/// as a flag.
+pub fn dash_prefixed_name_error(path: &str) -> Option<SfsError> {
+    let flat = path.replace("\\", "/")
+    for part in flat.split('/') {
+        if part.starts_with("-") {
+            return Some(
+                SfsError::invalid_request(
+                    &format(
+                        "{part} starts with a dash, which some tools would read as a command-line flag",
+                    ),
+                ),
+            )
+        }
+    }
+    None
+}
+
+/// A control character (newline, tab, ESC…) in a name to create: such names
+/// forge log lines and break line-based tools.
+pub fn control_char_name_error(path: &str) -> Option<SfsError> {
+    if has_control(path) {
+        return Some(SfsError::invalid_request("names cannot contain control characters"))
+    }
+    None
+}
+
+/// [`dash_prefixed_name_error`] or [`control_char_name_error`]: the checks
+/// every create and rename destination applies.
+pub fn unsafe_new_name_error(path: &str) -> Option<SfsError> {
+    let dash = dash_prefixed_name_error(path)
+    if let Some(err) = dash {
+        return Some(err)
+    }
+    control_char_name_error(path)
+}
+
+/// A leaf name whose extension `disallowuploadtypes` refuses.
+///
+/// By extension rather than by sniffing bytes: the bytes are not available when
+/// the name is chosen (an upload streams to a staging file and publishes at the
+/// end), and the question an operator answers is about the name. This is not
+/// the defence against a stored `.html` executing in this origin — that is
+/// `harden_file_response`, which runs on every file body.
+pub fn disallowed_type_error(name: &str, disallowed: &[String]) -> Option<SfsError> {
+    if disallowed.len() == 0 {
+        return None
+    }
+    let Some(found) = extension_of(name) else {
+        return None
+    }
+    let extension = found.to_ascii_lowercase()
+    if extension.is_empty() {
+        return None
+    }
+    for allowed in disallowed {
+        if allowed.as_str() == extension.as_str() {
+            return Some(
+                SfsError::invalid_request(
+                    &format("{extension} files are not accepted on this server"),
+                ),
+            )
+        }
+    }
+    None
+}
+
+/// The extension of `name`, without its dot, or `None` when it has none.
+fn extension_of(name: &str) -> Option<String> {
+    let base = match paths::last_separator(&name) {
+        Some(at) => &name[at + 1..]
+        None => name
+    }
+    match base.rfind('.') {
+        Some(at) => {
+            if at + 1 >= base.len() {
+                None
+            } else {
+                Some(String::from(&base[at + 1..]))
+            }
+        }
+        None => None
+    }
+}
+
+/// Whether `text` holds a control character (C0, DEL or C1).
+fn has_control(text: &str) -> bool {
+    let bytes = text.as_bytes()
+    for (index, &byte) in bytes.iter().enumerate() {
+        if byte < b' ' || byte == 127 {
+            return true
+        }
+        // C1 controls arrive as U+0080..U+009F, i.e. 0xC2 0x80..0x9F.
+        if byte == 194 && index + 1 < bytes.len() && bytes[index + 1] >= 128 &&
+            bytes[index + 1] <= 159 {
+            return true
+        }
+    }
+    false
+}
+
+/// The original path for a soft-deleted file, or `None` when the input is not
+/// soft-deleted or stripping the suffix would leave a directory-shaped path.
+pub fn undeleted_path(path: &str) -> Option<String> {
+    let stripped = path.strip_suffix(".deleted")?
+    if stripped.is_empty() || stripped.ends_with('/') {
+        return None
+    }
+    Some(stripped.to_string())
+}
+
+#[test]
+fn a_name_that_ends_in_a_non_ascii_character_is_checked() {
+    assert(!is_reserved_name("caf\u{e9}"), "an ordinary name")
+    assert(is_reserved_name("caf\u{e9}.deleted. "), "trailing dots and spaces are ignored")
+}

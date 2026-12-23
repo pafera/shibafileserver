@@ -1,0 +1,840 @@
+//! `/_fileapi/combine` — one file built out of several selected ones.
+//!
+//! The sibling of Convert: Convert takes a selection and produces one output
+//! PER input, Combine takes a selection and produces one output FROM them, in
+//! the order the browser listed them.
+//!
+//! Which tool does the work follows from what was selected (`combine_kind`), so a
+//! mixed selection is refused rather than half-done. Gated by the same
+//! `DISABLE_TRANSCODE` flag as Convert — one toggle for the whole
+//! media-processing feature.
+use std::json
+use std::process::Command
+use std::time::Duration
+
+use pkg::features::page
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::httpcore::app::Context
+use pkg::httpcore::ndjson
+use pkg::httpcore::ndjson::Emitter
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::media::classify
+use pkg::media::combine
+use pkg::media::generate
+use pkg::media::tools
+use pkg::media::transcode
+use pkg::sys::fs
+use pkg::sys::proc
+use pkg::sys::rand
+use pkg::util::error::SfsError
+use pkg::util::percent
+
+/// How much of a probe's output is kept.
+const PROBE_OUTPUT_CAP: usize = 256 * 1024
+
+/// The suffix each kind's output gets, so the result sorts beside its inputs.
+const IMAGE_SUFFIX: &str = " - combined.webp"
+
+const VIDEO_SUFFIX: &str = " - combined.mp4"
+
+const PDF_SUFFIX: &str = " - combined.pdf"
+
+/// One resolved input: the path the client named, and where it actually is.
+///
+/// The client's spelling is echoed back on the `f` lines so an error lands on the
+/// row the user selected rather than on an absolute path they never typed.
+struct Input {
+    clientpath: String
+    decoded: String
+    fullpath: String
+    /// The forced ImageMagick input coder, filled in by
+    /// [`image_input_decoder`] once the head has been read.
+    decoder: String
+}
+
+/// An image, measured.
+struct ImageMeasure {
+    input: Input
+    width: u32
+    height: u32
+}
+
+/// A video, probed.
+struct VideoMeasure {
+    input: Input
+    info: combine::VideoInfo
+}
+
+// =====================================================================
+/// `POST /_fileapi/combine`.
+pub fn combinefiles(context: &Context, request: &mut Request) -> Response {
+    let body = request.read_json_default().map_err(
+        fn(why) { ndjson::stream_refusal(context, &why.message) },
+    )?
+    let Some(object) = body.as_object() else {
+        return ndjson::stream_refusal(
+            context,
+            "the request body was empty, too large, or unreadable",
+        )
+    }
+    let files = file_list(object).map_err(
+        fn(why) { ndjson::stream_refusal(context, &why.message) },
+    )?
+    let background = match int_field(object, "background") {
+        Ok(found) => found != 0
+        Err(why) => return ndjson::stream_refusal(context, &why.message)
+    }
+    let serverroot = page::served_root(context, request)
+    let flags = context.config().flags
+    let audience = request.principal.audience()
+    let title = combine::combine_job_title(&files)
+    let work_files = files.clone()
+    let work_root = serverroot.clone()
+    let work = Box::new(
+        move fn(emitter: Emitter) {
+            let kind = match combine::combine_kind(&work_files) {
+                Ok(found) => found
+                Err(message) => {
+                    emitter.err(&message)
+                    emitter.done(-1 as i64)
+                    return
+                }
+            }
+            let code = match kind {
+                combine::CombineKind::Image => {
+                    combine_images(&emitter, &work_root, flags, audience, &work_files)
+                }
+                combine::CombineKind::Video => {
+                    combine_videos(&emitter, &work_root, flags, audience, &work_files)
+                }
+                combine::CombineKind::Pdf => {
+                    combine_pdfs(&emitter, &work_root, flags, audience, &work_files)
+                }
+            }
+            emitter.done(code as i64)
+        },
+    )
+    if background {
+        // The job carries its file list: the browser's checklist is built from
+        // it, so a job row with no files reads as a job that is doing nothing.
+        return ndjson::job_response(context, "combine", &title, files, &serverroot, work)
+    }
+    ndjson::streaming_response(context, work)
+}
+
+/// The files this request asks for, in order, empties dropped.
+///
+/// Only the list spelling is accepted: combining one file is not a thing anyone
+/// can have asked for, so there is no older client to keep working here.
+fn file_list(object: &json::Object) -> Result<Vec<String>, SfsError> {
+    let mut known = 0
+    if object.contains_key("filepaths") {
+        known += 1
+    }
+    if object.contains_key("background") {
+        known += 1
+    }
+    if object.contains_key("csrf_token") {
+        known += 1
+    }
+    if object.len() > known {
+        return Err(
+            SfsError::new(
+                "invalid-request",
+                "the request body names a field this endpoint does not take",
+            ),
+        )
+    }
+    let mut files: Vec<String> = Vec::new()
+    if let Some(value) = object.get("filepaths") {
+        let items = value.as_array().ok_or_else(
+            fn() { SfsError::invalid_request("invalid type for `filepaths`: expected an array") },
+        )?
+        for item in items {
+            let Some(text) = item.as_str() else {
+                return Err(
+                    SfsError::invalid_request("invalid type for `filepaths[]`: expected a string"),
+                )
+            }
+            if !text.is_empty() {
+                files.push(text.to_string())
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// An integer field, or zero when absent.
+fn int_field(object: &json::Object, name: &str) -> Result<i64, SfsError> {
+    match object.get(name) {
+        Some(found) => {
+            match found.as_i64() {
+                Some(number) => Ok(number)
+                None => {
+                    Err(
+                        SfsError::invalid_request(
+                            &format("invalid type for `{name}`: expected an integer"),
+                        ),
+                    )
+                }
+            }
+        }
+        None => Ok(0)
+    }
+}
+
+// =====================================================================
+/// Resolves one request path to a file this server may read.
+fn resolve_input(serverroot: &str, flags: i64, audience: Audience, filepath: &str) -> Result<
+    Input,
+    SfsError,
+> {
+    let Ok(decoded) = percent::decode(filepath) else {
+        return Err(SfsError::new("invalid-path", "Invalid path"))
+    }
+    let fullpath = resolve::read_with_flags(serverroot, &decoded, flags, audience).ok_or_else(
+        fn() { SfsError::not_found() },
+    )?
+    Ok(
+        Input {
+            clientpath: filepath.to_string(),
+            decoded,
+            fullpath,
+            decoder: String::new(),
+        },
+    )
+}
+
+/// The refusal that keeps an image out of ImageMagick's hands.
+///
+/// The same pair of checks `/_thumbnailer` and `convertimage` apply: extension and
+/// magic bytes, because ImageMagick picks its input coder by SNIFFING the bytes,
+/// so an SVG saved as `holiday.png` still reaches rsvg and resolves any
+/// `file:///…` href written inside it.
+fn image_input_decoder(input: &Input) -> Result<String, SfsError> {
+    let (_, extension) = transcode::split_extension(&input.fullpath)
+    let extension = extension.to_lowercase()
+    let message = format(
+        "Unsupported: {} is a format ImageMagick renders through an external delegate and cannot be combined.",
+        input.clientpath,
+    )
+    if !classify::thumbnailable_image(&extension) {
+        return Err(SfsError::new("unsupported", message))
+    }
+    let head = generate::read_file_head(&input.fullpath)
+    if classify::looks_like_delegated_format(&head) {
+        return Err(SfsError::new("unsupported", message))
+    }
+    match classify::magick_input_decoder(&extension, &head) {
+        Some(found) => Ok(found)
+        None => Err(SfsError::new("unsupported", message))
+    }
+}
+
+// =====================================================================
+/// Runs a short-lived command and returns its stdout.
+///
+/// These are probes whose answer is the point, not progress the user watches. A
+/// missing tool is recorded in the same registry every other spawn uses, so the
+/// failure names the tool and what its absence costs instead of reading as a
+/// problem with the file the user just selected.
+fn run_capture(program: &str, args: &[String]) -> Result<String, String> {
+    let mut command = Command::new(program)
+    // A probed input may only open local files.
+    if program == "ffprobe" {
+        command.args(&["-protocol_whitelist", "file"])
+    }
+    if program == "magick" {
+        if let Some(dir) = generate::magick_configure_path() {
+            let _set = command.env("MAGICK_CONFIGURE_PATH", &dir)
+        }
+    }
+    command.args(as_refs(args).as_slice())
+    command.process_group(0)
+    let output = match proc::run_capture(
+        &mut command,
+        Duration::from_secs(combine::PROBE_TIMEOUT_SECS),
+        PROBE_OUTPUT_CAP,
+    ) {
+        Ok(found) => found
+        Err(why) => {
+            return match why.kind() {
+                std::io::ErrorKind::NotFound => {
+                    tools::note_missing(program)
+                    Err(tools::describe_missing(program))
+                }
+                _ => Err(format("could not run {program}: {why}"))
+            }
+        }
+    }
+    if output.timed_out {
+        return Err(format("{program} did not answer within {}s", combine::PROBE_TIMEOUT_SECS))
+    }
+    if output.code != 0 {
+        let text = String::from_utf8_lossy(&output.stderr)
+        return Err(text.trim().to_string())
+    }
+    let text = String::from_utf8_lossy(&output.stdout)
+    Ok(String::from(text))
+}
+
+/// The `&str` view of a `Vec<String>`, for the spawn APIs that take `&[&str]`.
+fn as_refs(args: &[String]) -> Vec<&str> {
+    let mut refs: Vec<&str> = Vec::new()
+    for arg in args {
+        refs.push(arg)
+    }
+    refs
+}
+
+/// `magick identify -format "%w %h"` on one input.
+///
+/// The limits must FOLLOW the subcommand: `magick -limit … identify` is read as
+/// `magick convert` with a file called `identify`.
+fn identify_size(input: &Input) -> Result<(u32, u32), SfsError> {
+    let mut args: Vec<String> = Vec::new()
+    args.push("identify")
+    for magick_limit in &generate::MAGICK_LIMITS {
+        args.push(magick_limit.to_string())
+    }
+    args.push("-format")
+    args.push("%w %h")
+    args.push(format("{}:{}", input.decoder, input.fullpath))
+    let text = run_capture("magick", args.as_slice()).map_err(
+        fn(why) { SfsError::unsupported(&why) },
+    )?
+    let parts: Vec<&str> = text.split_whitespace().collect()
+    if parts.len() < 2 {
+        return Err(SfsError::unsupported(&format("Cannot read the size of {}", input.clientpath)))
+    }
+    let Ok(width) = parts[0].parse::<u32>() else {
+        return Err(SfsError::unsupported(&format("Cannot read the size of {}", input.clientpath)))
+    }
+    let Ok(height) = parts[1].parse::<u32>() else {
+        return Err(SfsError::unsupported(&format("Cannot read the size of {}", input.clientpath)))
+    }
+    Ok((width, height))
+}
+
+/// Reads a video's codec, geometry and audio shape.
+///
+/// Three `ffprobe` calls rather than one JSON document: each asks one question,
+/// and the answers are already in the shape the comparison needs. `csv=p=0` prints
+/// no header, so the output is the fields alone.
+fn probe_video(input: &Input) -> Result<combine::VideoInfo, SfsError> {
+    if classify::is_ffmpeg_script(&input.fullpath) {
+        return Err(SfsError::unsupported("a playlist or concat script, not media"))
+    }
+    let mut args: Vec<String> = Vec::new()
+    args.push("-v")
+    args.push("error")
+    args.push("-select_streams")
+    args.push("v:0")
+    args.push("-show_entries")
+    args.push("stream=codec_name,width,height,pix_fmt,r_frame_rate,duration")
+    args.push("-of")
+    args.push("csv=p=0")
+    args.push(input.fullpath.clone())
+    let video = run_capture("ffprobe", args.as_slice()).map_err(
+        fn(why) { SfsError::unsupported(&why) },
+    )?
+    let fields: Vec<&str> = video.trim().split(',').collect()
+    if fields.len() < 5 {
+        return Err(
+            SfsError::unsupported(
+                &format("{} has no video stream this server can read.", input.clientpath),
+            ),
+        )
+    }
+    let Ok(width) = fields[1].trim().parse::<i32>() else {
+        return Err(SfsError::unsupported(&format("Cannot read the size of {}", input.clientpath)))
+    }
+    let Ok(height) = fields[2].trim().parse::<i32>() else {
+        return Err(SfsError::unsupported(&format("Cannot read the size of {}", input.clientpath)))
+    }
+    // An input with no audio stream answers with an empty line and a successful
+    // exit, which is a fact about the file rather than a failure to probe it.
+    let mut audioargs: Vec<String> = Vec::new()
+    audioargs.push("-v")
+    audioargs.push("error")
+    audioargs.push("-select_streams")
+    audioargs.push("a:0")
+    audioargs.push("-show_entries")
+    audioargs.push("stream=codec_name,sample_rate,channels")
+    audioargs.push("-of")
+    audioargs.push("csv=p=0")
+    audioargs.push(input.fullpath.clone())
+    let audio = run_capture("ffprobe", audioargs.as_slice()).unwrap_or_default()
+    let audiofields: Vec<&str> = audio.trim().split(',').collect()
+    let acodec = match audiofields.first() {
+        Some(found) => String::from(*found)
+        None => String::new()
+    }
+    let mut sample_rate = String::new()
+    if audiofields.len() > 1 {
+        sample_rate = audiofields[1].to_string()
+    }
+    let mut channels = String::new()
+    if audiofields.len() > 2 {
+        channels = audiofields[2].to_string()
+    }
+    let mut durationargs: Vec<String> = Vec::new()
+    durationargs.push("-v")
+    durationargs.push("error")
+    durationargs.push("-show_entries")
+    durationargs.push("format=duration")
+    durationargs.push("-of")
+    durationargs.push("csv=p=0")
+    durationargs.push(input.fullpath.clone())
+    let mut duration: Option<f64> = None
+    if let Ok(found) = run_capture("ffprobe", durationargs.as_slice()) {
+        if let Ok(seconds) = found.trim().parse::<f64>() {
+            duration = Some(seconds)
+        }
+    }
+    let mut video_duration: Option<f64> = None
+    if fields.len() > 5 {
+        if let Ok(seconds) = fields[5].trim().parse::<f64>() {
+            video_duration = Some(seconds)
+        }
+    }
+    Ok(
+        combine::VideoInfo {
+            vcodec: fields[0].to_string(),
+            width,
+            height,
+            pix_fmt: fields[3].to_string(),
+            fps: fields[4].to_string(),
+            acodec,
+            sample_rate,
+            channels,
+            duration,
+            video_duration,
+        },
+    )
+}
+
+// =====================================================================
+/// Combines images into one animated WebP.
+///
+/// Two passes. The first measures every input, because the frames must share one
+/// canvas and the canvas has to be known before the first one is drawn; the second
+/// rescales and centre-fits each input into that canvas, one `magick` per input,
+/// so the overlay's per-file rows track real work. The last row assembles them.
+fn combine_images(
+    emitter: &Emitter,
+    serverroot: &str,
+    flags: i64,
+    audience: Audience,
+    files: &[String],
+) -> i32 {
+    let n = files.len()
+    emitter.info(&format("🖼️ Measuring {n} images…"))
+    let mut inputs: Vec<Option<ImageMeasure>> = Vec::new()
+    let mut errors: Vec<Option<SfsError>> = Vec::new()
+    for file in files {
+        match measure_image(serverroot, flags, audience, file) {
+            Ok(found) => {
+                inputs.push(Some(found))
+                errors.push(None)
+            }
+            Err(why) => {
+                inputs.push(None)
+                errors.push(Some(why))
+            }
+        }
+    }
+    // The canvas fits the largest of each dimension, so no image is cropped away
+    // by a canvas smaller than it. Computed before any frame is drawn, which is
+    // why pass one exists.
+    let mut canvas_width = 0
+    let mut canvas_height = 0
+    for input in &inputs {
+        if let Some(found) = input {
+            if found.width > canvas_width {
+                canvas_width = found.width
+            }
+            if found.height > canvas_height {
+                canvas_height = found.height
+            }
+        }
+    }
+    let Some(workdir) = frames_dir(serverroot) else {
+        emitter.err("Could not create a working directory")
+        return -1
+    }
+    let mut frames: Vec<String> = Vec::new()
+    let mut anyerror = false
+    for step in 0..files.len() {
+        let filepath = files[step].clone()
+        emitter.file_start(step, &filepath)
+        let mut code = -1
+        match &inputs[step] {
+            Some(found) => {
+                let frame = format("{workdir}/frame{step:04}.png")
+                emitter.info(
+                    &format(
+                        "🖼️ {filepath}: {}x{} → {canvas_width}x{canvas_height}",
+                        found.width,
+                        found.height,
+                    ),
+                )
+                let mut command = Command::new("magick")
+                command.args(&generate::MAGICK_LIMITS)
+                if let Some(dir) = generate::magick_configure_path() {
+                    let _set = command.env("MAGICK_CONFIGURE_PATH", &dir)
+                }
+                let mut args: Vec<String> = Vec::new()
+                args.push(format("{}:{}", found.input.decoder, found.input.fullpath))
+                args.push("-auto-orient")
+                args.push("-resize")
+                args.push(format("{canvas_width}x{canvas_height}^"))
+                args.push("-gravity")
+                args.push("center")
+                args.push("-extent")
+                args.push(format("{canvas_width}x{canvas_height}"))
+                args.push(frame.clone())
+                command.args(as_refs(args.as_slice()).as_slice())
+                code = emitter.run_command("magick", &mut command)
+                if code == 0 {
+                    frames.push(frame)
+                }
+            }
+            None => {
+                if let Some(why) = &errors[step] {
+                    emitter.item_err(&filepath, why.code, &why.message)
+                }
+            }
+        }
+        emitter.file_done(step, &filepath, code as i64)
+        if code != 0 {
+            anyerror = true
+        }
+    }
+    if anyerror || frames.is_empty() {
+        emitter.err("Not every image could be prepared, so nothing was combined.")
+        let _gone = fs::remove_tree(&workdir)
+        return -1
+    }
+    let Some(found) = &inputs[0] else {
+        let _gone = fs::remove_tree(&workdir)
+        return -1
+    }
+    let first = &found.input
+    let relative_output = combine::combine_relative_name(&first.decoded, IMAGE_SUFFIX)
+    let (filestem, _) = transcode::split_extension(&first.fullpath)
+    let outpath = match transcode::validate_convert_output(
+        &filestem,
+        &format("{filestem}{IMAGE_SUFFIX}"),
+        serverroot,
+        &first.decoded,
+        audience,
+    ) {
+        Ok(found) => found
+        Err(why) => {
+            emitter.item_err(&relative_output, why.code, &why.message)
+            let _gone = fs::remove_tree(&workdir)
+            return -1
+        }
+    }
+    emitter.file_start(n, &relative_output)
+    emitter.info(&format("🎞️ Writing {relative_output} from {n} frames…"))
+    let mut command = Command::new("magick")
+    command.args(&generate::MAGICK_LIMITS)
+    if let Some(dir) = generate::magick_configure_path() {
+        let _set = command.env("MAGICK_CONFIGURE_PATH", &dir)
+    }
+    let mut fixed: Vec<String> = Vec::new()
+    fixed.push("-delay")
+    fixed.push(combine::WEBP_FRAME_DELAY.to_string())
+    fixed.push("-loop")
+    fixed.push("0")
+    fixed.push("-quality")
+    fixed.push("85")
+    command.args(as_refs(fixed.as_slice()).as_slice())
+    for item in &frames {
+        command.arg(item)
+    }
+    command.arg(&outpath)
+    let code = emitter.run_command("magick", &mut command)
+    emitter.file_done(n, &relative_output, code as i64)
+    if code == 0 {
+        emitter.info(&format("✅ Wrote {relative_output}"))
+    }
+    let _gone = fs::remove_tree(&workdir)
+    code
+}
+
+/// Resolves, refuses delegates for, and measures one image.
+fn measure_image(serverroot: &str, flags: i64, audience: Audience, filepath: &str) -> Result<
+    ImageMeasure,
+    SfsError,
+> {
+    let mut input = resolve_input(serverroot, flags, audience, filepath)?
+    input.decoder = image_input_decoder(&input)?
+    let (width, height) = identify_size(&input)?
+    Ok(
+        ImageMeasure {
+            input,
+            width,
+            height,
+        },
+    )
+}
+
+/// A private directory for the frames, inside the served tree so it is on the
+/// same filesystem as the output, and named so no listing shows it.
+fn frames_dir(serverroot: &str) -> Option<String> {
+    let dir = resolve::join(serverroot, &format(".shiba-combine-{}", rand::hex_text(6)))
+    match fs::mkdir(&dir, 0o700) {
+        Ok(_) => Some(dir)
+        Err(_) => None
+    }
+}
+
+// =====================================================================
+/// Combines videos into one file, in one ffmpeg pass over the originals.
+fn combine_videos(
+    emitter: &Emitter,
+    serverroot: &str,
+    flags: i64,
+    audience: Audience,
+    files: &[String],
+) -> i32 {
+    let n = files.len()
+    emitter.info(&format("🔎 Probing {n} videos…"))
+    let mut inputs: Vec<Option<VideoMeasure>> = Vec::new()
+    let mut errors: Vec<Option<SfsError>> = Vec::new()
+    for file in files {
+        let probed = probe_measure(serverroot, flags, audience, file)
+        match probed {
+            Ok(found) => {
+                inputs.push(Some(found))
+                errors.push(None)
+            }
+            Err(why) => {
+                inputs.push(None)
+                errors.push(Some(why))
+            }
+        }
+    }
+    // The canvas: the largest width and height, rounded down to even (as `tohevc`
+    // does) because 4:2:0 refuses an odd dimension.
+    let mut width = 0
+    let mut height = 0
+    let mut fps = String::new()
+    for input in &inputs {
+        if let Some(found) = input {
+            if found.info.width > width {
+                width = found.info.width
+            }
+            if found.info.height > height {
+                height = found.info.height
+            }
+            if fps.is_empty() {
+                fps = found.info.fps.clone()
+            }
+        }
+    }
+    width -= width % 2
+    height -= height % 2
+    if combine::unusable_fps(&fps) {
+        fps = combine::FALLBACK_FPS.to_string()
+    }
+    // The `-i` list for the one ffmpeg that does the work, and one segment
+    // descriptor per file: which input to read, and — for a source with no audio
+    // of its own — how much silence to give it.
+    let mut ffmpeg_inputs: Vec<String> = Vec::new()
+    let mut segments: Vec<combine::Segment> = Vec::new()
+    let mut anyerror = false
+    for (step, item) in files.iter().enumerate() {
+        let filepath = item.clone()
+        emitter.file_start(step, &filepath)
+        let mut code = -1
+        match &inputs[step] {
+            Some(found) => {
+                ffmpeg_inputs.push(found.input.fullpath.clone())
+                if found.info.has_audio() {
+                    emitter.info(
+                        &format(
+                            "🔁 {filepath}: {} → {width}x{height} @{fps}",
+                            found.info.describe(),
+                        ),
+                    )
+                    segments.push(
+                        combine::Segment {
+                            input: ffmpeg_inputs.len() - 1,
+                            silence: None,
+                        },
+                    )
+                } else {
+                    emitter.info(&format("🔇 {filepath}: no audio — adding a silent track"))
+                    segments.push(
+                        combine::Segment {
+                            input: ffmpeg_inputs.len() - 1,
+                            silence: Some(combine::silence_length(&found.info)),
+                        },
+                    )
+                }
+                code = 0
+            }
+            None => {
+                if let Some(why) = &errors[step] {
+                    emitter.item_err(&filepath, why.code, &why.message)
+                }
+            }
+        }
+        emitter.file_done(step, &filepath, code as i64)
+        if code != 0 {
+            anyerror = true
+        }
+    }
+    if anyerror || segments.len() != n {
+        emitter.err("Not every video could be prepared, so nothing was combined.")
+        return -1
+    }
+    let Some(found) = &inputs[0] else {
+        return -1
+    }
+    let first = &found.input
+    let relative_output = combine::combine_relative_name(&first.decoded, VIDEO_SUFFIX)
+    let (filestem, _) = transcode::split_extension(&first.fullpath)
+    let outpath = match transcode::validate_convert_output(
+        &filestem,
+        &format("{filestem}{VIDEO_SUFFIX}"),
+        serverroot,
+        &first.decoded,
+        audience,
+    ) {
+        Ok(found) => found
+        Err(why) => {
+            emitter.item_err(&relative_output, why.code, &why.message)
+            return -1
+        }
+    }
+    emitter.file_start(n, &relative_output)
+    emitter.info(&format("🔗 Concatenating {n} videos into {relative_output}…"))
+    let args = combine::build_concat_filter_args(
+        &ffmpeg_inputs,
+        &segments,
+        width,
+        height,
+        &fps,
+        &outpath,
+    )
+    let safe = match classify::ffmpeg_safe_args(as_refs(args.as_slice()).as_slice()) {
+        Ok(found) => found
+        Err(why) => {
+            emitter.err(&why)
+            return -1
+        }
+    }
+    let mut command = Command::new("ffmpeg")
+    command.args(as_refs(safe.as_slice()).as_slice())
+    let code = emitter.run_command("ffmpeg", &mut command)
+    emitter.file_done(n, &relative_output, code as i64)
+    if code == 0 {
+        emitter.info(&format("✅ Wrote {relative_output}"))
+    }
+    code
+}
+
+/// Resolves and probes one video.
+fn probe_measure(serverroot: &str, flags: i64, audience: Audience, filepath: &str) -> Result<
+    VideoMeasure,
+    SfsError,
+> {
+    let input = resolve_input(serverroot, flags, audience, filepath)?
+    let info = probe_video(&input)?
+    Ok(
+        VideoMeasure {
+            input,
+            info,
+        },
+    )
+}
+
+// =====================================================================
+/// Combines PDFs into one, with `pdfunite`.
+///
+/// A row per input even though there is no per-input work: resolving and accepting
+/// each one is real, and the checklist is how the user confirms the order they are
+/// about to be merged in.
+fn combine_pdfs(
+    emitter: &Emitter,
+    serverroot: &str,
+    flags: i64,
+    audience: Audience,
+    files: &[String],
+) -> i32 {
+    let n = files.len()
+    let mut inputs: Vec<Option<Input>> = Vec::new()
+    let mut errors: Vec<Option<SfsError>> = Vec::new()
+    for file in files {
+        match resolve_input(serverroot, flags, audience, file) {
+            Ok(found) => {
+                inputs.push(Some(found))
+                errors.push(None)
+            }
+            Err(why) => {
+                inputs.push(None)
+                errors.push(Some(why))
+            }
+        }
+    }
+    let mut anyerror = false
+    for (step, file) in files.iter().enumerate() {
+        let filepath = file.clone()
+        emitter.file_start(step, &filepath)
+        let mut code = 0
+        if let None = &inputs[step] {
+            if let Some(why) = &errors[step] {
+                emitter.item_err(&filepath, why.code, &why.message)
+            }
+            code = -1
+            anyerror = true
+        }
+        emitter.file_done(step, &filepath, code as i64)
+    }
+    if anyerror {
+        emitter.err("Not every PDF could be read, so nothing was combined.")
+        return -1
+    }
+    let Some(first) = &inputs[0] else {
+        return -1
+    }
+    let relative_output = combine::combine_relative_name(&first.decoded, PDF_SUFFIX)
+    let (filestem, _) = transcode::split_extension(&first.fullpath)
+    let outpath = match transcode::validate_convert_output(
+        &filestem,
+        &format("{filestem}{PDF_SUFFIX}"),
+        serverroot,
+        &first.decoded,
+        audience,
+    ) {
+        Ok(found) => found
+        Err(why) => {
+            emitter.item_err(&relative_output, why.code, &why.message)
+            return -1
+        }
+    }
+    emitter.file_start(n, &relative_output)
+    emitter.info(&format("📄 Merging {n} PDFs into {relative_output}…"))
+    let mut command = Command::new("pdfunite")
+    let mut at = 0
+    while at < inputs.len() {
+        if let Some(found) = &inputs[at] {
+            command.arg(&found.fullpath)
+        }
+        at += 1
+    }
+    command.arg(&outpath)
+    let code = emitter.run_command("pdfunite", &mut command)
+    emitter.file_done(n, &relative_output, code as i64)
+    if code == 0 {
+        emitter.info(&format("✅ Wrote {relative_output}"))
+    }
+    code
+}

@@ -1,0 +1,67 @@
+//! Timestamps in the spellings the wire and the log use.
+//!
+//! `std::time::DateTime` already has the civil calendar and every format the
+//! port needs, so this only names them.
+use std::time
+use std::time::{DateTime, SystemTime}
+
+/// The IMF-fixdate form of `at`, always in GMT: `Last-Modified`,
+/// `If-Modified-Since` and the log's rotation stamps.
+pub fn http_date(at: SystemTime) -> String {
+    DateTime::from_system_time_utc(at).to_http_date()
+}
+
+/// RFC 3339 of `at`, in UTC.
+pub fn rfc3339(at: SystemTime) -> String {
+    DateTime::from_system_time_utc(at).to_rfc3339()
+}
+
+/// `%Y-%m-%d %H:%M:%S%.3f` in UTC.
+pub fn log_stamp_utc(at: SystemTime) -> String {
+    DateTime::from_system_time_utc(at).format("%Y-%m-%d %H:%M:%S.%3f")
+}
+
+/// `%Y-%m-%d %H:%M:%S%.3f` in the local zone, which is what the log uses.
+pub fn log_stamp(at: SystemTime) -> String {
+    DateTime::from_system_time_local(at).format("%Y-%m-%d %H:%M:%S.%3f")
+}
+
+/// `%Y-%m-%d %H:%M:%S` in the local zone.
+pub fn local_seconds(at: SystemTime) -> String {
+    DateTime::from_system_time_local(at).format("%Y-%m-%d %H:%M:%S")
+}
+
+/// `YYYY-MM-DD` in the local zone.
+pub fn iso_date(at: SystemTime) -> String {
+    DateTime::from_system_time_local(at).format("%Y-%m-%d")
+}
+
+/// The instant an HTTP date names, in any of the three forms the protocol
+/// allows.
+pub fn parse_http_date(text: &str) -> Option<SystemTime> {
+    match DateTime::parse_http_date(text) {
+        Ok(found) => {
+            Some(found.to_system_time())
+        }
+        Err(_) => {
+            None
+        }
+    }
+}
+
+/// The instant `text` names as RFC 3339.
+pub fn parse_rfc3339(text: &str) -> Option<SystemTime> {
+    match DateTime::parse_rfc3339(text) {
+        Ok(found) => {
+            Some(found.to_system_time())
+        }
+        Err(_) => {
+            None
+        }
+    }
+}
+
+/// The instant `seconds` after the Unix epoch.
+pub fn from_unix(seconds: i64) -> SystemTime {
+    DateTime::from_unix(seconds, 0).to_system_time()
+}

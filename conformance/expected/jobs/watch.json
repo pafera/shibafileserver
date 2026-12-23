@@ -1,0 +1,8 @@
+[
+  {"status": 200},
+  {"status": 200},
+  {"header Content-Type": "application/x-ndjson", "lines": [{"id": "ID", "t": "j"}, {"l": "[1/2] Deleting /a.txt…", "t": "i"}, {"l": "[2/2] Deleting /z9.txt…", "t": "i"}, {"l": "✅ Deleted 2 file(s)", "t": "i"}, {"c": 0, "t": "d"}, {"c": 0, "t": "d"}], "status": 200},
+  {"lines": [{"id": "ID", "t": "j"}, {"l": "✅ Deleted 2 file(s)", "t": "i"}, {"c": 0, "t": "d"}, {"c": 0, "t": "d"}], "status": 200},
+  {"lines": [{"l": "That job is no longer available", "t": "x"}, {"c": -1, "t": "d"}], "status": 200},
+  {"lines": [{"l": "Invalid request: missing field `id`", "t": "x"}, {"c": -1, "t": "d"}], "status": 200}
+]

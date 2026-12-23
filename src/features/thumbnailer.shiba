@@ -1,0 +1,279 @@
+//! `GET /_thumbnailer{tail:.*}`: the tile behind every gallery.
+//!
+//! The route is READ tier and cache-first: a gallery of N images re-enters it N
+//! times, and the overwhelmingly common outcome is that the thumbnail already
+//! exists and is fresh, so that path is answered without touching a tool.
+//!
+//! Four branches, because four different tools are the only ones that read these
+//! formats at all: ImageMagick for an allowlisted raster, `pdftoppm` for a PDF
+//! (never ImageMagick — that reaches Ghostscript), `ffmpegthumbnailer`/`ffmpeg`
+//! for a video, and LibreOffice-then-`pdftoppm` for an office document.
+use std::json
+use std::path::Path
+
+use pkg::features::page
+use pkg::features::serve
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::media::classify
+use pkg::media::generate
+use pkg::media::inflight
+use pkg::media::slots
+use pkg::media::thumbcache
+use pkg::sys::fs
+use pkg::util::percent
+
+/// Caching policy for a generated thumbnail.
+///
+/// `private`, not `public`: a thumbnail is derived from a user file and may be
+/// scoped to one account, so a shared proxy must not hold it. The age is an hour
+/// rather than a week because the thumbnail URL carries the source path but not
+/// its mtime — a replaced file keeps its URL, so the window is how long a stale
+/// tile can survive.
+const THUMBNAIL_CACHE_CONTROL: &str = "private, max-age=3600"
+
+/// The handler.
+pub fn thumbnailer(context: &Context, request: &mut Request) -> Response {
+    let tail = request.param("tail").unwrap_or("/")
+    // The request path is decoded once to strip its leading slash, then the
+    // rest is decoded again, strictly: a name that holds a literal `%` passes
+    // the first step and is refused by the second.
+    let Ok(once) = percent::decode_lenient(tail) else {
+        return Response::json(400, &error_body(&format("Invalid path encoding for {tail}")))
+    }
+    let normalized = if once.starts_with('/') {
+        String::from(&once[1..])
+    } else {
+        once
+    }
+    let Ok(decodedpath) = percent::decode(&normalized) else {
+        return Response::json(400, &error_body(&format("Invalid path encoding for {tail}")))
+    }
+    let config = context.config()
+    let source_extension = extension_of(&decodedpath)
+    // Decided BEFORE the cache check, because the cache check is the fast path
+    // and it has to look for the file that would actually have been written.
+    // It depends on the media class, not on one setting: ImageMagick writes WebP
+    // natively, and `ffmpegthumbnailer` writes JPEG and PNG and nothing else.
+    let thumbsuffix = suffix_for(&source_extension, &config.text("thumbnailformat", ""))
+    let serverroot = page::served_root(context, request)
+    // Resolve first, through the full resolver, on the fast path too: it is what
+    // applies `.shibapolicy` `hidden` and the reservation to a thumbnail that is
+    // already cached.
+    let Some(fullpath) = resolve::read_with_flags(
+        &serverroot,
+        &decodedpath,
+        config.flags,
+        Audience::Served,
+    ) else {
+        return Response::json(404, &error_body(&format("Could not find {tail}")))
+    }
+    // Keyed by the RESOLVED path relative to the global root: the scope-relative
+    // spelling collided across accounts, and the raw request text could carry
+    // `..` out of the cache.
+    let Some(thumbrel) = thumbcache::cache_relpath(&config.serverroot, &fullpath) else {
+        return Response::json(404, &error_body(&format("Could not find {tail}")))
+    }
+    let thumbpath = format("{}/{thumbrel}{thumbsuffix}", config.thumbdir)
+    let may_read = page::may_read(context, request)
+    // Fast path: a 0-byte thumb is a failed-generation stub, so it is left for the
+    // slow path to remove and regenerate.
+    if fresh(&thumbpath, &fullpath) {
+        if !may_read {
+            return read_refusal()
+        }
+        return serve_cached(context, request, &thumbpath)
+    }
+    if !is_file(&fullpath) {
+        return Response::text(404, "Not found")
+    }
+    // A thumbnail of a file the listing hides is the same disclosure by another
+    // route, so the read gate applies before any generation.
+    if !may_read {
+        return read_refusal()
+    }
+    if let Some(response) = refresh_cached_thumb(context, request, &thumbpath, &fullpath, tail) {
+        return response
+    }
+    // In-flight dedup: a second request for this exact thumbnail waits for the
+    // first rather than spawning a second tool that races on the same output.
+    // Held until this function returns, which is what makes the claim mean
+    // "someone is generating this right now".
+    // Generation waits on a tool: leave the worker pool.
+    let _ = std::net::detach()
+    let held = inflight::claim_or_wait(&thumbpath)
+    if held.is_none() {
+        if is_file(&thumbpath) {
+            return serve_cached(context, request, &thumbpath)
+        }
+        return Response::text(404, "Not found")
+    }
+    // The pool is chosen by media class, so a cheap `magick` resize never queues
+    // behind an expensive `ffmpeg` keyframe extraction. The lookup therefore has
+    // to happen BEFORE the acquire.
+    let video = classify::transcodable_video(&source_extension)
+    let _slot = slots::acquire(video)
+    let mut produced: Option<String> = None
+    if classify::thumbnailable_image(&source_extension) {
+        produced = generate::image_thumb(&fullpath, &source_extension, &thumbpath, thumbsuffix)
+    } else if classify::is_pdf_extension(&source_extension) {
+        let _made = generate::pdf_thumb(&fullpath, &thumbpath)
+    } else if video {
+        let _made = generate::video_thumb(&fullpath, &thumbpath)
+    } else if classify::is_office_extension(&source_extension) {
+        let pdfpath = format("{}/{thumbrel}.pdf", config.thumbdir)
+        let _made = generate::office_thumb(&fullpath, &source_extension, &pdfpath, &thumbpath)
+    }
+    let servable = match produced {
+        Some(found) => Some(found)
+        None => {
+            if is_file(&thumbpath) {
+                Some(thumbpath.clone())
+            } else {
+                None
+            }
+        }
+    }
+    match servable {
+        Some(path) => {
+            // A new thumbnail landed in the cache, so it may now be over its byte
+            // budget. Arm the tick's prune pass rather than walking the cache here.
+            thumbcache::mark_dirty()
+            serve_cached(context, request, &path)
+        }
+        None => Response::text(404, "Not found")
+    }
+}
+
+/// Clears a stub or stale cached thumbnail, or serves a fresh one.
+fn refresh_cached_thumb(
+    context: &Context,
+    request: &Request,
+    thumbpath: &str,
+    fullpath: &str,
+    path: &str,
+) -> Option<Response> {
+    let Some(found) = Path::new(thumbpath).parent() else {
+        return Some(Response::json(400, &error_body(&format("Invalid thumbnail path for {path}"))))
+    }
+    let parent = found.as_str().to_string()
+    if let Err(why) = fs::mkdir_all(&parent) {
+        return Some(
+            Response::json(500, &error_body(&format("Could not create thumbnail directory: {why}"))),
+        )
+    }
+    // A previous generator may have left a 0-byte stub behind on failure, and
+    // without this sweep the check below would serve those zero bytes forever as
+    // a broken-image icon.
+    generate::drop_empty_thumb(thumbpath)
+    if is_file(thumbpath) {
+        if fresh(thumbpath, fullpath) {
+            return Some(serve_cached(context, request, thumbpath))
+        }
+        // Stale: removed so the generation branch re-runs.
+        let _ = fs::unlink(thumbpath)
+    }
+    None
+}
+
+/// Serves a finished thumbnail file, with the private cache policy.
+pub fn serve_cached(context: &Context, request: &Request, thumbpath: &str) -> Response {
+    let mut response = serve::serve_file_trusted(context, request, thumbpath, "/_thumbnailer")
+    if response.status == 200 {
+        response.set_header("Cache-Control", THUMBNAIL_CACHE_CONTROL)
+    }
+    response
+}
+
+/// The refusal for a caller who may not read.
+fn read_refusal() -> Response {
+    Response::json(
+        403,
+        &error_body("This server requires authentication to read files. Please login first."),
+    )
+}
+
+/// A `{"error": …}` body, which is what this route answers.
+fn error_body(message: &str) -> json::Value {
+    json!({"error": message})
+}
+
+/// Whether the thumbnail at `thumbpath` is a fresh, non-empty tile of `source`.
+fn fresh(thumbpath: &str, source: &str) -> bool {
+    let Ok(thumbmeta) = fs::stat(thumbpath) else {
+        return false
+    }
+    let Ok(srcmeta) = fs::stat(source) else {
+        return false
+    }
+    thumbmeta.is_file() && thumbmeta.len() > 0 && srcmeta.is_file() &&
+        fs::mtime_secs(&thumbmeta) > fs::mtime_secs(&srcmeta)
+}
+
+fn is_file(path: &str) -> bool {
+    match fs::stat(path) {
+        Ok(found) => found.is_file()
+        Err(_) => false
+    }
+}
+
+/// The lowercase extension of `path`, or the empty string.
+fn extension_of(path: &str) -> String {
+    match Path::new(path).extension() {
+        Some(found) => found.to_lowercase()
+        None => String::new()
+    }
+}
+
+/// The suffix a thumbnail of this source will be written with.
+///
+/// Images get WebP by default — a 256×256 tile is roughly a third smaller than
+/// the JPEG, which on the primary target (a phone caching its own camera roll) is
+/// the difference the byte budget is fighting over. `thumbnailformat=jpg` opts
+/// back out, and an ImageMagick that cannot write WebP falls back on its own.
+///
+/// Video keeps JPEG unconditionally, and that is a fact about the tool rather
+/// than a preference: `ffmpegthumbnailer` picks its encoder from the output
+/// extension and supports JPEG and PNG only. PDF keeps it too — `pdftoppm` writes
+/// JPEG, PNG or PPM.
+pub fn suffix_for(extension: &str, format: &str) -> &'static str {
+    if !classify::thumbnailable_image(extension) {
+        return generate::JPEG_SUFFIX
+    }
+    match format {
+        "jpg" => generate::JPEG_SUFFIX
+        "jpeg" => generate::JPEG_SUFFIX
+        _ => generate::WEBP_SUFFIX
+    }
+}
+
+#[test]
+fn the_suffix_follows_the_media_class_and_the_setting() {
+    assert(suffix_for("png", "") == generate::WEBP_SUFFIX, "an image gets WebP by default")
+    assert(suffix_for("png", "jpg") == generate::JPEG_SUFFIX, "and JPEG when asked")
+    assert(suffix_for("png", "jpeg") == generate::JPEG_SUFFIX, "either spelling")
+    assert(suffix_for("mp4", "") == generate::JPEG_SUFFIX, "a video keeps JPEG")
+    assert(suffix_for("pdf", "") == generate::JPEG_SUFFIX, "so does a PDF")
+    assert(suffix_for("docx", "") == generate::JPEG_SUFFIX, "and an office document")
+}
+
+#[test]
+fn a_thumbnail_is_private_and_revalidatable() {
+    assert(THUMBNAIL_CACHE_CONTROL.contains("private"), "no shared proxy may hold it")
+    assert(!THUMBNAIL_CACHE_CONTROL.contains("public"), "and it says so plainly")
+    assert(
+        !THUMBNAIL_CACHE_CONTROL.contains("immutable"),
+        "the URL does not change when its source does, so immutable would pin a stale tile",
+    )
+    assert(THUMBNAIL_CACHE_CONTROL.contains("max-age="), "without an age every tile revalidates")
+}
+
+#[test]
+fn the_extension_is_lowercased_and_may_be_missing() {
+    assert(extension_of("/a/B.PNG") == "png", "the extension is folded")
+    assert(extension_of("/a/noext") == "", "a name with no dot has none")
+    assert(extension_of("/a/b.tar.gz") == "gz", "the last component wins")
+}

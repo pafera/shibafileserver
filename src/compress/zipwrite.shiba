@@ -1,0 +1,312 @@
+//! Streams files into a ZIP through `flate::zip::Writer`.
+//!
+//! The package picks store or deflate (`Method::Deflated`) and writes ZIP64
+//! records for entries of 4 GiB or more; this module walks the sources and
+//! feeds the writer's bytes to a `ChunkSink` in 256 KiB chunks.
+use std::fs::File
+use std::io
+use std::io::Read
+
+use flate::zip::Method
+use flate::zip::Writer
+
+use pkg::fsops::reserved::Audience
+use pkg::fsops::walk::WalkOptions
+use pkg::fsops::walk::Walker
+
+/// Bytes accumulated before a chunk is pushed to the response.
+const CHUNK_BYTES: usize = 256 * 1024
+
+/// A single entry may not exceed this depth of directory recursion.
+pub const MAX_DEPTH: usize = 64
+
+/// One item to pack: where it is on disk and what it is called in the archive.
+#[derive(Clone)]
+pub struct Source {
+    pub disk: String
+    pub entry: String
+}
+
+/// Where the archive's bytes go.
+pub trait ChunkSink {
+    /// Writes `bytes`; false means the client hung up and the work should stop.
+    fn push(&mut self, bytes: &[u8]) -> bool
+}
+
+/// An `io::Write` that batches into chunks for a `ChunkSink`.
+struct SinkWriter<'a> {
+    sink: &'a mut dyn ChunkSink
+    buffer: Vec<u8>
+}
+
+impl<'a> SinkWriter<'a> {
+    /// Pushes what is buffered.
+    fn drain(&mut self) -> bool {
+        if self.buffer.is_empty() {
+            return true
+        }
+        let chunk = std::mem::take(&mut self.buffer)
+        self.sink.push(&chunk)
+    }
+}
+
+impl<'a> io::Write for SinkWriter<'a> {
+    fn write(&mut self, bytes: &[u8]) -> Result<usize, io::Error> {
+        self.buffer.extend_from_slice(bytes)
+        if self.buffer.len() >= CHUNK_BYTES && !self.drain() {
+            return Err(io::Error::other("the client hung up"))
+        }
+        Ok(bytes.len())
+    }
+}
+
+/// Whether an archive entry name is one this server may mint or extract.
+///
+/// A selection of `a/../b` would otherwise produce an entry literally named
+/// `../b`: a zip-slip archive generated at READ tier and handed to whoever
+/// downloads it, including a share-link recipient.
+pub fn entry_name_is_safe(name: &str) -> bool {
+    if name.is_empty() || name.starts_with('~') {
+        return false
+    }
+    for ch in name.chars() {
+        let code = ch as u32
+        if code < 0x20 || code == 0x7f {
+            return false
+        }
+    }
+    if name.starts_with('\\') || name.contains(":\\") {
+        return false
+    }
+    if name.starts_with('/') {
+        return false
+    }
+    let mut parts = name.split('/')
+    loop {
+        let Some(part) = parts.next() else {
+            break
+        }
+        if part == ".." {
+            return false
+        }
+    }
+    true
+}
+
+/// `entry_name` respelled for an archive, or `None` when it must not be minted.
+pub fn safe_entry_name(entry_name: &str) -> Option<String> {
+    let slashed = entry_name.replace('\\', "/")
+    let name = slashed.trim_start_matches('/')
+    if !entry_name_is_safe(name) {
+        return None
+    }
+    Some(name.to_string())
+}
+
+// ---------------------------------------------------------------------------
+/// Writes every source into one archive, expanding directories.
+///
+/// False means the sink refused a chunk (the client hung up) or a file could
+/// not be read, so the caller stops rather than packing an archive nobody wants.
+pub fn write_archive(sources: &[Source], sink: &mut dyn ChunkSink) -> bool {
+    let mut writer = Writer::to(
+        SinkWriter {
+            sink,
+            buffer: Vec::with_capacity(CHUNK_BYTES),
+        },
+    )
+    for source in sources {
+        let Ok(meta) = std::fs::metadata(source.disk.as_str()) else {
+            continue
+        }
+        if meta.is_dir() {
+            if !add_directory(&mut writer, source) {
+                return false
+            }
+        } else if !add_file(&mut writer, &source.disk, &source.entry) {
+            return false
+        }
+    }
+    match writer.finish() {
+        Ok(mut out) => out.drain()
+        Err(_) => false
+    }
+}
+
+/// Adds a directory and every file under it.
+///
+/// Hidden subtrees are pruned by the walker's own policy check, and links are
+/// never followed: a symlink pointing outside the served tree would otherwise
+/// be dereferenced and its target copied into the archive.
+fn add_directory(writer: &mut Writer<SinkWriter>, source: &Source) -> bool {
+    let mut options = WalkOptions::new(true, Audience::Served)
+    options.max_depth = MAX_DEPTH
+    let mut walker = Walker::new(&source.disk, options)
+    loop {
+        let Some(entry) = walker.next() else {
+            break
+        }
+        if !entry.is_file {
+            continue
+        }
+        // The walker keeps the separator after the root: a child arrives as `/name`.
+        let relative = entry.relative.trim_start_matches('/')
+        if relative.is_empty() {
+            continue
+        }
+        let name = format("{}/{relative}", source.entry)
+        if !add_file(writer, &entry.path, &name) {
+            return false
+        }
+    }
+    true
+}
+
+/// Adds one file; an unsafe name or an unopenable file is skipped.
+fn add_file(writer: &mut Writer<SinkWriter>, disk: &str, entry_name: &str) -> bool {
+    let Some(name) = safe_entry_name(entry_name) else {
+        return true
+    }
+    let Ok(mut file) = File::open(disk) else {
+        return true
+    }
+    let size = match file.metadata() {
+        Ok(meta) => meta.len()
+        Err(_) => 0
+    }
+    if writer.start_file_sized(&name, Method::Deflated, 0, size).is_err() {
+        return false
+    }
+    let mut chunk = [0u8; 65536]
+    loop {
+        let Ok(got) = file.read(&mut chunk) else {
+            return false
+        }
+        if got == 0 {
+            break
+        }
+        if writer.write(&chunk[..got]).is_err() {
+            return false
+        }
+    }
+    writer.end_file().is_ok()
+}
+
+// ---------------------------------------------------------------------------
+/// A sink that keeps the bytes, for the tests.
+struct VecSink { bytes: Vec<u8> }
+
+impl ChunkSink for VecSink {
+    fn push(&mut self, bytes: &[u8]) -> bool {
+        self.bytes.extend_from_slice(bytes)
+        true
+    }
+}
+
+/// Whether entry `index` was written with no compression.
+fn is_stored(archive: &flate::zip::Archive, index: usize) -> bool {
+    match archive.entry(index).method {
+        flate::zip::Method::Stored => true
+        _ => false
+    }
+}
+
+/// A fresh directory under the temp dir, canonicalized after it exists.
+fn scratch(tag: &str) -> String {
+    let base = format(
+        "{}",
+        std::fs::TempDir::with_prefix(&format("sfs-zip-{tag}-")).unwrap().keep(),
+    )
+    pkg::fsops::resolve::display_root(&base)
+}
+
+#[test]
+fn unsafe_entry_names_are_refused() {
+    assert(entry_name_is_safe("a/b.txt"), "a plain relative name")
+    assert(!entry_name_is_safe("../evil"), "a parent component")
+    assert(!entry_name_is_safe("a/../b"), "a parent in the middle")
+    assert(!entry_name_is_safe("/etc/passwd"), "an absolute path")
+    assert(!entry_name_is_safe("~/x"), "a home-relative path")
+    assert(!entry_name_is_safe(""), "an empty name")
+    assert(!entry_name_is_safe("a\u{7f}b"), "a control character")
+    assert(safe_entry_name("/a.txt").unwrap() == "a.txt", "a leading slash is trimmed")
+    assert(safe_entry_name("a\\b.txt").unwrap() == "a/b.txt", "a backslash becomes a slash")
+}
+
+#[test]
+fn an_archive_round_trips_through_the_reader() {
+    let dir = scratch("round")
+    assert(std::fs::write(format("{dir}/a.txt").as_str(), b"hello\n").is_ok(), "a small text file")
+    let mut zeros: Vec<u8> = Vec::new()
+    for index in 0..4000 {
+        zeros.push(97)
+    }
+    assert(std::fs::write(format("{dir}/big.txt").as_str(), &zeros).is_ok(), "a compressible file")
+    assert(std::fs::create_dir(format("{dir}/sub").as_str()).is_ok(), "a folder")
+    assert(
+        std::fs::write(format("{dir}/sub/c.jpg").as_str(), b"\xff\xd8\xff\xe0jpegbytes").is_ok(),
+        "a jpeg",
+    )
+    let sources = Vec::from(
+        &[
+            Source {
+                disk: format("{dir}/a.txt"),
+                entry: "a.txt",
+            },
+            Source {
+                disk: format("{dir}/big.txt"),
+                entry: "big.txt",
+            },
+            Source {
+                disk: format("{dir}/sub"),
+                entry: "sub",
+            },
+        ],
+    )
+    let mut sink = VecSink { bytes: Vec::new() }
+    assert(write_archive(&sources, &mut sink), "the archive was written")
+    let archive = match flate::zip::Archive::new(&sink.bytes) {
+        Ok(found) => found
+        Err(why) => panic(why.message())
+    }
+    assert(archive.len() == 3, "three entries, and no directory entry")
+    let mut names: Vec<String> = Vec::new()
+    let mut at = 0
+    while at < archive.len() {
+        names.push(archive.entry(at).name.clone())
+        at += 1
+    }
+    assert(names[0] == "a.txt", "the first name")
+    assert(names[2] == "sub/c.jpg", "a walked entry keeps its folder")
+    assert(!is_stored(&archive, 1), "4000 a's deflate")
+    assert(is_stored(&archive, 2), "a jpeg is already compressed")
+    assert(archive.entry(1).size == 4000, "the recorded size")
+    assert(archive.read(1, 1 << 20).unwrap() == zeros, "the bytes come back")
+    assert(
+        archive.read(2, 1 << 20).unwrap() == Vec::from(&b"\xff\xd8\xff\xe0jpegbytes"[..]),
+        "and the jpeg's",
+    )
+}
+
+#[test]
+fn an_empty_file_is_a_stored_entry_of_no_bytes() {
+    let dir = scratch("empty")
+    assert(std::fs::write(format("{dir}/empty.bin").as_str(), b"").is_ok(), "an empty file")
+    let sources = Vec::from(
+        &[
+            Source {
+                disk: format("{dir}/empty.bin"),
+                entry: "empty.bin",
+            },
+        ],
+    )
+    let mut sink = VecSink { bytes: Vec::new() }
+    assert(write_archive(&sources, &mut sink), "the archive was written")
+    let archive = match flate::zip::Archive::new(&sink.bytes) {
+        Ok(found) => found
+        Err(why) => panic(why.message())
+    }
+    assert(archive.len() == 1, "one entry")
+    assert(archive.entry(0).size == 0, "no bytes")
+    assert(archive.read(0, 1 << 20).unwrap().is_empty(), "and reading it gives none")
+}

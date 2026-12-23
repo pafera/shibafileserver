@@ -1,0 +1,495 @@
+//! The command line: `--help`/`-h`, `--version`/`-V`, the subcommands, and
+//! rejecting an argument nothing recognises — all resolved before
+//! `config::paths` runs, so before any config parse, log file or listener.
+//!
+//! A typo used to be silently ignored, so `disbaledelete` started an
+//! unrestricted server and a typo in `serverroot=` looked identical to success.
+//! This module is the one place that judges an argument.
+use std::env
+use std::fs
+use std::io
+use std::json
+use std::process
+
+use pkg::api
+use pkg::config::flags
+use pkg::config::keys
+use pkg::config::paths
+use pkg::crypto::argon2
+use pkg::sys::rand
+use pkg::util::base32
+use pkg::util::percent
+
+/// Every subcommand keyword recognised before the configuration is loaded.
+/// A caller here has no business judging what follows one of these — a path, a
+/// peer address — only the subcommand's own parser does.
+const SUBCOMMANDS: [&str; 17] = [
+    "doctor",
+    "--doctor",
+    "--check",
+    "backup",
+    "--backup",
+    "restore",
+    "--restore",
+    "newtoken",
+    "--newtoken",
+    "peerpins",
+    "--peerpins",
+    "newtotp",
+    "--newtotp",
+    "install-service",
+    "--install-service",
+    "setpassword",
+    "--setpassword",
+]
+
+/// The bundled `--help` text, PaferaFileServer's text under this name.
+pub fn help_text() -> String {
+    let mut out = String::new()
+    out.push_str(&format("ShibaFileServer {}\n", api::VERSION))
+    out.push_str("A self-contained, cross-platform file server with a browser UI.\n")
+    out.push_str("\n")
+    out.push_str("USAGE:\n")
+    out.push_str("    shibafileserver [key=value ...] [flag ...]\n")
+    out.push_str("    shibafileserver <subcommand> [args...]\n")
+    out.push_str("\n")
+    out.push_str("COMMON ARGUMENTS (key=value):\n")
+    out.push_str("    serverroot=<path>       directory to serve\n")
+    out.push_str("    port=<n>                listen port (default 9999)\n")
+    out.push_str("    hostname=<name>         display name advertised over mDNS\n")
+    out.push_str("    readpasswordfile=<path>   READ-tier password, read from a file\n")
+    out.push_str("    writepasswordfile=<path>  WRITE-tier password, read from a file\n")
+    out.push_str("    adminpasswordfile=<path>  ADMIN-tier password, read from a file\n")
+    out.push_str("    shellpasswordfile=<path>  SHELL-tier password, read from a file\n")
+    out.push_str("    config=<path>           config directory or file\n")
+    out.push_str("\n")
+    out.push_str(
+        "`readpassword=<pw>` (and write/admin/shell) also work, but a password on the command line is visible to every local user in `ps` and lands in shell history — prefer the `*passwordfile=` forms above, or persist one with `shibafileserver setpassword <level>`.\n",
+    )
+    out.push_str("\n")
+    out.push_str(
+        "Every key `settings::CONFIG_KEYS` declares is accepted this way; see docs/configuration.md for the full list.\n",
+    )
+    out.push_str("\n")
+    out.push_str("FLAGS (bare, no `=`):\n")
+    out.push_str(
+        "    disabledelete, disablepermanentdelete, enablewebdav, restrictsymlinktargets, ... — see `SiteConfig::ALL` in docs/configuration.md for the full table.\n",
+    )
+    out.push_str("\n")
+    out.push_str("SUBCOMMANDS:\n")
+    out.push_str("    doctor [args...]        report on the resolved configuration and exit\n")
+    out.push_str("    backup [path]           archive every state file and exit\n")
+    out.push_str("    restore <path>          restore state files from an archive and exit\n")
+    out.push_str("    newtoken                mint an API token and exit\n")
+    out.push_str("    peerpins [forget <ip>]  list or drop pinned peer certificates\n")
+    out.push_str("    newtotp                 mint a shell second-factor secret and exit\n")
+    out.push_str("    install-service [path]  print a service-manager unit for this install\n")
+    out.push_str(
+        "    setpassword <level>     persist a password (read/write/admin/shell) from stdin\n",
+    )
+    out.push_str("\n")
+    out.push_str("shibafileserver --help | -h      show this text and exit\n")
+    out.push_str("shibafileserver --version | -V   show the version and exit\n")
+    out
+}
+
+fn contains(args: &[String], needle: &str) -> bool {
+    for arg in args {
+        if *arg == needle {
+            return true
+        }
+    }
+    false
+}
+
+fn is_subcommand(arg: &str) -> bool {
+    for &subcommand in &SUBCOMMANDS {
+        if subcommand == arg {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `arg` is a `key=value` pair or bare flag this build actually reads —
+/// the same two shapes the settings parser accepts, so this can never be
+/// stricter than what already works.
+pub fn is_known_server_argument(arg: &str) -> bool {
+    match arg.find('=') {
+        Some(at) => {
+            let key = &arg[..at]
+            // `config=` is resolved by `config::paths` before `CONFIG_KEYS` is
+            // ever consulted, so it is not in that table.
+            if key == "config" {
+                return true
+            }
+            keys::kind_of(key).is_some()
+        }
+        None => {
+            flags::bit_of(arg).is_some()
+        }
+    }
+}
+
+/// Every spelling this module itself judges, for the "did you mean"
+/// suggestion.
+fn known_spellings() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = Vec::new()
+    for index in 0..keys::CONFIG_KEYS.len() {
+        names.push(keys::CONFIG_KEYS[index].0)
+    }
+    for &flag in &flags::FLAGS {
+        names.push(flag.0)
+    }
+    for &subcommand in &SUBCOMMANDS {
+        names.push(subcommand)
+    }
+    names.push("--help")
+    names.push("-h")
+    names.push("--version")
+    names.push("-V")
+    names.push("config")
+    names.sort()
+    names.dedup()
+    names
+}
+
+/// Levenshtein edit distance — small inputs only, so the classic table is
+/// plenty.
+pub fn edit_distance(a: &str, b: &str) -> usize {
+    let left: Vec<char> = a.chars().collect()
+    let right: Vec<char> = b.chars().collect()
+    let mut row: Vec<usize> = Vec::new()
+    let mut j = 0
+    while j <= right.len() {
+        row.push(j)
+        j += 1
+    }
+    let mut i = 1
+    while i <= left.len() {
+        let mut previous = row[0]
+        row[0] = i
+        j = 1
+        while j <= right.len() {
+            let current = row[j]
+            if left[i - 1] == right[j - 1] {
+                row[j] = previous
+            } else {
+                let mut least = previous
+                if row[j] < least {
+                    least = row[j]
+                }
+                if row[j - 1] < least {
+                    least = row[j - 1]
+                }
+                row[j] = 1 + least
+            }
+            previous = current
+            j += 1
+        }
+        i += 1
+    }
+    row[right.len()]
+}
+
+/// The closest known spelling to `arg` (the part before `=`, if any), when it
+/// is close enough that guessing wrong would still be useful — within a third
+/// of the word's own length, and at least distance 1 so an exact match never
+/// suggests itself.
+pub fn suggest(arg: &str) -> Option<String> {
+    let candidate = match arg.find('=') {
+        Some(at) => &arg[..at]
+        None => arg
+    }
+    let candidate = trim_dashes(candidate)
+    let mut best: Option<String> = None
+    let mut best_distance = 0
+    let names: Vec<&'static str> = known_spellings()
+    for &known in &names {
+        let distance = edit_distance(candidate, trim_dashes(known))
+        let limit = known.len() / 3
+        let allowed = if limit < 1 {
+            1
+        } else {
+            limit
+        }
+        if distance < 1 || distance > allowed {
+            continue
+        }
+        if best.is_none() || distance < best_distance {
+            best = Some(known.to_string())
+            best_distance = distance
+        }
+    }
+    best
+}
+
+fn trim_dashes(text: &str) -> &str {
+    text.trim_start_matches('-')
+}
+
+/// Resolves `--help`, `--version`, a subcommand and an unrecognised argument.
+/// `Some(code)` means the process is done and must exit with `code`; `None`
+/// means continue starting normally.
+///
+/// Must run before `config::paths` and everything after it. `--help` is checked
+/// ahead of the unknown-argument rejection so `--help port=abc` still shows the
+/// text instead of complaining about `port=abc`.
+pub fn run(args: &[String]) -> Option<i32> {
+    if contains(args, "--help") || contains(args, "-h") {
+        print("{}", help_text())
+        return Some(0)
+    }
+    if contains(args, "--version") || contains(args, "-V") {
+        println("ShibaFileServer {}", api::VERSION)
+        return Some(0)
+    }
+    // A recognised subcommand owns every argument after it; those are not
+    // server arguments and this function has no basis for judging them.
+    let mut index = 0
+    while index < args.len() {
+        let arg = args[index].as_str()
+        if is_subcommand(arg) {
+            return Some(dispatch(arg, args))
+        }
+        index += 1
+    }
+    index = 0
+    while index < args.len() {
+        let arg = args[index].as_str()
+        if !is_known_server_argument(arg) {
+            eprintln("shibafileserver: unrecognized argument '{arg}'")
+            if let Some(found) = suggest(arg) {
+                eprintln("  did you mean '{found}'?")
+            }
+            eprintln("Run 'shibafileserver --help' for the list of accepted arguments.")
+            return Some(2)
+        }
+        index += 1
+    }
+    None
+}
+
+fn dispatch(name: &str, args: &[String]) -> i32 {
+    match name {
+        "doctor" | "--doctor" | "--check" => return pkg::doctor::run(args)
+        "backup" | "--backup" => return pkg::backup::run_backup(args)
+        "restore" | "--restore" => return pkg::backup::run_restore(args)
+        "peerpins" | "--peerpins" => return pkg::peerpins::run(args)
+        "install-service" | "--install-service" => {
+            // The loader narrates what it did — a migration, a fresh session
+            // key — and this command's output is an artefact an operator pastes
+            // into a file. The lines are true and belong in the server's log,
+            // not inside a unit definition.
+            pkg::util::log::set_writer(silent_line)
+            let outcome = pkg::config::load::load(args)
+            let resolved = pkg::service::resolve(
+                args,
+                &outcome.config.serverroot,
+                outcome.config.port as i64,
+            )
+            return pkg::service::run(args, &resolved)
+        }
+        "setpassword" => return run_setpassword(args, "setpassword")
+        "--setpassword" => return run_setpassword(args, "--setpassword")
+        "newtoken" => {
+            return if print_new_token() {
+                0
+            } else {
+                1
+            }
+        }
+        "--newtoken" => {
+            return if print_new_token() {
+                0
+            } else {
+                1
+            }
+        }
+        "newtotp" => {
+            return if print_new_secret() {
+                0
+            } else {
+                1
+            }
+        }
+        "--newtotp" => {
+            return if print_new_secret() {
+                0
+            } else {
+                1
+            }
+        }
+        _ => {}
+    }
+    eprintln("The {name} subcommand is not built yet.")
+    0
+}
+
+/// A writer that drops every line, for a subcommand whose stdout is an artefact.
+fn silent_line(_line: &str) {}
+
+/// The config key each tier's password is stored under.
+pub fn config_key_for(level: &str) -> Option<&'static str> {
+    let lowered = level.to_lowercase()
+    match lowered {
+        "read" => Some("readpassword")
+        "write" => Some("writepassword")
+        "admin" => Some("adminpassword")
+        "shell" => Some("shellpassword")
+        _ => None
+    }
+}
+
+/// `setpassword <level>`: persist a password from stdin, so the value never
+/// sits in `argv` where `ps` shows it to every local user.
+fn run_setpassword(args: &[String], keyword: &str) -> i32 {
+    let mut position = 0
+    let mut found = None
+    while position < args.len() {
+        if args[position] == keyword {
+            found = Some(position)
+            break
+        }
+        position += 1
+    }
+    let Some(at) = found else {
+        return 2
+    }
+    let Some(found) = args.get(at + 1) else {
+        eprintln("setpassword needs a level: read, write, admin or shell")
+        return 2
+    }
+    let level = found.clone()
+    let Some(key) = config_key_for(&level) else {
+        eprintln("setpassword needs a level: read, write, admin or shell")
+        return 2
+    }
+    eprint("Password for {key} (not masked on a terminal — pipe it in from a script instead): ")
+    let stdin = io::stdin()
+    let mut lines = stdin.lines()
+    let Some(Ok(password)) = lines.next() else {
+        eprintln("Could not read a password from stdin.")
+        return 1
+    }
+    // Only the line ending is stripped: leading and trailing spaces in a
+    // password are significant and a caller who piped them in meant them.
+    let password = trim_line_endings(&password)
+    if password.is_empty() {
+        eprintln(
+            "No password given — nothing was changed. An empty line does not clear a password; use the settings UI (submit a JSON null for {key}) to remove one.",
+        )
+        return 1
+    }
+    let Some(hashed) = argon2::hash_password(&password) else {
+        eprintln("Could not hash the password.")
+        return 1
+    }
+    let configpath = paths::main_config_path()
+    let mut document = match fs::read_to_string(configpath.as_str()) {
+        Ok(text) => {
+            json::parse(&text).unwrap_or_else(fn(_) { json!({}) })
+        }
+        Err(_) => json!({})
+    }
+    match &mut document {
+        json::Value::Object(object) => {
+            object.insert(key.to_string(), json::Value::String(hashed))
+        }
+        _ => {
+            eprintln("{configpath} does not hold a JSON object; refusing to overwrite it.")
+            return 1
+        }
+    }
+    let payload = format("{}\n", json::to_string_pretty(&document))
+    if let Err(why) = paths::write_atomic(&configpath, payload.as_bytes()) {
+        eprintln("Could not write {configpath}: {}", why.message())
+        return 1
+    }
+    println("{key} saved to {configpath}.")
+    0
+}
+
+fn trim_line_endings(text: &str) -> String {
+    text.trim_end_matches(&['\n', '\r']).to_string()
+}
+
+/// `newtoken`: prints the value once and the JSON stanza to paste. The
+/// operator's own paste is what persists it, and the next startup replaces the
+/// plaintext with its hash.
+fn print_new_token() -> bool {
+    let value = rand::hex_text(32)
+    println("ShibaFileServer {} — new API token", api::VERSION)
+    println("")
+    println(
+        "  Token (save this — it is shown once; the server replaces the pasted plaintext with a hash on its next start):",
+    )
+    println("")
+    println("    {value}")
+    println("")
+    println("  Add it to \"tokens\" in {}:", paths::MAIN_CONFIG_FILE)
+    println("")
+    println("    {{")
+    println("      \"name\":    \"describe-what-uses-it\",")
+    println("      \"token\":   \"{value}\",")
+    println("      \"root\":    \"/\",")
+    println("      \"level\":   \"read\",")
+    println("      \"expires\": 0")
+    println("    }}")
+    println("")
+    println("  The next startup replaces the value above with an Argon2 hash.")
+    println("  Present it as the X-Shiba-Password header. Revoke by deleting")
+    println("  the entry; `expires` is a unix timestamp, 0 meaning never.")
+    true
+}
+
+/// `newtotp`: prints a fresh secret, the `otpauth://` URI to enrol it, and the
+/// config stanza. Writes nothing, exactly like `newtoken`.
+fn print_new_secret() -> bool {
+    let secret = base32::encode(&rand::bytes(20))
+    let hostname = env::hostname().unwrap_or("")
+    let label = if hostname.is_empty() {
+        "shibafileserver".to_string()
+    } else {
+        hostname
+    }
+    println("A new shell-tier second factor:\n")
+    println("  Secret (type this into your authenticator app):\n")
+    println("    {secret}\n")
+    println("  Or scan/paste this URI:\n")
+    println(
+        "    otpauth://totp/{}?secret={secret}&issuer=ShibaFileServer&digits=6&period=30\n",
+        percent::encode_component(&label),
+    )
+    println("  Then add this to the configuration file:\n")
+    println("    \"totpsecret\": \"{secret}\"\n")
+    println("Once it is set, the shell password alone stops working: signing in at the")
+    println("shell tier needs the password AND a current code, and the shared shell")
+    println("password no longer grants shell access through the X-Shiba-Password")
+    println("header at all. Scripts should use an API token instead — see `newtoken`.")
+    println("")
+    println("To guard the WRITE tier as well — uploads, deletes, renames — add")
+    println("\"totpscope\": \"write\" alongside it. Every credential that can change the")
+    println("tree then needs a code at sign-in, and none of them reaches its tier through")
+    println("the header.")
+    true
+}
+
+/// The arguments this process was started with, minus its own name.
+pub fn args() -> Vec<String> {
+    let mut out = Vec::new()
+    let all = env::args()
+    for (index, item) in all.iter().enumerate() {
+        if index > 0 {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+/// Ends the process with `code`.
+pub fn exit_with(code: i32) {
+    if code != 0 {
+        process::exit(code)
+    }
+}

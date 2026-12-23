@@ -1,0 +1,12 @@
+{
+  "fixture": "basic",
+  "config": {"writepassword": "w"},
+  "steps": [
+    {"login": "w", "compare": ["status", "json"]},
+    {"method": "POST", "path": "/_fileapi/delete", "json": {"filepaths": ["/a.txt"]},
+     "headers": {"X-CSRF-Token": "bogus"}, "compare": ["status", "json"]},
+    {"method": "POST", "path": "/_fileapi/delete", "json": {"filepaths": ["/a.txt"]},
+     "headers": {"X-CSRF-Token": ""}, "compare": ["status", "json"]},
+    {"method": "POST", "path": "/_fileapi/csrftoken", "compare": ["status"]}
+  ]
+}

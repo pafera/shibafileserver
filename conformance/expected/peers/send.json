@@ -1,0 +1,9 @@
+[
+  {"status": 200},
+  {"json": {"code": "invalid-request", "errors": ["Refusing to contact 127.0.0.1: only RFC 1918 LAN addresses are allowed"]}, "status": 400},
+  {"json": {"code": "invalid-request", "errors": ["Refusing to contact 8.8.8.8: only RFC 1918 LAN addresses are allowed"]}, "status": 400},
+  {"json": {"code": "invalid-request", "errors": ["Missing params"]}, "status": 400},
+  {"lines": [{"n": 0, "p": "/nope.txt", "t": "f"}, {"l": "Could not find /nope.txt", "t": "x"}, {"c": -1, "n": 0, "p": "/nope.txt", "t": "f"}, {"c": -1, "t": "d"}], "status": 200},
+  {"lines": [{"n": 0, "p": "/nope.txt", "t": "f"}, {"l": "Could not find /nope.txt", "t": "x"}, {"c": -1, "n": 0, "p": "/nope.txt", "t": "f"}, {"n": 1, "p": "/also-nope.txt", "t": "f"}, {"l": "Could not find /also-nope.txt", "t": "x"}, {"c": -1, "n": 1, "p": "/also-nope.txt", "t": "f"}, {"c": 1, "t": "d"}], "status": 200},
+  {"status": 400}
+]

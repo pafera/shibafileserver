@@ -1,0 +1,9 @@
+[
+  {"status": 200},
+  {"body": "hello\n", "header Cache-Control": "private, max-age=300", "header Content-Type": "text/plain; charset=utf-8", "status": 200},
+  {"body": {"length": 71, "sha256": "4da34e4a384ab6dd083b26ade175684af3dc13966ed0bca9526cf821193e3ba1"}, "header Content-Type": "image/png", "status": 200},
+  {"body": "{\"code\":\"not-found\",\"errors\":[\"Not found\"]}", "status": 404},
+  {"body": "{\"code\":\"invalid-request\",\"errors\":[\"Invalid request: Archive entry \\\"../evil\\\" escapes the destination directory (contains '..').\"]}", "status": 400},
+  {"body": "world\n", "header Content-Type": "text/plain; charset=utf-8", "status": 200},
+  {"body": "{\"code\":\"unsupported\",\"errors\":[\"Unsupported: only .zip, .tar, .tar.gz and .tgz can be browsed\"]}", "status": 422}
+]

@@ -1,0 +1,96 @@
+//! The persistent search and content indexes.
+use std::sync::Notify
+use std::sync::atomic::AtomicBool
+use std::thread
+use std::time::Duration
+use std::time::Instant
+
+pub use pkg::index::contentindex
+pub use pkg::index::searchindex
+
+/// Waits for a refresh request to go `quiet` without a new one (`true`), or
+/// for `limit` to pass (`false`).
+///
+/// A requester stores `requested` then calls `wake.notify_one()`; the permit
+/// covers a request made between the flag check and the wait. Each new
+/// request restarts the window, so a burst is one pass. `pending` carries a
+/// window across calls.
+pub fn await_request(
+    requested: &AtomicBool,
+    wake: &Notify,
+    pending: &mut Option<Instant>,
+    quiet: Duration,
+    limit: Duration,
+) -> bool {
+    let started = Instant::now()
+    loop {
+        if requested.swap(false) {
+            *pending = Some(Instant::now())
+        }
+        let left = limit.checked_sub(started.elapsed()).unwrap_or(Duration::new(0, 0))
+        let mut wait = left
+        if let Some(since) = *pending {
+            match quiet.checked_sub(since.elapsed()) {
+                Some(rest) if rest > Duration::new(0, 0) => {
+                    if rest < wait {
+                        wait = rest
+                    }
+                }
+                _ => {
+                    *pending = None
+                    return true
+                }
+            }
+        }
+        if left == Duration::new(0, 0) {
+            return false
+        }
+        let _ = wake.notified_timeout(wait)
+    }
+}
+
+/// `secs` until the next backstop, as a wait capped at 60 s.
+pub fn wait_for_secs(secs: i64) -> Duration {
+    if secs <= 0 {
+        return Duration::new(0, 0)
+    }
+    if secs >= 60 {
+        return Duration::from_secs(60)
+    }
+    Duration::from_secs(u64::try_from(secs).unwrap_or(60))
+}
+
+#[test]
+fn a_request_runs_after_the_quiet_window_not_on_a_poll_quantum() {
+    let requested = AtomicBool::new(false)
+    let wake = Notify::new()
+    let quiet = Duration::from_millis(60)
+    let limit = Duration::from_secs(10)
+    let mut pending: Option<Instant> = None
+    // Idle, then a request from another thread: woken at once, run after
+    // the window.
+    let started = Instant::now()
+    let mut due = false
+    thread::scope(
+        fn(scope) {
+            scope.spawn(
+                fn() -> () {
+                    thread::sleep(Duration::from_millis(30))
+                    requested.store(true)
+                    wake.notify_one()
+                },
+            )
+            due = await_request(&requested, &wake, &mut pending, quiet, limit)
+        },
+    )
+    let taken = started.elapsed().as_millis()
+    assert(due, "the request ran, not the limit")
+    assert(taken >= 90 && taken < 130, &format("ran {taken} ms after start, not ~90"))
+    // Nothing pending: the limit is the answer.
+    let started = Instant::now()
+    assert(
+        !await_request(&requested, &wake, &mut pending, quiet, Duration::from_millis(40)),
+        "no request, no pass",
+    )
+    assert(started.elapsed().as_millis() < 80, "the limit bounds the wait")
+}

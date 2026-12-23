@@ -1,0 +1,14 @@
+//! Path resolution, reserved names and `.shibapolicy`: the layer every handler
+//! that takes a request-supplied path resolves through.
+pub use pkg::fsops::batch
+pub use pkg::fsops::folderpolicy
+pub use pkg::fsops::names
+pub use pkg::fsops::naming
+pub use pkg::fsops::reserved
+pub use pkg::fsops::resolve
+pub use pkg::fsops::tests
+pub use pkg::fsops::transfer
+pub use pkg::fsops::trash
+pub use pkg::fsops::undo
+pub use pkg::fsops::upload
+pub use pkg::fsops::walk

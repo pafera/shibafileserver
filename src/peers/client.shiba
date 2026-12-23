@@ -1,0 +1,280 @@
+//! Requests to another Shiba server on the LAN.
+//!
+//! A peer is not a general egress target: it is an RFC 1918 address the
+//! operator named, authenticated with `X-Shiba-Password`, and reached over
+//! plain HTTP. That is a narrower rule than `peers::egress`'s, so it has its
+//! own check rather than a flag on the downloader's.
+//!
+//! The client itself is `http::client`'s: no redirects (a peer that redirects
+//! is not a peer this server follows), a five-second connect timeout so a
+//! /24 sweep of absent hosts finishes, and a read timeout that bounds a stall
+//! rather than a slow transfer.
+use std::json
+use std::net::IpAddr
+use std::net::SocketAddr
+use std::time::Duration
+
+use pkg::httpcore::client
+pub use pkg::httpcore::client::Incoming
+
+/// The largest `/_fileapi/version` answer kept.
+pub const VERSION_MAX_BYTES: usize = 65536
+
+/// The largest search answer kept; a folder listing of a big tree.
+pub const SEARCH_MAX_BYTES: usize = 8 * 1024 * 1024
+
+/// The largest small reply kept (a folder create, a version probe).
+pub const SMALL_REPLY_MAX_BYTES: usize = 65536
+
+/// The header a peer authenticates with.
+pub const PASSWORD_HEADER: &str = "X-Shiba-Password"
+
+/// How long a peer connection may take to establish.
+pub const CONNECT_TIMEOUT: Duration = Duration::new(5, 0)
+
+/// How long one read from a peer may block.
+pub const READ_TIMEOUT: Duration = Duration::new(60, 0)
+
+/// How long a peer has to answer a version probe.
+pub const PROBE_TIMEOUT: Duration = Duration::new(5, 0)
+
+/// How long one read may block while a file is being uploaded.
+pub const UPLOAD_TIMEOUT: Duration = Duration::new(300, 0)
+
+/// A peer's `/_fileapi/version` answer.
+pub struct PeerVersion {
+    pub servicename: String
+    pub hostname: String
+    pub scheme: String
+    pub rsyncport: i64
+    pub rsyncuser: String
+    pub serverroot: String
+    /// The peer's leaf certificate fingerprint, when the probe went over TLS.
+    pub fingerprint: Option<String>
+}
+
+/// Whether `ip` is an address this server will send a peer request to.
+///
+/// Private IPv4 only: a peer on the LAN is what the feature is for, and a
+/// request to a public address is a different feature with a different check.
+pub fn is_safe_peer_ip(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(four) => {
+            if four.is_loopback() {
+                return false
+            }
+            if four.is_link_local() || four.is_multicast() || four.is_broadcast() {
+                return false
+            }
+            if four.is_unspecified() {
+                return false
+            }
+            four.is_private()
+        }
+        IpAddr::V6(_) => false
+    }
+}
+
+/// Whether `text` names a private IPv4 address a peer may live at.
+pub fn is_safe_peer_ip_text(text: &str) -> bool {
+    let trimmed = text.trim()
+    match IpAddr::parse(trimmed) {
+        Some(ip) => is_safe_peer_ip(&ip)
+        None => false
+    }
+}
+
+/// The transport a peer request uses: TLS when the peer advertises `https`,
+/// with the pin store deciding whether to trust the certificate it presents.
+fn transport_for(secure: bool) -> client::Transport {
+    if secure {
+        client::Transport::Pinned
+    } else {
+        client::Transport::Plain
+    }
+}
+
+/// One request to `ip:port`, answering a body that is still unread.
+///
+/// `secure` says the peer advertises `https`; the certificate it presents is
+/// then checked against the pin store before the request is written.
+pub fn request(
+    ip: &str,
+    port: u16,
+    secure: bool,
+    method: &str,
+    path: &str,
+    password: &str,
+    body: &[u8],
+    max_body: u64,
+    read: Duration,
+) -> Result<Incoming, String> {
+    let Ok(address) = SocketAddr::parse(&format("{}:{port}", ip.trim())) else {
+        return Err(format("{ip} is not an address"))
+    }
+    let mut extra: Vec<(String, String)> = Vec::new()
+    if !password.is_empty() {
+        extra.push((PASSWORD_HEADER.to_string(), password.to_string()))
+    }
+    if body.len() > 0 {
+        extra.push(("Content-Type", "application/json"))
+    }
+    let host = format("{}:{port}", ip.trim())
+    let transport = transport_for(secure)
+    client::send_with(
+        &address,
+        &host,
+        method,
+        path,
+        &extra,
+        body,
+        max_body,
+        CONNECT_TIMEOUT,
+        read,
+        &transport,
+    )
+}
+
+/// Streams a local file to a peer's upload endpoint.
+///
+/// The reply is small (a size and a digest), so the cap is the small-reply one
+/// and the read timeout is generous: the peer is writing the bytes to disk
+/// while it answers.
+pub fn upload_file(
+    ip: &str,
+    port: u16,
+    secure: bool,
+    path: &str,
+    password: &str,
+    file: &mut std::fs::File,
+    length: u64,
+) -> Result<Incoming, String> {
+    let Ok(address) = SocketAddr::parse(&format("{}:{port}", ip.trim())) else {
+        return Err(format("{ip} is not an address"))
+    }
+    let mut extra: Vec<(String, String)> = Vec::new()
+    extra.push((PASSWORD_HEADER.to_string(), password.to_string()))
+    let host = format("{}:{port}", ip.trim())
+    let transport = transport_for(secure)
+    client::send_file_with(
+        &address,
+        &host,
+        "POST",
+        path,
+        &extra,
+        file,
+        length,
+        SMALL_REPLY_MAX_BYTES as u64,
+        CONNECT_TIMEOUT,
+        UPLOAD_TIMEOUT,
+        &transport,
+    )
+}
+
+/// The version answer for a peer, over TLS first and in the clear second.
+///
+/// TLS first because a secured server serves nothing else, and in the clear
+/// second because a server with no password set serves no TLS at all. A pinned
+/// peer answers only over TLS, and its pin refuses a changed certificate.
+pub fn probe_version(ip: &str, port: u16, password: &str) -> Result<PeerVersion, String> {
+    if let Ok(found) = version(ip, port, true, password) {
+        return Ok(found)
+    }
+    version(ip, port, false, password)
+}
+
+/// `GET /_fileapi/version` on a peer, parsed.
+/// A peer that answers anything other than this server's own service name is
+/// not this server, and the caller drops it: a `hostname` empty is what an
+/// unrelated service that happens to answer 200 looks like.
+pub fn version(ip: &str, port: u16, secure: bool, password: &str) -> Result<PeerVersion, String> {
+    let mut incoming = request(
+        ip,
+        port,
+        secure,
+        "GET",
+        "/_fileapi/version",
+        password,
+        &[],
+        VERSION_MAX_BYTES as u64,
+        PROBE_TIMEOUT,
+    )?
+    if incoming.head.status != 200 {
+        return Err(format("answered {}", incoming.head.status))
+    }
+    let text = incoming.read_text(VERSION_MAX_BYTES)?
+    let Ok(value) = json::parse(&text) else {
+        return Err("the answer was not JSON")
+    }
+    Ok(
+        PeerVersion {
+            servicename: text_of(&value, "servicename"),
+            hostname: text_of(&value, "hostname"),
+            scheme: text_of(&value, "scheme"),
+            rsyncport: int_of(&value, "rsyncport"),
+            rsyncuser: text_of(&value, "rsyncuser"),
+            serverroot: text_of(&value, "serverroot"),
+            fingerprint: incoming.peer_fingerprint,
+        },
+    )
+}
+
+/// A string field of a JSON object, or `""`.
+pub fn text_of(value: &json::Value, name: &str) -> String {
+    let Some(object) = value.as_object() else {
+        return String::new()
+    }
+    match object.get(name) {
+        Some(field) => {
+            match field.as_str() {
+                Some(text) => text.to_string()
+                None => String::new()
+            }
+        }
+        None => String::new()
+    }
+}
+
+/// An integer field of a JSON object, or 0.
+pub fn int_of(value: &json::Value, name: &str) -> i64 {
+    let Some(object) = value.as_object() else {
+        return 0
+    }
+    match object.get(name) {
+        Some(field) => {
+            field.as_i64().unwrap_or(0)
+        }
+        None => 0
+    }
+}
+
+#[test]
+fn only_private_ipv4_addresses_are_peers() {
+    let good: [&'static str; 4] = ["192.168.1.5", "10.0.0.2", "172.16.4.4", "172.31.255.254"]
+    for text in good {
+        assert(is_safe_peer_ip_text(text), &format("{text} should be a peer"))
+    }
+    let bad: [&'static str; 7] = [
+        "127.0.0.1",
+        "169.254.1.1",
+        "224.0.0.1",
+        "0.0.0.0",
+        "8.8.8.8",
+        "::1",
+        "not an address",
+    ]
+    for text in bad {
+        assert(!is_safe_peer_ip_text(text), &format("{text} should be refused"))
+    }
+}
+
+#[test]
+fn a_json_field_is_read_without_its_type_mattering() {
+    let text = "{\"hostname\":\"box\",\"rsyncport\":\"22\"}".to_string()
+    let Ok(value) = json::parse(&text) else {
+        panic("the fixture should parse")
+    }
+    assert_eq(text_of(&value, "hostname").as_str(), "box")
+    assert_eq(text_of(&value, "missing").as_str(), "")
+    assert_eq(int_of(&value, "rsyncport"), 0)
+}

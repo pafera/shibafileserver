@@ -1,0 +1,47 @@
+//! The answer to a request no route took.
+//!
+//! Two shapes, and the table decides which: 405 with `Allow` when the path is
+//! registered under some other method, 404 otherwise. A path that no route
+//! knows is 404 whatever the method, so probing with `POST` does not reveal
+//! which paths exist.
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::routes
+
+/// The 404/405 answer for `method` on `path`.
+pub fn response(method: &str, path: &str) -> Response {
+    let allowed = routes::allowed_methods(path)
+    let mut registered = false
+    for candidate in &allowed {
+        if *candidate == method {
+            registered = true
+        }
+    }
+    if registered || allowed.is_empty() {
+        return Response::error("not-found", &format("{path} not found"))
+    }
+    let mut response = Response::error(
+        "method-not-allowed",
+        &format("{method} is not allowed on {path}"),
+    )
+    response.set_header("Allow", &join_methods(&allowed))
+    response
+}
+
+/// The router's default handler: the same answer, from the request itself.
+pub fn route(_context: &Context, request: &mut Request) -> Response {
+    response(&request.method, &request.path)
+}
+
+/// `methods` joined with `", "`, which is how `Allow` lists them.
+fn join_methods(methods: &[&'static str]) -> String {
+    let mut out = String::new()
+    for (index, &method) in methods.iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ")
+        }
+        out.push_str(method)
+    }
+    out
+}

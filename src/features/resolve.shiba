@@ -1,0 +1,470 @@
+//! `POST /_fileapi/resolve`: the second half of a conflicting mutation.
+//!
+//! A batch that finds its destination taken does not fail and does not guess:
+//! it reports the list and exits `-3`, and the client asks the user. This
+//! endpoint is that answer arriving.
+//!
+//! Three actions, and the third is why this exists at all:
+//!
+//! * `overwrite` clears the destination and places the source there;
+//! * `keepboth` places the source beside the destination under a free name,
+//!   destroying nothing;
+//! * `skip` leaves both alone.
+//!
+//! A refusal-only design would make `undelete` unable to restore a file whose
+//! name was reused after it was deleted — which is the ordinary case for a
+//! trash, not an edge one.
+use std::json
+
+use pkg::auth::scope
+use pkg::features::page
+use pkg::fsops::batch
+use pkg::fsops::batch::BatchLabelled
+use pkg::fsops::batch::ItemOutcome
+use pkg::fsops::naming
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve as resolver
+use pkg::fsops::transfer
+use pkg::fsops::trash
+use pkg::fsops::undo
+use pkg::httpcore::app::Context
+use pkg::httpcore::ndjson::Emitter
+use pkg::httpcore::ndjson::stream_refusal
+use pkg::httpcore::ndjson::streaming_response
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::sys::fs
+use pkg::util::error::SfsError
+use pkg::util::percent
+
+/// What the user chose for one file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConflictAction {
+    /// Clear the destination, then place the source there.
+    Overwrite
+    /// Place the source beside the destination under a free name.
+    KeepBoth
+    /// Leave both files exactly as they are.
+    Skip
+}
+
+impl ConflictAction {
+    /// The action `text` names, or `None` for anything else.
+    fn parse(text: &str) -> Option<ConflictAction> {
+        match text {
+            "overwrite" => Some(ConflictAction::Overwrite)
+            "keepboth" => Some(ConflictAction::KeepBoth)
+            "skip" => Some(ConflictAction::Skip)
+            _ => None
+        }
+    }
+}
+
+/// Which operation produced these conflicts.
+///
+/// An enum rather than the bare string the request carries, so the gate cannot
+/// be checked against one spelling and acted on with another — and so an
+/// unrecognized operation is refused rather than silently treated as a copy.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConflictOperation {
+    Move
+    Copy
+    Undelete
+}
+
+impl ConflictOperation {
+    fn parse(text: &str) -> Option<ConflictOperation> {
+        match text {
+            "move" => Some(ConflictOperation::Move)
+            "copy" => Some(ConflictOperation::Copy)
+            "undelete" => Some(ConflictOperation::Undelete)
+            _ => None
+        }
+    }
+    /// The word a keep-both name carries.
+    ///
+    /// A restore is not a copy and must not be labelled as one: the user asked
+    /// for their file back, and `notes (Restored).txt` says that while
+    /// `notes (Copy).txt` says the server made a second one.
+    fn keep_word(&self) -> &'static str {
+        match self {
+            ConflictOperation::Undelete => "Restored"
+            _ => "Copy"
+        }
+    }
+    /// True when the source stays put. Only a copy duplicates the bytes.
+    fn keeps_source(&self) -> bool {
+        *self == ConflictOperation::Copy
+    }
+    /// The undo-log verb.
+    fn undo_verb(&self) -> &'static str {
+        match self {
+            ConflictOperation::Move => "move"
+            ConflictOperation::Copy => "copy"
+            ConflictOperation::Undelete => "undelete"
+        }
+    }
+    fn label(&self) -> &'static str {
+        match self {
+            ConflictOperation::Move => "move"
+            ConflictOperation::Copy => "copy"
+            ConflictOperation::Undelete => "undelete"
+        }
+    }
+}
+
+/// One conflict entry from the client.
+struct ConflictEntry {
+    source: String
+    action: ConflictAction
+}
+
+impl BatchLabelled for ConflictEntry {
+    fn batch_label(&self) -> String {
+        self.source.clone()
+    }
+}
+
+/// Where one conflicted item should end up, and what is already there.
+struct Placement {
+    /// The source, resolved on disk.
+    from: String
+    /// Where it goes.
+    to: String
+}
+
+/// A body this endpoint cannot read at all.
+///
+/// A stream, not a buffered error: the client of a streaming route is already
+/// parsing lines, and a `{` body with no `done` line is a hang for anything
+/// waiting on the terminator.
+fn body_or_error(context: &Context, request: &mut Request) -> Result<json::Value, Response> {
+    match request.read_json_default() {
+        Ok(found) => Ok(found)
+        Err(why) => Err(stream_refusal(context, &why.message))
+    }
+}
+
+/// `POST /_fileapi/resolve`.
+pub fn resolve_conflicts(context: &Context, request: &mut Request) -> Response {
+    let body = body_or_error(context, request)?
+    let rawop = match body.get("operation") {
+        Some(found) => match found.as_str() {
+            Some(text) => text.to_string()
+            None => {
+                return Response::error(
+                    "invalid-request",
+                    "invalid type for `operation`: expected a string",
+                )
+            }
+        }
+        None => String::new()
+    }
+    let Some(operation) = ConflictOperation::parse(&rawop) else {
+        // A stream, not a 400: the client of this route is parsing lines, and
+        // an unknown operation is one line of the answer — PaferaFileServer
+        // names the three it accepts in the same breath.
+        return stream_refusal(
+            context,
+            &format("Unknown operation \"{rawop}\". Expected move, copy or undelete."),
+        )
+    }
+    let todir = match body.get("todir") {
+        Some(found) => match found.as_str() {
+            Some(text) => text.to_string()
+            None => {
+                return Response::error(
+                    "invalid-request",
+                    "invalid type for `todir`: expected a string",
+                )
+            }
+        }
+        None => String::new()
+    }
+    let mut entries: Vec<ConflictEntry> = Vec::new()
+    if let Some(found) = body.get("conflicts") {
+        let Some(items) = found.as_array() else {
+            return Response::error(
+                "invalid-request",
+                "invalid type for `conflicts`: expected an array",
+            )
+        }
+        let array = items.clone()
+        for item in &array {
+            let Some(value) = item.get("source") else {
+                return Response::error("invalid-request", "`conflicts[]` needs a `source`")
+            }
+            let Some(text) = value.as_str() else {
+                return Response::error(
+                    "invalid-request",
+                    "invalid type for `conflicts[].source`: expected a string",
+                )
+            }
+            let source = text.to_string()
+            let rawaction = match item.get("action") {
+                Some(value) => match value.as_str() {
+                    Some(text) => text.to_string()
+                    None => {
+                        return Response::error(
+                            "invalid-request",
+                            "invalid type for `conflicts[].action`: expected a string",
+                        )
+                    }
+                }
+                None => String::new()
+            }
+            let Some(action) = ConflictAction::parse(&rawaction) else {
+                return stream_refusal(
+                    context,
+                    &format(
+                        "Invalid request: unknown variant `{rawaction}`, expected one of `overwrite`, `keepboth`, `skip`",
+                    ),
+                )
+            }
+            entries.push(
+                ConflictEntry {
+                    source,
+                    action,
+                },
+            )
+        }
+    }
+    if entries.is_empty() {
+        return streaming_response(
+            context,
+            Box::new(
+                move fn(emitter: Emitter) {
+                    emitter.err("No files were specified.")
+                    emitter.done(-1)
+                },
+            ),
+        )
+    }
+    let serverroot = page::served_root(context, request)
+    let principal = request.principal.clone()
+    let siteflags = context.config().flags
+    let audience = principal.audience()
+    let work = move fn(emitter: Emitter) {
+        let report = batch::run_batch(
+            entries,
+            "Resolving",
+            "Resolved",
+            &emitter,
+            fn(_index, _total, item) {
+                resolve_one(
+                    &item.source,
+                    item.action,
+                    operation,
+                    &todir,
+                    &serverroot,
+                    siteflags,
+                    audience,
+                )
+            },
+        )
+        report.emit(&emitter, "Resolved")
+        if !report.changed.is_empty() {
+            scope::audit(&principal, "resolved a conflict", &report.changed)
+        }
+    }
+    streaming_response(context, Box::new(work))
+}
+
+/// Places one conflicted item where the user said.
+fn resolve_one(
+    rawsource: &str,
+    action: ConflictAction,
+    operation: ConflictOperation,
+    rawtodir: &str,
+    serverroot: &str,
+    siteflags: i64,
+    audience: Audience,
+) -> ItemOutcome {
+    let Ok(source) = percent::decode(rawsource) else {
+        return ItemOutcome::failed(
+            "invalid-request",
+            rawsource,
+            format("Invalid path encoding for {rawsource}"),
+        )
+    }
+    let from = match resolver::entry_for_write(serverroot, &source, siteflags, audience) {
+        Ok(found) => found
+        Err(why) => {
+            return ItemOutcome::failed(
+                why.code,
+                rawsource,
+                format("Could not find {rawsource}: {}", why.message),
+            )
+        }
+    }
+    let placement = match placement_of(
+        &from,
+        operation,
+        rawtodir,
+        serverroot,
+        siteflags,
+        audience,
+    ) {
+        Ok(found) => found
+        Err(why) => return ItemOutcome::failed(why.code, rawsource, why.message)
+    }
+    let shown = resolver::display_path(serverroot, &placement.to)
+    match action {
+        ConflictAction::Skip => {
+            // The manifest record is settled either way: a restore the user
+            // declined must not leave an entry claiming the file is still in
+            // the trash.
+            if operation == ConflictOperation::Undelete {
+                trash::forget(&from, serverroot)
+            }
+            ItemOutcome::Skipped
+        }
+        ConflictAction::Overwrite => {
+            let cleared = if fs::lstat(&placement.to).is_ok() {
+                transfer::remove_entry(&placement.to)
+            } else {
+                Ok(())
+            }
+            if let Err(why) = cleared {
+                return ItemOutcome::failed(
+                    "io-failed",
+                    rawsource,
+                    format("Could not replace {shown}: {}", why.message()),
+                )
+            }
+            place(&from, &placement.to, rawsource, operation, serverroot, &shown)
+        }
+        ConflictAction::KeepBoth => {
+            let word = operation.keep_word()
+            let Some(target) = naming::available_sibling_name(&placement.to, word) else {
+                return ItemOutcome::failed(
+                    "destination-exists",
+                    rawsource,
+                    format(
+                        "Could not find a free name beside {}",
+                        naming::file_name_of(&placement.to),
+                    ),
+                )
+            }
+            place(
+                &from,
+                &target,
+                rawsource,
+                operation,
+                serverroot,
+                &resolver::display_path(serverroot, &target),
+            )
+        }
+    }
+}
+
+/// Where `from` should go, given the operation.
+///
+/// A restore's destination comes from the manifest or from its own name, never
+/// from the caller: letting a client name it would turn a restore into an
+/// arbitrary move with none of `move`'s checks.
+fn placement_of(
+    from: &str,
+    operation: ConflictOperation,
+    rawtodir: &str,
+    serverroot: &str,
+    siteflags: i64,
+    audience: Audience,
+) -> Result<Placement, SfsError> {
+    if operation == ConflictOperation::Undelete {
+        let to = match trash::lookup(from, serverroot) {
+            Some(record) => trash::absolute_of(&record.original, serverroot)
+            None => naming::preferred_restore_name(from).ok_or_else(
+                fn() { SfsError::unsupported("this entry has no name to be restored to") },
+            )?
+        }
+        return Ok(
+            Placement {
+                from: from.to_string(),
+                to,
+            },
+        )
+    }
+    let Ok(todir) = percent::decode(rawtodir) else {
+        return Err(SfsError::invalid_request(&format("Invalid path encoding for {rawtodir}")))
+    }
+    let destdir = resolver::for_write(serverroot, &todir, siteflags, audience)?
+    let name = naming::file_name_of(from)
+    Ok(
+        Placement {
+            from: from.to_string(),
+            to: resolver::join(&destdir, &name),
+        },
+    )
+}
+
+/// Moves or copies `from` to `to` and records the undo entry.
+fn place(
+    from: &str,
+    to: &str,
+    rawsource: &str,
+    operation: ConflictOperation,
+    serverroot: &str,
+    shown: &str,
+) -> ItemOutcome {
+    let result = if operation.keeps_source() {
+        transfer::copy_entry(from, to)
+    } else {
+        // A move and a restore are both moves: `transfer::move_entry` owns the
+        // atomic rename and the cross-volume fallback.
+        transfer::move_entry(from, to)
+    }
+    match result {
+        Ok(_) => {
+            if operation == ConflictOperation::Undelete {
+                trash::forget(from, serverroot)
+            }
+            undo::record(operation.undo_verb(), from, to)
+            ItemOutcome::changed(to.to_string())
+        }
+        Err(why) => {
+            ItemOutcome::failed(
+                "io-failed",
+                rawsource,
+                format("Could not place {shown}: {}", why.message()),
+            )
+        }
+    }
+}
+
+#[test]
+fn an_action_is_only_the_three_the_wire_names() {
+    assert(ConflictAction::parse("overwrite") == Some(ConflictAction::Overwrite), "overwrite")
+    assert(ConflictAction::parse("keepboth") == Some(ConflictAction::KeepBoth), "keepboth")
+    assert(ConflictAction::parse("skip") == Some(ConflictAction::Skip), "skip")
+    assert(ConflictAction::parse("Overwrite").is_none(), "the wire is snake_case")
+    assert(ConflictAction::parse("").is_none(), "and empty is not an action")
+}
+
+#[test]
+fn a_restore_is_labelled_restored_and_a_copy_is_labelled_copy() {
+    assert(
+        ConflictOperation::Undelete.keep_word() == "Restored",
+        "a restore says so, because the user asked for their file back",
+    )
+    assert(ConflictOperation::Copy.keep_word() == "Copy", "a copy says so")
+    assert(
+        ConflictOperation::Move.keep_word() == "Copy",
+        "a kept-both move leaves a copy behind, which is what it is",
+    )
+}
+
+#[test]
+fn only_a_copy_keeps_its_source() {
+    assert(ConflictOperation::Copy.keeps_source(), "a copy duplicates")
+    assert(!ConflictOperation::Move.keeps_source(), "a move moves")
+    assert(!ConflictOperation::Undelete.keeps_source(), "a restore moves")
+}
+
+#[test]
+fn an_unknown_operation_is_refused_rather_than_read_as_a_copy() {
+    assert(ConflictOperation::parse("move") == Some(ConflictOperation::Move), "move")
+    assert(ConflictOperation::parse("copy") == Some(ConflictOperation::Copy), "copy")
+    assert(ConflictOperation::parse("undelete") == Some(ConflictOperation::Undelete), "undelete")
+    assert(ConflictOperation::parse("rename").is_none(), "anything else is refused")
+}

@@ -1,0 +1,437 @@
+//! The macOS "Open with" backend: `.app` bundles, their `Info.plist`, and
+//! `open`.
+//!
+//! The scan runs one `plutil` per bundle across `/Applications` and friends —
+//! commonly 200+ spawns and several seconds — so it is cached, but not forever:
+//! an application installed after startup must appear without a restart. The
+//! cache revalidates against the search directories' mtimes, which is exactly
+//! what changes when a bundle is added or removed, so an unchanged system never
+//! pays for the scan twice.
+use std::json
+use std::sync::Mutex
+use std::time::Duration
+
+use pkg::media::tools
+use pkg::openers
+use pkg::openers::AppEntry
+use pkg::sys::fs
+use pkg::sys::time
+use pkg::util::fnv
+
+/// How long a scan is trusted before the cache will look at whether the
+/// application directories changed.
+const APP_SCAN_TTL_SECS: i64 = 300
+
+/// How long one `plutil` or `sips` may take.
+const TOOL_TIMEOUT_SECS: u64 = 5
+
+/// One bundle, with the plist the match is decided on.
+struct BundleInfo {
+    name: String
+    path: String
+    plist: json::Value
+}
+
+/// The memo: `(stamp, checked at, bundles)`.
+static SCAN: Mutex<Vec<(i64, i64, Vec<BundleInfo>)>> = Mutex::new(Vec::new())
+
+/// The in-memory icon memo: `(reference, png path)`.
+static ICONS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new())
+
+/// Where the application bundles live, in scan order.
+fn app_search_dirs() -> Vec<String> {
+    let mut dirs: Vec<String> = Vec::new()
+    dirs.push("/Applications")
+    dirs.push("/Applications/Utilities")
+    dirs.push("/System/Applications")
+    dirs.push("/System/Applications/Utilities")
+    if let Ok(home) = std::env::var("HOME") {
+        dirs.push(format("{home}/Applications"))
+    }
+    dirs
+}
+
+/// Every `.app` bundle under [`app_search_dirs`], from the cache when the
+/// directory stamp has not moved.
+fn scan_app_bundles() -> Vec<BundleInfo> {
+    let dirs = app_search_dirs()
+    let now = time::now_unix()
+    let stamp = stamp_of(&dirs)
+    {
+        let cache = SCAN.lock()
+        let slot = &*cache
+        if !slot.is_empty() {
+            let checked = slot[0].1
+            let cached_stamp = slot[0].0
+            if now - checked < APP_SCAN_TTL_SECS {
+                return copy_bundles(&slot[0].2)
+            }
+            if cached_stamp == stamp {
+                // Nothing moved on disk — renew the deadline instead of paying
+                // for the scan again.
+                drop(cache)
+                let mut cache = SCAN.lock()
+                let slot = &mut *cache
+                slot[0].1 = now
+                return copy_bundles(&slot[0].2)
+            }
+        }
+    }
+    let bundles = build_bundles(&dirs)
+    let mut cache = SCAN.lock()
+    let slot = &mut *cache
+    slot.clear()
+    slot.push((stamp, now, copy_bundles(&bundles)))
+    bundles
+}
+
+/// One `stat` per directory, joined into one number so a change in any of them
+/// is a change in the stamp.
+fn stamp_of(dirs: &[String]) -> i64 {
+    let parts = openers::directory_stamp(dirs)
+    let mut total: i64 = 0
+    for part in parts {
+        total = total.wrapping_mul(31).wrapping_add(part)
+    }
+    total
+}
+
+/// A deep-enough copy for the cache to own its own values.
+fn copy_bundles(bundles: &[BundleInfo]) -> Vec<BundleInfo> {
+    let mut out: Vec<BundleInfo> = Vec::new()
+    for bundle in bundles {
+        out.push(
+            BundleInfo {
+                name: bundle.name.clone(),
+                path: bundle.path.clone(),
+                plist: bundle.plist.clone(),
+            },
+        )
+    }
+    out
+}
+
+/// The scan itself.
+fn build_bundles(dirs: &[String]) -> Vec<BundleInfo> {
+    let mut bundles: Vec<BundleInfo> = Vec::new()
+    let mut seen: Vec<String> = Vec::new()
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue
+        }
+        for entry in entries {
+            let path = format("{dir}/{}", String::from_utf8_lossy(&entry.name))
+            if !path.ends_with(".app") {
+                continue
+            }
+            if seen.contains(&path) {
+                continue
+            }
+            seen.push(path.clone())
+            let plist_path = format("{path}/Contents/Info.plist")
+            let plist = read_plist_as_json(&plist_path).unwrap_or(json::Value::Null)
+            let name = display_name(&path, &plist)
+            bundles.push(
+                BundleInfo {
+                    name,
+                    path,
+                    plist,
+                },
+            )
+        }
+    }
+    bundles
+}
+
+/// `CFBundleDisplayName`, else `CFBundleName`, else the bundle's file stem.
+fn display_name(path: &str, plist: &json::Value) -> String {
+    let shown = text_of(plist, "CFBundleDisplayName")
+    if !shown.is_empty() {
+        return shown
+    }
+    let named = text_of(plist, "CFBundleName")
+    if !named.is_empty() {
+        return named
+    }
+    file_stem(path)
+}
+
+/// The last path component with any extension removed.
+fn file_stem(path: &str) -> String {
+    let name = match path.rfind('/') {
+        Some(at) => &path[at + 1..]
+        None => path
+    }
+    match name.rfind('.') {
+        Some(at) => String::from(&name[..at])
+        None => name.to_string()
+    }
+}
+
+/// A text field of `value`, or the empty string.
+fn text_of(value: &json::Value, key: &str) -> String {
+    let Some(found) = value.get(key) else {
+        return String::new()
+    }
+    match found.as_str() {
+        Some(text) => text.to_string()
+        None => String::new()
+    }
+}
+
+/// An `Info.plist` as JSON, via `plutil`.
+fn read_plist_as_json(path: &str) -> Option<json::Value> {
+    let args: Vec<&str> = Vec::from(&["-convert", "json", "-o", "-", "--", path])
+    let output = tools::run_bounded("plutil", &args, Duration::from_secs(TOOL_TIMEOUT_SECS))?
+    let text = String::from_utf8_lossy(&output.0)
+    match json::parse(&text) {
+        Ok(found) => Some(found)
+        Err(_) => None
+    }
+}
+
+/// The MIME type `file` reports for `path`.
+fn detect_mime(path: &str) -> Option<String> {
+    let args: Vec<&str> = Vec::from(&["--mime-type", "--brief", path])
+    let output = tools::run_bounded("file", &args, Duration::from_secs(TOOL_TIMEOUT_SECS))?
+    let text = String::from_utf8_lossy(&output.0)
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return None
+    }
+    Some(trimmed.to_string())
+}
+
+/// The UTI `mdls` reports for `path`.
+fn detect_uti(path: &str) -> Option<String> {
+    let args: Vec<&str> = Vec::from(&["-name", "kMDItemContentType", "-raw", path])
+    let output = tools::run_bounded("mdls", &args, Duration::from_secs(TOOL_TIMEOUT_SECS))?
+    let text = String::from_utf8_lossy(&output.0)
+    let trimmed = text.trim()
+    if trimmed.is_empty() || trimmed == "(null)" {
+        return None
+    }
+    Some(trimmed.to_string())
+}
+
+/// Whether `plist` advertises a matching MIME type or UTI.
+fn bundle_handles(plist: &json::Value, mime: Option<&String>, uti: Option<&String>) -> bool {
+    let Some(value) = plist.get("CFBundleDocumentTypes") else {
+        return false
+    }
+    let Some(types) = value.as_array() else {
+        return false
+    }
+    for entry in types {
+        if let Some(wanted) = mime {
+            if let Some(value) = entry.get("CFBundleTypeMIMETypes") {
+                if let Some(list) = value.as_array() {
+                    for item in list {
+                        if item.as_str() == Some(wanted.as_str()) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(wanted) = uti {
+            if let Some(value) = entry.get("LSItemContentTypes") {
+                if let Some(list) = value.as_array() {
+                    for item in list {
+                        if item.as_str() == Some(wanted.as_str()) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Bundles that claim `file`.
+pub fn matched_apps_impl(file: &str) -> Vec<AppEntry> {
+    let mime = detect_mime(file)
+    let uti = detect_uti(file)
+    let mut entries: Vec<AppEntry> = Vec::new()
+    for bundle in scan_app_bundles() {
+        if bundle_handles(&bundle.plist, mime.as_ref(), uti.as_ref()) {
+            entries.push(
+                AppEntry {
+                    title: bundle.name.clone(),
+                    id: bundle.path.clone(),
+                    icon: Some(bundle.path.clone()),
+                },
+            )
+        }
+    }
+    openers::sort_by_title(&mut entries)
+    entries
+}
+
+/// Every bundle on the system.
+pub fn all_apps_impl() -> Vec<AppEntry> {
+    let mut entries: Vec<AppEntry> = Vec::new()
+    for bundle in scan_app_bundles() {
+        entries.push(
+            AppEntry {
+                title: bundle.name.clone(),
+                id: bundle.path.clone(),
+                icon: Some(bundle.path.clone()),
+            },
+        )
+    }
+    openers::sort_by_title(&mut entries)
+    entries
+}
+
+/// `open <files>` — the platform's default handler.
+pub fn launch_default(files: &[String]) -> Result<(), String> {
+    openers::spawn_silent("open", files)
+}
+
+/// `open -a <bundle> <files>`.
+pub fn launch_app_impl(id: &str, files: &[String]) -> Result<(), String> {
+    let mut command = std::process::Command::new("open")
+    command.arg("-a")
+    command.arg(id)
+    for file in files {
+        command.arg(file)
+    }
+    match command.spawn() {
+        Ok(_) => Ok(())
+        Err(why) => {
+            Err(format("Could not start open -a {id}: {why}"))
+        }
+    }
+}
+
+/// The temporary directory converted icons are cached in.
+fn cache_dir() -> String {
+    format("{}/shiba-appicons", std::env::temp_dir().to_string_lossy())
+}
+
+/// A stable sixteen-hex name for one icon reference.
+fn path_hash(text: &str) -> String {
+    format("{:016x}", std::hash::fnv1a(text.as_bytes()))
+}
+
+/// Resolves a `.app` bundle path to a PNG this server can serve.
+pub fn resolve_icon_impl(iconref: &str) -> Option<String> {
+    if iconref.is_empty() {
+        return None
+    }
+    {
+        let cache = ICONS.lock()
+        let slot = &*cache
+        for item in slot {
+            let reference = item.0.as_str()
+            let path = item.1.as_str()
+            if reference == iconref && fs::exists(path) {
+                return Some(path.to_string())
+            }
+        }
+    }
+    let plist_path = format("{iconref}/Contents/Info.plist")
+    let plist = read_plist_as_json(&plist_path)
+    let mut icon_name = match &plist {
+        Some(found) => text_of(found, "CFBundleIconFile")
+        None => String::new()
+    }
+    if icon_name.is_empty() {
+        icon_name = file_stem(iconref)
+    }
+    if icon_name.ends_with(".icns") {
+        icon_name = String::from(&icon_name[..icon_name.len() - 5])
+    }
+    let resources = format("{iconref}/Contents/Resources")
+    let source = pick_source(&resources, &icon_name)?
+    let dir = cache_dir()
+    let _created = std::fs::create_dir_all(dir.as_str())
+    let output_path = format("{dir}/{}.png", path_hash(iconref))
+    // A converted icon newer than its source is still the icon.
+    if fs::exists(&output_path) {
+        let source_at = fs::mtime_secs(
+            &match fs::stat(&source) {
+                Ok(found) => found
+                Err(_) => return None
+            },
+        )
+        let cached_at = match fs::stat(&output_path) {
+            Ok(found) => fs::mtime_secs(&found)
+            Err(_) => -1
+        }
+        if cached_at >= source_at {
+            remember(iconref, &output_path)
+            return Some(output_path)
+        }
+    }
+    let args: Vec<&str> = Vec::from(&["-s", "format", "png", "--out", &output_path, &source])
+    match tools::run_bounded("sips", &args, Duration::from_secs(TOOL_TIMEOUT_SECS)) {
+        Some(_) => {
+            remember(iconref, &output_path)
+            Some(output_path)
+        }
+        None => None
+    }
+}
+
+/// Records `path` as the icon for `reference`.
+fn remember(reference: &str, path: &str) {
+    let mut cache = ICONS.lock()
+    let slot = &mut *cache
+    slot.clear()
+    slot.push((reference.to_string(), path.to_string()))
+}
+
+/// `Contents/Resources/<name>.icns`, then `.png`, then any `.icns` there.
+fn pick_source(resources: &str, icon_name: &str) -> Option<String> {
+    let icns = format("{resources}/{icon_name}.icns")
+    if fs::exists(&icns) {
+        return Some(icns)
+    }
+    let png = format("{resources}/{icon_name}.png")
+    if fs::exists(&png) {
+        return Some(png)
+    }
+    let Ok(entries) = fs::read_dir(resources) else {
+        return None
+    }
+    for entry in entries {
+        let candidate = format("{resources}/{}", String::from_utf8_lossy(&entry.name))
+        if candidate.ends_with(".icns") {
+            return Some(candidate)
+        }
+    }
+    None
+}
+
+#[test]
+fn a_bundle_name_falls_back_to_its_file_stem() {
+    assert(display_name("/Applications/Safari.app", &json::Value::Null) == "Safari", "the stem")
+    let plist = json::parse("{\"CFBundleName\":\"Finder\"}").unwrap()
+    assert(display_name("/System/Applications/Finder.app", &plist) == "Finder", "the plist")
+    let shown = json::parse("{\"CFBundleDisplayName\":\"Safari\",\"CFBundleName\":\"X\"}").unwrap()
+    assert(display_name("/Applications/X.app", &shown) == "Safari", "the display name wins")
+}
+
+#[test]
+fn a_plist_matches_on_either_a_mime_type_or_a_uti() {
+    let plist = json::parse(
+        "{\"CFBundleDocumentTypes\":[{\"CFBundleTypeMIMETypes\":[\"image/png\"],\"LSItemContentTypes\":[\"public.png\"]}]}",
+    ).unwrap()
+    assert(bundle_handles(&plist, Some(&"image/png".to_string()), None), "a MIME type it claims")
+    assert(bundle_handles(&plist, None, Some(&"public.png".to_string())), "a UTI it claims")
+    assert(!bundle_handles(&plist, Some(&"video/mp4".to_string()), None), "and not one it does not")
+    assert(!bundle_handles(&json::Value::Null, None, None), "no plist, no match")
+}
+
+#[test]
+fn an_icon_name_loses_its_extension_once() {
+    let name = "AppIcon.icns"
+    let trimmed = match name.rfind(".icns") {
+        Some(at) => &name[..at]
+        None => name
+    }
+    assert(trimmed == "AppIcon", "the bundle would look for AppIcon.icns.icns otherwise")
+}

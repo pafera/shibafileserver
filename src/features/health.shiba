@@ -1,0 +1,614 @@
+//! `GET|HEAD /_fileapi/health` and `GET /_fileapi/metrics`.
+//!
+//! Two shapes behind one route: an anonymous caller gets liveness, a READ
+//! caller gets the detail. The detail is gated because it is not neutral — free
+//! space and the index state both describe the tree being served, and the tool
+//! inventory names absolute paths. The route stays PUBLIC in the policy table
+//! because a watchdog has no credential to present; the HANDLER decides how
+//! much to say.
+//!
+//! Everything here is computed from state the process already holds. `doctor`
+//! computes much the same set, but `doctor` exits without binding, so there was
+//! no way to ask a *running* server any of it.
+use std::json
+use std::sync::Mutex
+use std::sync::OnceLock
+use std::sync::atomic::AtomicU64
+use std::time::Duration
+
+use pkg::features::page
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::index::searchindex
+use pkg::jobs
+use pkg::media::tools
+use pkg::sys::fs
+use pkg::sys::time
+
+/// The Prometheus text format's content type.
+pub const METRICS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8"
+
+/// How long a root probe is reused. Two blocking syscalls, and a monitor polls
+/// every few seconds; a root that vanishes is still reported within this.
+const ROOT_PROBE_TTL_SECS: i64 = 5
+
+/// How long a tool inventory is reused. Each entry spawns its tool, which is
+/// fine for a human opening health once and wrong for a 15 s scrape.
+const INVENTORY_TTL_SECS: i64 = 600
+
+/// A tool's version probe is killed after this.
+const VERSION_TIMEOUT_SECS: u64 = 5
+
+// ---------------------------------------------------------------------------
+// Counters
+//
+// Three plain atomics rather than a metrics crate: a counter that costs one add
+// is one nobody has to think about putting on a hot path. Read next to the
+// request count, a climbing denial count is the shape a credential-guessing run
+// makes.
+static REQUESTS: AtomicU64 = AtomicU64::new(0)
+
+static UPLOADED_BYTES: AtomicU64 = AtomicU64::new(0)
+
+static DENIALS: AtomicU64 = AtomicU64::new(0)
+
+/// Counts one served request.
+pub fn note_request() {
+    REQUESTS.fetch_add(1)
+    return
+}
+
+/// Counts bytes accepted by an upload path.
+pub fn note_uploaded_bytes(bytes: u64) {
+    UPLOADED_BYTES.fetch_add(bytes)
+    return
+}
+
+/// Counts one refusal: a credential that did not verify, or a tier gate that
+/// said no.
+///
+/// Called where the decision is made, never from the response status: most
+/// refusals on this server are the code's own status, but a streaming refusal
+/// answers 200 by design, so a status-based tally would report almost nothing
+/// on a server being actively probed.
+pub fn note_denial() {
+    DENIALS.fetch_add(1)
+    return
+}
+
+/// `(requests, uploaded bytes, denials)`.
+pub fn counters() -> (u64, u64, u64) {
+    (REQUESTS.load(), UPLOADED_BYTES.load(), DENIALS.load())
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot
+/// Everything health's detail half and metrics report, gathered once so the two
+/// cannot drift.
+#[derive(Serialize)]
+#[json(view(jobs(jobs_total = "total", jobs_running = "running")), view(counters(requests, uploaded_bytes = "uploadedbytes", denials)))]
+pub struct Snapshot {
+    pub uptime: i64
+    pub degraded: bool
+    /// `(available, total)` bytes on the served volume, or `None` when the
+    /// volume cannot be interrogated.
+    pub volume: Option<(u64, u64)>
+    pub index: json::Value
+    pub jobs_total: usize
+    pub jobs_running: usize
+    pub job_failed: bool
+    pub requests: u64
+    pub uploaded_bytes: u64
+    pub denials: u64
+}
+
+/// Free and total bytes on the volume holding `path`.
+///
+/// `None` when the path cannot be interrogated — a served root unmounted since
+/// startup is exactly that case, and reporting it as zero free would read as a
+/// full disk rather than a missing one.
+pub fn volume_space(path: &str) -> Option<(u64, u64)> {
+    match fs::space(path) {
+        Ok(found) => Some(found)
+        Err(_) => None
+    }
+}
+
+/// Whether free space on `volume` is below `percent`.
+///
+/// A pure function taking the threshold as a parameter rather than a hardcoded
+/// 5%: `diskalertpercent` lets an operator tune it, and a test can pass `0`
+/// (which always answers false) instead of depending on how full whatever disk
+/// it runs on happens to be.
+pub fn disk_nearly_full(volume: Option<(u64, u64)>, percent: i64) -> bool {
+    if percent <= 0 {
+        return false
+    }
+    let Some((available, total)) = volume else {
+        return false
+    }
+    if total == 0 {
+        return false
+    }
+    available.saturating_mul(100) < total.saturating_mul(percent as u64)
+}
+
+/// Whether the gathered signals describe a server actually in trouble, as
+/// opposed to merely quiet.
+pub fn is_degraded(
+    index_state: &str,
+    job_failed: bool,
+    tool_missing: bool,
+    volume: Option<(u64, u64)>,
+    disk_alert_percent: i64,
+) -> bool {
+    if index_state == "oversized" {
+        return true
+    }
+    if job_failed || tool_missing {
+        return true
+    }
+    disk_nearly_full(volume, disk_alert_percent)
+}
+
+/// The memo for [`root_unreadable`]: `(stamp, root, unreadable)`.
+static ROOT_PROBE: Mutex<Vec<(i64, String, bool)>> = Mutex::new(Vec::new())
+
+/// Whether the served root cannot be stat'ed as a directory or listed.
+pub fn root_unreadable(root: &str) -> bool {
+    let now = time::now_unix()
+    {
+        let probe = ROOT_PROBE.lock()
+        let slot = &*probe
+        if !slot.is_empty() {
+            let at = slot[0].0
+            if slot[0].1 == root && now - at < ROOT_PROBE_TTL_SECS {
+                return slot[0].2
+            }
+        }
+    }
+    let mut unreadable = true
+    if let Ok(meta) = fs::stat(root) {
+        if meta.is_dir() && fs::read_dir(root).is_ok() {
+            unreadable = false
+        }
+    }
+    let mut probe = ROOT_PROBE.lock()
+    let slot = &mut *probe
+    slot.clear()
+    slot.push((now, root.to_string(), unreadable))
+    unreadable
+}
+
+/// The search index's status, as the index itself reports it.
+fn index_status() -> json::Value {
+    searchindex::status()
+}
+
+/// The index's state word, for `is_degraded` and the metrics label.
+fn index_state() -> String {
+    let status = searchindex::status()
+    match status.get_str("state") {
+        Some(found) => found.to_string()
+        None => "disabled"
+    }
+}
+
+/// The filesystem watcher's status.
+///
+/// `state` is `off` because nothing watches the whole root: `features::watch`
+/// watches only a folder that some tab has open.
+fn watcher_status() -> json::Value {
+    json!({
+        "state": "off",
+        "backend": "poll",
+        "detail": "not started",
+        "watcheddirs": 0,
+        "events": 0,
+        "overflows": 0,
+    })
+}
+
+/// The release check's cached result (`updatecheck`).
+fn update_status(context: &Context) -> json::Value {
+    pkg::updatecheck::health_json(context)
+}
+
+/// The memo for [`inventory_json`]: `(stamp, entries)`.
+static INVENTORY: Mutex<Vec<(i64, Vec<json::Value>)>> = Mutex::new(Vec::new())
+
+/// Every optional tool, whether it is on `PATH`, and the version it reports.
+///
+/// Cached because each entry spawns its tool. `version` is null when the tool
+/// is absent, or present and silent — present-but-silent is a useful answer of
+/// its own, so it is not downgraded to "missing".
+pub fn inventory_json() -> Vec<json::Value> {
+    let now = time::now_unix()
+    {
+        let cache = INVENTORY.lock()
+        let slot = &*cache
+        if !slot.is_empty() {
+            let at = slot[0].0
+            if now - at < INVENTORY_TTL_SECS {
+                let mut out: Vec<json::Value> = Vec::new()
+                for entry in &slot[0].1 {
+                    out.push(entry.clone())
+                }
+                return out
+            }
+        }
+    }
+    let mut entries: Vec<json::Value> = Vec::new()
+    for index in 0..tools::OPTIONAL_TOOLS.len() {
+        let tool = &tools::OPTIONAL_TOOLS[index]
+        let available = tools::locate(tool.program).is_some()
+        let version = if available {
+            probe_version(tool.program, tool.version_arg)
+        } else {
+            json::Value::Null
+        }
+        let object = json!({"name": tool.program, "available": available, "version": version})
+        entries.push(object)
+    }
+    let mut cache = INVENTORY.lock()
+    let slot = &mut *cache
+    slot.clear()
+    slot.push((now, entries.clone()))
+    entries
+}
+
+/// The first line of `program version_arg` containing `digit.digit`, or null.
+///
+/// The first line is frequently not the one naming the release: `rsync
+/// --version` opens with `openrsync: protocol version 29` and `zip -v` with a
+/// copyright notice.
+fn probe_version(program: &str, version_arg: &str) -> json::Value {
+    let Some(output) = tools::run_bounded(
+        program,
+        &[version_arg],
+        Duration::from_secs(VERSION_TIMEOUT_SECS),
+    ) else {
+        return json::Value::Null
+    }
+    let text = String::from_utf8_lossy(&output.0)
+    for line in text.split('\n') {
+        if names_a_version(line) {
+            return json::Value::text(line.trim())
+        }
+    }
+    json::Value::Null
+}
+
+/// Whether `byte` is an ASCII digit, `0`..`9`.
+fn is_digit(byte: u8) -> bool {
+    byte >= b'0' && byte <= b'9'
+}
+
+/// Whether `line` carries a `digit.digit` pair.
+fn names_a_version(line: &str) -> bool {
+    let bytes = line.as_bytes()
+    let mut index = 0
+    while index + 2 < bytes.len() {
+        if is_digit(bytes[index]) && bytes[index + 1] == b'.' && is_digit(bytes[index + 2]) {
+            return true
+        }
+        index += 1
+    }
+    false
+}
+
+/// Gathers a [`Snapshot`]. One statvfs, one registry read.
+pub fn snapshot(context: &Context) -> Snapshot {
+    let config = context.config()
+    let root = context.serverroot()
+    let volume = volume_space(&root)
+    let index = index_status()
+    let (jobs_total, jobs_running, job_failed) = jobs::counts()
+    let tool_missing = !tools::missing_report().is_empty()
+    let degraded = root_unreadable(&root) ||
+        is_degraded(
+            &index_state(),
+            job_failed,
+            tool_missing,
+            volume.clone(),
+            config.number("diskalertpercent", 5),
+        )
+    let (requests, uploaded_bytes, denials) = counters()
+    Snapshot {
+        uptime: context.uptime_secs(),
+        degraded,
+        volume,
+        index,
+        jobs_total,
+        jobs_running,
+        job_failed,
+        requests,
+        uploaded_bytes,
+        denials,
+    }
+}
+
+/// `GET|HEAD /_fileapi/health`.
+///
+/// Anonymous → liveness only. READ → the full report.
+pub fn health(context: &Context, request: &mut Request) -> Response {
+    let snap = snapshot(context)
+    let status = if snap.degraded {
+        "degraded"
+    } else {
+        "ok"
+    }
+    let mut object = json::Object::from([
+        ("status", json::Value::text(status)),
+        ("service", json::Value::text("shibafileserver")),
+        ("version", json::Value::text(&context.version)),
+        ("uptime", snap.uptime.to_json()),
+    ])
+    if !page::may_read(context, request) {
+        return Response::json(200, &json::Value::object(object))
+    }
+    let config = context.config()
+    object.insert("hostname", json::Value::text(&config.hostname))
+    // An unreachable volume reports null, not zero: zero free space reads as a
+    // full disk, which is a different and much more alarming fact than "that
+    // mount is gone".
+    let mut disk = json::Object::new()
+    match snap.volume {
+        Some((available, total)) => {
+            disk.insert("available", available.to_json())
+            disk.insert("total", total.to_json())
+        }
+        None => {
+            disk.insert("available", json::Value::Null)
+            disk.insert("total", json::Value::Null)
+        }
+    }
+    object.insert("disk", json::Value::object(disk))
+    let jobs = snap.to_json_jobs()
+    let counters = snap.to_json_counters()
+    object.insert("index", snap.index)
+    object.insert("watcher", watcher_status())
+    object.insert("jobs", jobs)
+    object.insert("tools", json::Value::array(inventory_json()))
+    object.insert("update", update_status(context))
+    object.insert("counters", counters)
+    Response::json(200, &json::Value::object(object))
+}
+
+/// `GET /_fileapi/metrics`: the numbers health collects, in the Prometheus text
+/// exposition format.
+///
+/// Gated like health's detail half, and with no anonymous half at all: liveness
+/// is health's job, and a scrape target that answered anonymously would be one
+/// more place for the disk and index numbers to leak.
+pub fn metrics(context: &Context, request: &mut Request) -> Response {
+    if !page::may_read(context, request) {
+        note_denial()
+        return Response::error("permission-denied", "Metrics require READ access.")
+    }
+    let body = render(context)
+    let mut response = Response::text(200, &body)
+    response.set_header("Content-Type", METRICS_CONTENT_TYPE)
+    response
+}
+
+/// Escapes a label value: backslash, double quote and newline.
+fn label(value: &str) -> String {
+    let mut out = String::new()
+    for ch in value.chars() {
+        if ch == '\\' {
+            out.push_str("\\\\")
+        } else if ch == '"' {
+            out.push_str("\\\"")
+        } else if ch == '\n' {
+            out.push_str("\\n")
+        } else {
+            out.push(ch)
+        }
+    }
+    out
+}
+
+/// Appends one metric family: HELP, TYPE, then each sample.
+fn family(out: &mut String, name: &str, kind: &str, help: &str, samples: &[(String, i64)]) {
+    out.push_str(&format("# HELP {name} {help}\n"))
+    out.push_str(&format("# TYPE {name} {kind}\n"))
+    for sample in samples {
+        let labels = sample.0.clone()
+        let value = sample.1
+        if labels.is_empty() {
+            out.push_str(&format("{name} {value}\n"))
+        } else {
+            out.push_str(&format("{name}{{{labels}}} {value}\n"))
+        }
+    }
+}
+
+/// One sample with no labels.
+fn one(value: i64) -> Vec<(String, i64)> {
+    let mut samples: Vec<(String, i64)> = Vec::new()
+    samples.push((String::new(), value))
+    samples
+}
+
+/// Renders the exposition body. Separate from the handler so the format is
+/// testable without a request.
+pub fn render(context: &Context) -> String {
+    let snap = snapshot(context)
+    let mut out = String::new()
+    let version = format("version=\"{}\"", label(&context.version))
+    family(&mut out, "shiba_info", "gauge", "Build information.", &[(version, 1)])
+    family(
+        &mut out,
+        "shiba_uptime_seconds",
+        "gauge",
+        "Seconds since the server started.",
+        &one(snap.uptime),
+    )
+    family(
+        &mut out,
+        "shiba_degraded",
+        "gauge",
+        "1 when health would report status=degraded.",
+        &one(
+            if snap.degraded {
+                1
+            } else {
+                0
+            },
+        ),
+    )
+    if let Some((available, total)) = snap.volume {
+        family(
+            &mut out,
+            "shiba_disk_available_bytes",
+            "gauge",
+            "Free bytes on the served volume.",
+            &one(i64::saturating_from(available)),
+        )
+        family(
+            &mut out,
+            "shiba_disk_total_bytes",
+            "gauge",
+            "Total bytes on the served volume.",
+            &one(i64::saturating_from(total)),
+        )
+    }
+    let state = index_state()
+    let mut states: Vec<(String, i64)> = Vec::new()
+    let known = ["ready", "stale", "building", "oversized", "disabled"]
+    for &name in &known {
+        let on = if name == state {
+            1
+        } else {
+            0
+        }
+        states.push((format("state=\"{name}\""), on))
+    }
+    family(
+        &mut out,
+        "shiba_index_state",
+        "gauge",
+        "Search index state; the labelled state is 1.",
+        &states,
+    )
+    let mut jobs_samples: Vec<(String, i64)> = Vec::new()
+    jobs_samples.push(("state=\"running\"", i64::saturating_from(snap.jobs_running)))
+    jobs_samples.push(
+        ("state=\"other\"", i64::saturating_from(snap.jobs_total - snap.jobs_running)),
+    )
+    family(&mut out, "shiba_jobs", "gauge", "Background jobs in the registry.", &jobs_samples)
+    family(
+        &mut out,
+        "shiba_job_failed",
+        "gauge",
+        "1 when a finished job exited nonzero.",
+        &one(
+            if snap.job_failed {
+                1
+            } else {
+                0
+            },
+        ),
+    )
+    // Presence only, never a version: each version probe is a spawn, which is
+    // fine once for a human and wrong for a 15 s scrape.
+    let mut tool_samples: Vec<(String, i64)> = Vec::new()
+    for index in 0..tools::OPTIONAL_TOOLS.len() {
+        let tool = &tools::OPTIONAL_TOOLS[index]
+        let present = tools::locate(tool.program).is_some() && !tools::is_missing(tool.program)
+        tool_samples.push(
+            (
+                format("tool=\"{}\"", label(tool.program)),
+                if present {
+                    1
+                } else {
+                    0
+                },
+            ),
+        )
+    }
+    family(
+        &mut out,
+        "shiba_tool_available",
+        "gauge",
+        "Whether an optional external tool is on PATH.",
+        &tool_samples,
+    )
+    family(
+        &mut out,
+        "shiba_requests_total",
+        "counter",
+        "Requests served.",
+        &one(i64::saturating_from(snap.requests)),
+    )
+    family(
+        &mut out,
+        "shiba_uploaded_bytes_total",
+        "counter",
+        "Bytes accepted by upload paths.",
+        &one(i64::saturating_from(snap.uploaded_bytes)),
+    )
+    family(
+        &mut out,
+        "shiba_denials_total",
+        "counter",
+        "Credentials that failed to verify plus tier-gate refusals.",
+        &one(i64::saturating_from(snap.denials)),
+    )
+    let mut webhook_samples: Vec<(String, i64)> = Vec::new()
+    webhook_samples.push(("outcome=\"delivered\"", pkg::webhooks::delivered()))
+    webhook_samples.push(("outcome=\"failed\"", pkg::webhooks::failed()))
+    webhook_samples.push(("outcome=\"dropped\"", pkg::webhooks::dropped()))
+    family(
+        &mut out,
+        "shiba_webhook_deliveries_total",
+        "counter",
+        "Webhook deliveries by outcome.",
+        &webhook_samples,
+    )
+    out
+}
+
+#[test]
+fn label_values_are_escaped() {
+    assert(
+        label("a\"b\\c\nd") == "a\\\"b\\\\c\\nd",
+        "a quote, a backslash and a newline are all escaped",
+    )
+}
+
+#[test]
+fn a_zero_threshold_never_reports_a_full_disk() {
+    assert(!disk_nearly_full(Some((1, 1000)), 0), "0 disables the check")
+    assert(!disk_nearly_full(None, 5), "no reading is never full")
+    assert(disk_nearly_full(Some((40, 1000)), 5), "4% free is below 5%")
+    assert(!disk_nearly_full(Some((60, 1000)), 5), "6% free is above it")
+}
+
+#[test]
+fn only_a_capability_loss_degrades() {
+    assert(!is_degraded("ready", false, false, Some((500, 1000)), 5), "nothing wrong is ok")
+    assert(is_degraded("oversized", false, false, None, 5), "index gave up")
+    assert(is_degraded("ready", true, false, None, 5), "a job failed")
+    assert(is_degraded("ready", false, true, None, 5), "a tool went missing")
+    assert(!is_degraded("building", false, false, None, 5), "rebuilding is not trouble")
+    assert(!is_degraded("stale", false, false, None, 5), "nor is stale")
+}
+
+#[test]
+fn a_version_line_needs_a_digit_dot_digit() {
+    assert(names_a_version("ffmpeg version 6.1.1"), "a release line")
+    assert(!names_a_version("Copyright (c) 1990 Info-ZIP"), "a copyright notice")
+    assert(!names_a_version(""), "an empty line")
+}
+
+#[test]
+fn the_counters_only_climb() {
+    let (before, _, _) = counters()
+    note_request()
+    note_request()
+    let (after, _, _) = counters()
+    assert(after >= before + 2, "a tally a reader subtracts must never go back")
+}

@@ -1,0 +1,12 @@
+[
+  {"status": 200},
+  {"header X-Shiba-Upload-Offset": "5", "json": {"complete": false, "offset": 5}, "status": 200},
+  {"listing": [".hidden", "a.txt", "b", "doc.pdf", "f86baedd538c2fc5.e83c02cc10b84c98.shiba-part", "page.html", "secret", "trash.txt.deleted", "upload.shiba-part", "z10.txt", "z9.txt", "Ünïcode name.txt"]},
+  {"header Cache-Control": "no-store", "header X-Shiba-Upload-Offset": "5", "status": 200},
+  {"header X-Shiba-Upload-Offset": "5", "json": {"errors": ["Upload is at offset 5; the chunk started at 7."], "offset": 5}, "status": 409},
+  {"header X-Shiba-Upload-Offset": "10", "json": {"complete": true, "offset": 10}, "status": 200},
+  {"content": "0123456789", "exists": true},
+  {"listing": [".hidden", "a.txt", "b", "doc.pdf", "movie.bin", "page.html", "secret", "trash.txt.deleted", "upload.shiba-part", "z10.txt", "z9.txt", "Ünïcode name.txt"]},
+  {"json": {"code": "invalid-request", "errors": ["Invalid Content-Range header. Expected 'bytes <start>-<end>/<total>'."]}, "status": 400},
+  {"json": {"code": "invalid-request", "errors": ["Invalid X-Shiba-Upload-Id: expected 1-128 of [A-Za-z0-9_-]."]}, "status": 400}
+]

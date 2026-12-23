@@ -1,0 +1,156 @@
+{
+  "fixture": "basic",
+  "config": {
+    "writepassword": "w"
+  },
+  "normalize": [
+    [
+      "(https?)://[0-9.]+:[0-9]+",
+      "\\1://HOST:PORT"
+    ],
+    [
+      "[0-9a-f]{64}",
+      "TOKEN"
+    ],
+    [
+      "\"created\":[0-9]+",
+      "\"created\":TS"
+    ],
+    [
+      "\"expires\":[0-9]+",
+      "\"expires\":TS"
+    ]
+  ],
+  "steps": [
+    {
+      "login": "w",
+      "compare": [
+        "status",
+        "json"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/shares",
+      "json": {
+        "command": "create",
+        "path": "/a.txt",
+        "expiresdays": 1
+      },
+      "capture": {
+        "name": "token",
+        "pattern": "\"token\":\"([0-9a-f]{64})\""
+      },
+      "compare": [
+        "status",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/s/{{token}}",
+      "anonymous": true,
+      "compare": [
+        "status",
+        "body",
+        "headers:Content-Type,Content-Disposition"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/s/{{token}}/nope.txt",
+      "anonymous": true,
+      "compare": [
+        "status",
+        "body"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/shares",
+      "json": {
+        "command": "list"
+      },
+      "compare": [
+        "status",
+        "body"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/shares",
+      "json": {
+        "command": "create",
+        "path": "/empty",
+        "uploadonly": true,
+        "expiresdays": 1
+      },
+      "capture": {
+        "name": "dropbox",
+        "pattern": "\"token\":\"([0-9a-f]{64})\""
+      },
+      "compare": [
+        "status",
+        "body"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/shares",
+      "json": {
+        "command": "create",
+        "path": "/nope",
+        "expiresdays": 1
+      },
+      "compare": [
+        "status",
+        "body"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/shares",
+      "json": {
+        "command": "create",
+        "path": "/a.txt",
+        "expiresdays": -1
+      },
+      "compare": [
+        "status",
+        "body"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/shares",
+      "json": {
+        "command": "bogus"
+      },
+      "compare": [
+        "status",
+        "body"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/shares",
+      "json": {
+        "command": "revoke",
+        "token": "{{token}}"
+      },
+      "compare": [
+        "status",
+        "body"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/s/{{token}}",
+      "anonymous": true,
+      "compare": [
+        "status",
+        "body"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,222 @@
+//! A buffered connection: the read buffer and the socket in one owner.
+//!
+//! The buffer belongs here rather than in a `BufReader` because the request
+//! parser and the body reader must share it: a pipelined request sitting in
+//! the buffer after a body must still be seen by the next parse. One `&mut
+//! Conn` for both is what makes that impossible to get wrong, and it is also
+//! what lets the same code run over TLS, where there is only one handle.
+use std::io
+use std::net::TcpStream
+use std::time::Duration
+
+use pkg::sys::stream::PlainStream
+use pkg::sys::stream::Stream
+
+/// How much is taken off the socket at a time.
+pub const BUFFER_SIZE: usize = 16384
+
+pub struct Conn {
+    stream: Box<dyn Stream>
+    buffer: Vec<u8>
+    pos: usize
+    cap: usize
+    peer: String
+}
+
+impl Conn {
+    pub fn new(stream: Box<dyn Stream>, peer: &str) -> Conn {
+        Conn {
+            stream,
+            buffer: vec![0u8; BUFFER_SIZE],
+            pos: 0,
+            cap: 0,
+            peer: peer.to_string(),
+        }
+    }
+    /// A plain TCP connection.
+    pub fn plain(socket: TcpStream, peer: &str) -> Conn {
+        Conn::new(Box::new(PlainStream::new(socket)), peer)
+    }
+    /// Whether input taken off the socket is still unread (a pipelined
+    /// request): no readiness will announce it.
+    pub fn has_buffered(&self) -> bool {
+        self.pos < self.cap
+    }
+    /// `ip:port` of the other end.
+    pub fn peer(&self) -> &str {
+        &self.peer
+    }
+    /// Reads up to `out.len()` bytes from the buffer first, then the socket.
+    ///
+    /// An empty buffer reads straight into `out`, so a 64 KiB file body costs
+    /// one copy rather than two.
+    pub fn read(&mut self, out: &mut [u8]) -> Result<usize, io::Error> {
+        if out.is_empty() {
+            return Ok(0)
+        }
+        if self.pos < self.cap {
+            let want = self.cap - self.pos
+            let take = if want < out.len() {
+                want
+            } else {
+                out.len()
+            }
+            for index in 0..take {
+                out[index] = self.buffer[self.pos + index]
+            }
+            self.pos += take
+            return Ok(take)
+        }
+        self.stream.read(out)
+    }
+    /// Reads up to and including the next `byte`, appending to `out`.
+    ///
+    /// The count is what this call added; 0 means end of stream and nothing
+    /// read, which is how the parser tells a clean close from a short line.
+    pub fn read_until(&mut self, byte: u8, out: &mut Vec<u8>) -> Result<usize, io::Error> {
+        let mut total = 0
+        loop {
+            if self.pos >= self.cap {
+                let got = self.stream.read(&mut self.buffer)?
+                if got == 0 {
+                    return Ok(total)
+                }
+                self.pos = 0
+                self.cap = got
+            }
+            let mut index = self.pos
+            while index < self.cap {
+                let found = self.buffer[index]
+                index += 1
+                if found == byte {
+                    out.extend_from_slice(&self.buffer[self.pos..index])
+                    total += index - self.pos
+                    self.pos = index
+                    return Ok(total)
+                }
+            }
+            out.extend_from_slice(&self.buffer[self.pos..self.cap])
+            total += self.cap - self.pos
+            self.pos = self.cap
+        }
+    }
+    /// Writes every byte of `bytes`.
+    pub fn write_all(&mut self, bytes: &[u8]) -> Result<(), io::Error> {
+        let mut sent = 0
+        while sent < bytes.len() {
+            match self.stream.write(&bytes[sent..]) {
+                Ok(0) => {
+                    return Err(
+                        io::Error::new(io::ErrorKind::BrokenPipe, "the client stopped reading"),
+                    )
+                }
+                Ok(count) => sent += count
+                Err(why) => {
+                    return match why.kind() {
+                        io::ErrorKind::Interrupted => continue
+                        _ => Err(why)
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn flush(&mut self) -> Result<(), io::Error> {
+        self.stream.flush()
+    }
+    /// Sets how long a read may block; `None` waits forever.
+    pub fn set_read_timeout(&mut self, timeout: Option<Duration>) -> Result<(), io::Error> {
+        self.stream.set_read_timeout(timeout)
+    }
+    pub fn set_write_timeout(&mut self, timeout: Option<Duration>) -> Result<(), io::Error> {
+        self.stream.set_write_timeout(timeout)
+    }
+    /// Shuts both directions down; the socket itself closes when dropped.
+    pub fn shutdown(&mut self) {
+        self.stream.shutdown()
+    }
+}
+
+#[test]
+fn a_buffered_line_comes_back_in_one_piece() {
+    let mut conn = Conn {
+        stream: Box::new(MemoryStream::new(b"GET / HTTP/1.1\r\n\r\nrest".to_vec())),
+        buffer: vec![0u8; BUFFER_SIZE],
+        pos: 0,
+        cap: 0,
+        peer: "test",
+    }
+    let mut line: Vec<u8> = Vec::new()
+    assert(conn.read_until(10, &mut line).unwrap() == 16, "the first line")
+    assert(line == b"GET / HTTP/1.1\r\n".to_vec(), "with its terminator")
+    line.clear()
+    assert(conn.read_until(10, &mut line).unwrap() == 2, "the blank line")
+    // The bytes after the blank line are still in the buffer, which is what a
+    // pipelined request depends on.
+    let mut rest = [0u8; 8]
+    assert(conn.read(&mut rest).unwrap() == 4, "the pipelined tail")
+    assert(&rest[..4] == b"rest", "and it is the bytes that followed")
+}
+
+#[test]
+fn a_body_read_takes_the_buffered_bytes_first() {
+    let mut conn = Conn {
+        stream: Box::new(MemoryStream::new(b"abcdef".to_vec())),
+        buffer: vec![0u8; BUFFER_SIZE],
+        pos: 0,
+        cap: 0,
+        peer: "test",
+    }
+    let mut head: Vec<u8> = Vec::new()
+    assert(conn.read_until(10, &mut head).unwrap() == 6, "every byte, with no newline found")
+    assert(head == b"abcdef".to_vec(), "every byte was still returned")
+    let mut out = [0u8; 4]
+    assert(conn.read(&mut out).unwrap() == 0, "and the stream is at its end")
+}
+
+/// A stream over a fixed set of bytes, so the buffer's tests need no socket.
+struct MemoryStream {
+    data: Vec<u8>
+    at: usize
+}
+
+impl MemoryStream {
+    fn new(data: Vec<u8>) -> MemoryStream {
+        MemoryStream {
+            data,
+            at: 0,
+        }
+    }
+}
+
+impl Stream for MemoryStream {
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, io::Error> {
+        if self.at >= self.data.len() {
+            return Ok(0)
+        }
+        let left = self.data.len() - self.at
+        let take = if left < out.len() {
+            left
+        } else {
+            out.len()
+        }
+        for index in 0..take {
+            out[index] = self.data[self.at + index]
+        }
+        self.at += take
+        Ok(take)
+    }
+    fn write(&mut self, out: &[u8]) -> Result<usize, io::Error> {
+        Ok(out.len())
+    }
+    fn flush(&mut self) -> Result<(), io::Error> {
+        Ok(())
+    }
+    fn set_read_timeout(&self, _timeout: Option<Duration>) -> Result<(), io::Error> {
+        Ok(())
+    }
+    fn set_write_timeout(&self, _timeout: Option<Duration>) -> Result<(), io::Error> {
+        Ok(())
+    }
+    fn shutdown(&self) {}
+}

@@ -1,0 +1,29 @@
+{
+  "fixture": "basic",
+  "config": {},
+  "steps": [
+    {
+      "method": "GET",
+      "path": "/_fileapi/getconfig",
+      "compare": [
+        "status",
+        "json"
+      ],
+      "ignore": [
+        "/configtext",
+        "/commandline",
+        "/health"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/_fileapi/getconfig",
+      "headers": {
+        "X-Forwarded-For": "10.0.0.9"
+      },
+      "compare": [
+        "status"
+      ]
+    }
+  ]
+}

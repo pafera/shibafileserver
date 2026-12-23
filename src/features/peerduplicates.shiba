@@ -1,0 +1,687 @@
+//! `POST /_fileapi/peerduplicates`.
+//!
+//! The peer is asked for a SUMMARY of the sizes it holds, not for its files:
+//! only the sizes both sides have can pair, so the answer says which sizes are
+//! worth hashing here. A file is full-hashed only when its size appears in that
+//! answer, which is what keeps a comparison of two large trees from reading
+//! every byte twice.
+//!
+//! A peer's rows are untrusted: a hash that is not 64 lowercase hex characters,
+//! an empty path, a path past 4096 bytes or one with a control character is
+//! dropped rather than reported as a duplicate.
+use std::json
+
+use pkg::crypto
+use pkg::features::page
+use pkg::fsops::names
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::fsops::walk
+use pkg::httpcore::app::Context
+use pkg::httpcore::ndjson::Emitter
+use pkg::httpcore::ndjson::streaming_response
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::peers::client
+use pkg::sys::fs
+use pkg::util::percent
+
+/// The smallest file that can be a duplicate.
+pub const MIN_CANDIDATE_BYTES: u64 = 1024
+
+/// Sizes one summary request may name.
+const MAX_SUMMARY_SIZES: usize = 100000
+
+/// Rows the peer may answer with.
+const MAX_PEER_ROWS: usize = 200000
+
+/// The longest path a peer row may carry.
+const MAX_PEER_PATH_BYTES: usize = 4096
+
+/// Groups reported before the answer says `truncated`.
+const DEFAULT_MAX_GROUPS: usize = 2000
+
+/// Rows per `r` line.
+const ROWS_PER_LINE: usize = 32
+
+/// Every key the body may carry.
+const KNOWN_KEYS: [&'static str; 10] = [
+    "path",
+    "dirname",
+    "foldername",
+    "filename",
+    "filepath",
+    "remotepath",
+    "showhiddenfiles",
+    "ip",
+    "port",
+    "csrf_token",
+]
+
+/// The `path` spellings, in the order PaferaFileServer's aliases resolve.
+const PATH_KEYS: [&'static str; 5] = ["path", "dirname", "foldername", "filename", "filepath"]
+
+#[derive(Deserialize)]
+#[json(lenient)]
+struct PeerRequest {
+    /// Replaced by the first `PATH_KEYS` spelling, read by hand: its error
+    /// names the key.
+    path: String
+    /// Empty reads as `/`.
+    #[json(default, error = "invalid type for `remotepath`: expected a string")]
+    remotepath: String
+    showhiddenfiles: i64
+    ip: String
+    port: String
+    password: String
+    scheme: String
+}
+
+fn parse_request(body: &json::Value) -> Result<PeerRequest, String> {
+    let Some(object) = body.as_object() else {
+        return Err("the request body was empty, too large, or unreadable")
+    }
+    let mut known = 0
+    for &known_key in &KNOWN_KEYS {
+        if object.contains_key(known_key) {
+            known += 1
+        }
+    }
+    if object.len() > known {
+        return Err("the request body names a field this endpoint does not take")
+    }
+    let mut path = "/".to_string()
+    for &name in &PATH_KEYS {
+        if let Some(value) = object.get(name) {
+            let Some(text) = value.as_str() else {
+                return Err(format("invalid type for `{name}`: expected a string"))
+            }
+            path = text.to_string()
+            break
+        }
+    }
+    let mut parsed: PeerRequest = json::from_value(body).map_err(
+        fn(why) { why.message().to_string() },
+    )?
+    parsed.path = path
+    if parsed.remotepath.is_empty() {
+        parsed.remotepath = "/"
+    }
+    Ok(parsed)
+}
+
+/// One local file that could be a duplicate.
+struct LocalFile {
+    path: String
+    size: u64
+}
+
+/// Every file under `root` at least [`MIN_CANDIDATE_BYTES`] long.
+fn size_walk(root: &str, include_hidden: bool, audience: Audience) -> Vec<LocalFile> {
+    let mut out: Vec<LocalFile> = Vec::new()
+    let options = walk::WalkOptions::new(include_hidden, audience)
+    let mut walker = walk::Walker::new(root, options)
+    loop {
+        let Some(entry) = walker.next() else {
+            break
+        }
+        if !entry.is_file || entry.size < MIN_CANDIDATE_BYTES {
+            continue
+        }
+        if names::is_reserved_name(&entry.name) {
+            continue
+        }
+        // A second name for one inode is one file, not a duplicate of itself.
+        let Ok(metadata) = fs::lstat(&entry.path) else {
+            continue
+        }
+        if metadata.nlink() > 1 {
+            continue
+        }
+        out.push(
+            LocalFile {
+                path: entry.path,
+                size: entry.size,
+            },
+        )
+    }
+    out
+}
+
+/// One row of the peer's answer.
+#[derive(Deserialize)]
+#[json(lenient)]
+struct PeerRow {
+    path: String
+    #[json(with = "std::json::via_i64")]
+    size: u64
+    hash: String
+}
+
+/// The peer's answer: its rows, whether it truncated, and its errors.
+struct PeerAnswer {
+    rows: Vec<PeerRow>
+    truncated: bool
+    error: Option<String>
+}
+
+fn is_hex_digest(text: &str) -> bool {
+    if text.len() != 64 {
+        return false
+    }
+    for character in text.chars() {
+        let ok = match character {
+            '0' => true
+            '1' => true
+            '2' => true
+            '3' => true
+            '4' => true
+            '5' => true
+            '6' => true
+            '7' => true
+            '8' => true
+            '9' => true
+            'a' => true
+            'b' => true
+            'c' => true
+            'd' => true
+            'e' => true
+            'f' => true
+            _ => false
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn has_control(text: &str) -> bool {
+    for character in text.chars() {
+        if (character as u32) < 0x20 || character as u32 == 0x7F {
+            return true
+        }
+    }
+    false
+}
+
+/// Asks the peer which of `sizes` it holds, and parses what it says.
+fn ask_peer(request: &PeerRequest, sizes: &[u64]) -> PeerAnswer {
+    let mut empty = PeerAnswer {
+        rows: Vec::new(),
+        truncated: false,
+        error: None,
+    }
+    let Ok(port) = request.port.trim().parse::<u16>() else {
+        empty.error = Some("Invalid peer port")
+        return empty
+    }
+    let mut rows: Vec<json::Value> = Vec::new()
+    for size in sizes {
+        rows.push(json::Value::int(*size as i64))
+    }
+    let body = json!({"path": request.remotepath, "mode": "summary", "sizes": rows})
+    let payload = json::to_string(&body)
+    let mut incoming = match client::request(
+        &request.ip,
+        port,
+        request.scheme == "https",
+        "POST",
+        "/_fileapi/duplicates",
+        &request.password,
+        payload.as_bytes(),
+        64 * 1024 * 1024,
+        client::READ_TIMEOUT,
+    ) {
+        Ok(found) => found
+        Err(why) => {
+            empty.error = Some(format("Could not reach the peer: {why}"))
+            return empty
+        }
+    }
+    let status = incoming.head.status
+    if status == 429 {
+        let retry = match incoming.header("Retry-After") {
+            Some(text) => text.to_string()
+            None => "a minute"
+        }
+        empty.error = Some(
+            format("The peer is busy with another duplicate scan. Try again in {retry} seconds."),
+        )
+        return empty
+    }
+    if status < 200 || status >= 300 {
+        empty.error = Some(format("The peer answered {status}"))
+        return empty
+    }
+    let text = match incoming.read_text(64 * 1024 * 1024) {
+        Ok(found) => found
+        Err(why) => {
+            empty.error = Some(format("The peer's answer could not be read: {why}"))
+            return empty
+        }
+    }
+    let Ok(value) = json::parse(&text) else {
+        empty.error = Some("The peer's answer was not JSON")
+        return empty
+    }
+    let Some(object) = value.as_object() else {
+        empty.error = Some("The peer's answer was not an object")
+        return empty
+    }
+    if let Some(field) = object.get("errors") {
+        if let Some(list) = field.as_array() {
+            if list.len() > 0 {
+                if let Some(message) = list[0].as_str() {
+                    empty.error = Some(message.to_string())
+                }
+            }
+        }
+    }
+    if empty.error.is_some() {
+        return empty
+    }
+    if let Some(field) = object.get("truncated") {
+        if let Some(flag) = field.as_bool() {
+            empty.truncated = flag
+        }
+    }
+    if let Some(field) = object.get("files") {
+        if let Some(list) = field.as_array() {
+            let mut index = 0
+            while index < list.len() && index < MAX_PEER_ROWS {
+                let row = &list[index]
+                index += 1
+                if let Some(found) = peer_row_of(row) {
+                    empty.rows.push(found)
+                }
+            }
+        }
+    }
+    empty
+}
+
+/// One peer row, or `None` when it is unusable.
+fn peer_row_of(row: &json::Value) -> Option<PeerRow> {
+    let Ok(found) = PeerRow::from_json(row) else {
+        return None
+    }
+    if found.path.is_empty() || found.path.len() > MAX_PEER_PATH_BYTES {
+        return None
+    }
+    if has_control(&found.path) || !is_hex_digest(&found.hash) || found.size == 0 {
+        return None
+    }
+    Some(found)
+}
+
+/// The distinct sizes both sides have, largest first.
+fn shared_sizes(local: &[LocalFile], peer: &[PeerRow]) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new()
+    for file in local {
+        let mut present = false
+        for row in peer {
+            if row.size == file.size {
+                present = true
+                break
+            }
+        }
+        if !present {
+            continue
+        }
+        if out.contains(&file.size) {
+            continue
+        }
+        out.push(file.size)
+        if out.len() >= MAX_SUMMARY_SIZES {
+            break
+        }
+    }
+    out.sort()
+    out.reverse()
+    out
+}
+
+/// `POST /_fileapi/peerduplicates`.
+pub fn peerduplicates(context: &Context, request: &mut Request) -> Response {
+    let body = request.read_json_default()?
+    let parsed = parse_request(&body).or_code("invalid-request")?
+    if !page::may_read(context, request) {
+        return Response::error(
+            "permission-denied",
+            "Listing files requires login. Please log in first.",
+        )
+    }
+    if parsed.ip.is_empty() || parsed.port.is_empty() || parsed.password.is_empty() {
+        return Response::error("invalid-request", "Missing params")
+    }
+    if !client::is_safe_peer_ip_text(&parsed.ip) {
+        return Response::error(
+            "invalid-request",
+            &format("Refusing to contact {}: only RFC 1918 LAN addresses are allowed", parsed.ip),
+        )
+    }
+    let Ok(dirpath) = percent::decode(&parsed.path) else {
+        return Response::error("invalid-request", "Invalid path encoding")
+    }
+    let serverroot = page::served_root(context, request)
+    let siteflags = context.config().flags
+    let audience = Audience::Served
+    let Some(fullpath) = resolve::read_with_flags(&serverroot, &dirpath, siteflags, audience) else {
+        return Response::error("not-found", &format("Could not find {}", parsed.path))
+    }
+    let Ok(metadata) = fs::stat(&fullpath) else {
+        return Response::error("invalid-request", "Duplicate scanning needs a folder")
+    }
+    if !metadata.is_dir() {
+        return Response::error("invalid-request", "Duplicate scanning needs a folder")
+    }
+    let maxgroups = match context.config().number("maxduplicategroups", DEFAULT_MAX_GROUPS as i64) {
+        found if found > 0 => usize::saturating_from(found)
+        _ => DEFAULT_MAX_GROUPS
+    }
+    let include_hidden = parsed.showhiddenfiles != 0
+    let work = Box::new(
+        move fn(emitter: Emitter) {
+            run(&emitter, parsed, fullpath, include_hidden, audience, maxgroups)
+        },
+    )
+    streaming_response(context, work)
+}
+
+/// One duplicate group: the bytes, and who holds them.
+#[derive(Serialize)]
+struct Group {
+    hash: String
+    size: u64
+    #[json(rename = "files")]
+    local: Vec<String>
+    remote: Vec<String>
+}
+
+fn run(
+    emitter: &Emitter,
+    parsed: PeerRequest,
+    fullpath: String,
+    include_hidden: bool,
+    audience: Audience,
+    maxgroups: usize,
+) {
+    emitter.info("Sizing local files…")
+    let local = size_walk(&fullpath, include_hidden, audience)
+    if local.len() == 0 {
+        let summary = json!({
+            "truncated": false,
+            "groups": 0,
+            "reclaimable": 0,
+            "mincandidatebytes": MIN_CANDIDATE_BYTES as i64,
+        })
+        emitter.summary(&summary)
+        emitter.done(0)
+        return
+    }
+    let mut sizes: Vec<u64> = Vec::new()
+    for file in &local {
+        if !sizes.contains(&file.size) {
+            sizes.push(file.size)
+        }
+    }
+    sizes.sort()
+    sizes.reverse()
+    if sizes.len() > MAX_SUMMARY_SIZES {
+        sizes.truncate(MAX_SUMMARY_SIZES)
+    }
+    emitter.info(&format("Asking {}:{} about {} file sizes…", parsed.ip, parsed.port, sizes.len()))
+    let answer = ask_peer(&parsed, &sizes)
+    if let Some(message) = answer.error {
+        emitter.err(&message)
+        emitter.done(-1)
+        return
+    }
+    let shared = shared_sizes(&local, &answer.rows)
+    let mut groups: Vec<Group> = Vec::new()
+    let mut hashed = 0
+    for file in &local {
+        if emitter.is_closed() {
+            emitter.done(-2)
+            return
+        }
+        if !shared.contains(&file.size) {
+            continue
+        }
+        let Some(found) = crypto::sha256_file(&file.path, 0) else {
+            continue
+        }
+        let digest = crypto::to_hex(&found)
+        hashed += 1
+        add_to_group(&mut groups, file.size, &digest, &file.path, true)
+    }
+    for row in &answer.rows {
+        add_to_group(&mut groups, row.size, &row.hash, &row.path, false)
+    }
+    emitter.info(&format("Hashed {hashed} of {} local files…", local.len()))
+    // A group with only one side is not a duplicate: it says a file exists, not
+    // that the bytes are somewhere else too.
+    let mut kept: Vec<Group> = Vec::new()
+    for group in groups {
+        if group.local.len() == 0 || group.remote.len() == 0 {
+            continue
+        }
+        kept.push(group)
+    }
+    kept.sort_by_key(move fn(group) -> i64 { 0 - i64::saturating_from(group.size) })
+    let mut truncated = answer.truncated
+    if kept.len() > maxgroups {
+        kept.truncate(maxgroups)
+        truncated = true
+    }
+    let mut reclaimable: u64 = 0
+    let mut rows: Vec<json::Value> = Vec::new()
+    let mut batch: Vec<json::Value> = Vec::new()
+    let total = kept.len()
+    for group in &kept {
+        let holders = group.local.len() + group.remote.len()
+        if holders > 1 {
+            reclaimable += group.size * (holders - 1) as u64
+        }
+        batch.push(group.to_json())
+        if batch.len() >= ROWS_PER_LINE {
+            rows.push(json::Value::array(batch))
+            batch = Vec::new()
+        }
+    }
+    if batch.len() > 0 {
+        rows.push(json::Value::array(batch))
+    }
+    if rows.len() > 0 {
+        emitter.results(&rows)
+    }
+    let summary = json!({
+        "truncated": truncated,
+        "groups": total as i64,
+        "reclaimable": i64::saturating_from(reclaimable),
+        "mincandidatebytes": MIN_CANDIDATE_BYTES as i64,
+    })
+    emitter.summary(&summary)
+    emitter.done(0)
+}
+
+/// Folds one holder into the group for `(size, hash)`.
+fn add_to_group(groups: &mut Vec<Group>, size: u64, hash: &str, path: &str, local: bool) {
+    for index in 0..groups.len() {
+        let group = &mut groups[index]
+        if group.size == size && group.hash == hash {
+            if local {
+                group.local.push(path.to_string())
+            } else {
+                group.remote.push(path.to_string())
+            }
+            return
+        }
+    }
+    let mut fresh = Group {
+        size,
+        hash: hash.to_string(),
+        local: Vec::new(),
+        remote: Vec::new(),
+    }
+    if local {
+        fresh.local.push(path.to_string())
+    } else {
+        fresh.remote.push(path.to_string())
+    }
+    groups.push(fresh)
+}
+
+#[test]
+fn a_peer_hash_must_be_sixty_four_lowercase_hex_characters() {
+    assert(
+        is_hex_digest("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+        "assertion failed: is_hex_digest(\\\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\\")",
+    )
+    assert(
+        !is_hex_digest("0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"),
+        "assertion failed: !is_hex_digest(\\\"0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef\\\")",
+    )
+    assert(!is_hex_digest("abc"), "assertion failed: !is_hex_digest(\\\"abc\\\")")
+    assert(
+        !is_hex_digest("g123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+        "assertion failed: !is_hex_digest(\\\"g123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\\")",
+    )
+}
+
+#[test]
+fn only_sizes_both_sides_have_are_shared() {
+    let mut local: Vec<LocalFile> = Vec::new()
+    local.push(
+        LocalFile {
+            path: "/a",
+            size: 2048,
+        },
+    )
+    local.push(
+        LocalFile {
+            path: "/b",
+            size: 4096,
+        },
+    )
+    let mut peer: Vec<PeerRow> = Vec::new()
+    peer.push(
+        PeerRow {
+            path: "/x",
+            size: 4096,
+            hash: "h",
+        },
+    )
+    let shared = shared_sizes(&local, &peer)
+    assert_eq(shared.len(), 1)
+    assert_eq(shared[0], 4096)
+}
+
+#[test]
+fn a_group_needs_a_holder_on_both_sides() {
+    let mut groups: Vec<Group> = Vec::new()
+    add_to_group(&mut groups, 2048, "abc", "/local", true)
+    assert_eq(groups.len(), 1)
+    assert_eq(groups[0].remote.len(), 0)
+    add_to_group(&mut groups, 2048, "abc", "/peer", false)
+    assert_eq(groups.len(), 1)
+    assert_eq(groups[0].remote.len(), 1)
+}
+
+#[test]
+fn each_key_is_read_or_refused() {
+    let cases: [(&str, &str); 7] = [
+        ("{}", "/|/|0||||"),
+        (
+            "{\"dirname\":\"/d\",\"remotepath\":\"\",\"showhiddenfiles\":\"1\",\"ip\":1,\"port\":null}",
+            "/d|/|0||||",
+        ),
+        (
+            "{\"path\":\"/p\",\"remotepath\":\"/r\",\"showhiddenfiles\":-1,\"ip\":\"i\",\"port\":\"2\"}",
+            "/p|/r|-1|i|2||",
+        ),
+        ("{\"showhiddenfiles\":1.0}", "/|/|0||||"),
+        ("{\"filename\":5,\"remotepath\":5}", "invalid type for `filename`: expected a string"),
+        ("{\"remotepath\":null}", "invalid type for `remotepath`: expected a string"),
+        ("[]", "the request body was empty, too large, or unreadable"),
+    ]
+    for case in &cases {
+        let body = json::from_str::<json::Value>(case.0).unwrap()
+        let got = match parse_request(&body) {
+            Ok(found) => format(
+                "{}|{}|{}|{}|{}|{}|{}",
+                found.path,
+                found.remotepath,
+                found.showhiddenfiles,
+                found.ip,
+                found.port,
+                found.password,
+                found.scheme,
+            )
+            Err(why) => why
+        }
+        assert_eq(got.as_str(), case.1)
+    }
+}
+
+#[test]
+fn each_peer_row_key_is_read() {
+    let cases: [(String, String); 13] = [
+        (
+            "{\"path\":\"/a\",\"size\":5,\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}".to_string(),
+            "/a|5|0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+        ),
+        (
+            "{\"path\":\"/a\",\"size\":\"5\",\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}".to_string(),
+            "none",
+        ),
+        (
+            "{\"path\":\"/a\",\"size\":null,\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}".to_string(),
+            "none",
+        ),
+        (
+            "{\"path\":\"/a\",\"size\":-1,\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}".to_string(),
+            "none",
+        ),
+        (
+            "{\"path\":\"/a\",\"size\":0,\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}".to_string(),
+            "none",
+        ),
+        (
+            "{\"path\":\"/a\",\"size\":18446744073709551615,\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}".to_string(),
+            "none",
+        ),
+        (
+            "{\"path\":\"/a\",\"size\":9223372036854775807,\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}".to_string(),
+            "/a|9223372036854775807|0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+        ),
+        (
+            "{\"path\":\"/a\",\"size\":3.0,\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}".to_string(),
+            "none",
+        ),
+        (
+            "{\"path\":\"/a\",\"size\":1.5,\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}".to_string(),
+            "none",
+        ),
+        (
+            "{\"path\":5,\"size\":5,\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}".to_string(),
+            "none",
+        ),
+        (
+            "{\"size\":5,\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}".to_string(),
+            "none",
+        ),
+        ("{\"path\":\"/a\",\"size\":5,\"hash\":null}".to_string(), "none"),
+        ("[1]".to_string(), "none"),
+    ]
+    for case in &cases {
+        let value = json::from_str::<json::Value>(&case.0).unwrap()
+        let got = match peer_row_of(&value) {
+            Some(found) => format("{}|{}|{}", found.path, found.size, found.hash)
+            None => "none"
+        }
+        assert_eq(got.as_str(), &case.1)
+    }
+    assert(peer_row_of(&json::Value::Null).is_none(), "null")
+}

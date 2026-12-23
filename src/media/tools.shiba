@@ -1,0 +1,447 @@
+//! Which optional external tools this server can actually reach.
+//!
+//! ImageMagick, `ffmpeg`, `ffmpegthumbnailer`, poppler and LibreOffice are all
+//! optional at runtime — the server starts and serves files without any of
+//! them. What was not acceptable is *how* their absence presented: thumbnails
+//! simply never appeared, Convert failed per file with whatever the OS said,
+//! and the only diagnosis was a log file the person looking at the blank
+//! thumbnails has no reason to know exists.
+//!
+//! So absence is a fact the server holds: every tool is probed once at startup,
+//! a spawn that fails with `NotFound` records the tool too, and the browse page
+//! hands the list to the UI so the feature that does not work says why at the
+//! point it does not work.
+use std::collections::BTreeSet
+use std::env
+use std::json
+use std::process::Command
+use std::sync::Mutex
+use std::sync::OnceLock
+use std::time::Duration
+
+use pkg::sys::fs
+use pkg::sys::proc
+use pkg::util::log
+
+/// One optional external program, and what depends on it.
+#[derive(Serialize)]
+pub struct OptionalTool {
+    /// The executable this server spawns. Also the identity: messages name it,
+    /// because it is what the operator has to install.
+    pub program: &'static str
+    /// What a human calls it, when that differs (`magick` is the ImageMagick
+    /// binary, and "install magick" is not advice anyone can act on).
+    pub label: &'static str
+    /// The features that stop working without it, phrased to complete the
+    /// sentence "without it, … will not work".
+    pub powers: &'static str
+    /// The argument that makes it print its version.
+    ///
+    /// Declared per tool because there is no convention: ImageMagick wants
+    /// `--version`, ffmpeg wants `-version` (one dash, and `--version` is an
+    /// error), ffmpegthumbnailer wants `-v`, and Info-ZIP's `zip` treats
+    /// `--version` as a file name.
+    #[json(skip)]
+    pub version_arg: &'static str
+}
+
+/// Every optional tool, with the feature it powers.
+///
+/// Deliberately not every program this server may ever spawn: `tar` is present
+/// on every target platform, and `rar` is proprietary and expected to be
+/// absent. What is here is the set whose absence has actually confused someone.
+pub const OPTIONAL_TOOLS: [OptionalTool; 13] = [
+    OptionalTool {
+        program: "magick",
+        label: "ImageMagick",
+        powers: "image thumbnails and image conversion",
+        version_arg: "--version",
+    },
+    OptionalTool {
+        program: "jpegtran",
+        label: "jpegtran (libjpeg-turbo)",
+        powers: "lossless JPEG rotation when saving a rotated photo (ImageMagick re-encodes instead when this is missing)",
+        version_arg: "-version",
+    },
+    OptionalTool {
+        program: "ffmpeg",
+        label: "FFmpeg",
+        powers: "audio and video conversion, and video thumbnails when ffmpegthumbnailer is absent",
+        version_arg: "-version",
+    },
+    OptionalTool {
+        program: "ffmpegthumbnailer",
+        label: "ffmpegthumbnailer",
+        powers: "fast video thumbnails (ffmpeg is used instead when this is missing)",
+        version_arg: "-v",
+    },
+    OptionalTool {
+        program: "rsync",
+        label: "rsync",
+        powers: "peer-to-peer sync and auto-sync tasks",
+        version_arg: "--version",
+    },
+    OptionalTool {
+        program: "zip",
+        label: "zip",
+        powers: "creating .zip archives (downloading a selection as a ZIP is unaffected — the server streams that itself)",
+        version_arg: "-v",
+    },
+    OptionalTool {
+        program: "unzip",
+        label: "unzip",
+        powers: "extracting .zip archives",
+        version_arg: "-v",
+    },
+    OptionalTool {
+        program: "pdftoppm",
+        label: "poppler-utils (pdftoppm)",
+        powers: "PDF thumbnails",
+        version_arg: "-v",
+    },
+    OptionalTool {
+        program: "pdftotext",
+        label: "poppler-utils (pdftotext)",
+        powers: "PDF text for semantic search",
+        version_arg: "-v",
+    },
+    OptionalTool {
+        program: "tesseract",
+        label: "Tesseract OCR",
+        powers: "text in screenshots and scanned PDF pages for semantic search",
+        version_arg: "--version",
+    },
+    OptionalTool {
+        program: "ffprobe",
+        label: "FFmpeg (ffprobe)",
+        powers: "video duration and size for semantic search",
+        version_arg: "-version",
+    },
+    OptionalTool {
+        program: "pdfunite",
+        label: "poppler-utils (pdfunite)",
+        powers: "combining PDF files",
+        version_arg: "-v",
+    },
+    OptionalTool {
+        program: "soffice",
+        label: "LibreOffice",
+        powers: "office document preview and thumbnails (.docx, .xlsx, .pptx, .odt, .ods, .odp, .rtf, .doc, .xls, .ppt)",
+        version_arg: "--version",
+    },
+]
+
+/// Looks a program up by name.
+pub fn tool(program: &str) -> Option<OptionalTool> {
+    for index in 0..OPTIONAL_TOOLS.len() {
+        if OPTIONAL_TOOLS[index].program == program {
+            return Some(OPTIONAL_TOOLS[index])
+        }
+    }
+    None
+}
+
+/// Programs known to be unreachable, by name.
+///
+/// Seeded by [`probe_optional_tools`] and added to by [`note_missing`]. A
+/// `BTreeSet` rather than a `Vec` because the report is rendered in name order
+/// and the set is small; a `Mutex` rather than a `OnceLock` because the startup
+/// probe is not the last word — a tool can go away while the server runs, and
+/// the spawn that discovers it is the most reliable evidence there is.
+fn missing() -> &'static Mutex<BTreeSet<&'static str>> {
+    static MISSING: OnceLock<Mutex<BTreeSet<&'static str>>> = OnceLock::new()
+    MISSING.get_or_init(make_missing)
+}
+
+fn make_missing() -> Mutex<BTreeSet<&'static str>> {
+    Mutex::new(BTreeSet::new())
+}
+
+/// True when `program` is executable somewhere on `PATH`.
+pub fn on_path(program: &str) -> bool {
+    locate(program).is_some()
+}
+
+/// Where on `PATH` `program` was found, if anywhere.
+///
+/// A hand-rolled `which` rather than a crate: this is a dozen lines and one
+/// dependency is one more thing standing between a user and a build.
+///
+/// On Windows `PATH` is separated by `;` (a `:` is part of `C:\`), and a
+/// program is found by its name plus one of the `PATHEXT` extensions:
+/// `magick` is `magick.exe` on disk.
+pub fn locate(program: &str) -> Option<String> {
+    let Ok(path) = env::var("PATH") else {
+        return None
+    }
+    let windows = env::consts::OS == "windows"
+    let separator = if windows {
+        ';'
+    } else {
+        ':'
+    }
+    let suffixes = executable_suffixes(program, windows)
+    let parts: Vec<&str> = path.split(separator).collect()
+    for part in &parts {
+        let trimmed = part.trim_matches('"')
+        let dir = if trimmed.is_empty() {
+            "."
+        } else {
+            trimmed
+        }
+        for suffix in &suffixes {
+            let candidate = format("{dir}/{program}{suffix}")
+            if std::fs::is_executable(candidate.as_str()) {
+                return Some(candidate)
+            }
+        }
+    }
+    None
+}
+
+/// The endings to try after a program name: just the name elsewhere; on
+/// Windows the `PATHEXT` extensions, unless the name already carries one.
+fn executable_suffixes(program: &str, windows: bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    if !windows {
+        out.push("")
+        return out
+    }
+    let pathext = env::var("PATHEXT").unwrap_or(String::from(".COM;.EXE;.BAT;.CMD"))
+    let lower = program.to_lowercase()
+    for ext in pathext.split(';') {
+        if ext.is_empty() {
+            continue
+        }
+        if lower.ends_with(ext.to_lowercase().as_str()) {
+            out.clear()
+            out.push("")
+            return out
+        }
+        out.push(ext.to_lowercase())
+    }
+    out
+}
+
+/// Probes every optional tool and logs one report.
+///
+/// Called once at startup. Cheap — a handful of `stat` calls per tool — and it
+/// runs before the listener binds, so the very first line an operator sees
+/// already says which features this machine can offer.
+pub fn probe_optional_tools() {
+    let mut absent: Vec<usize> = Vec::new()
+    for index in 0..OPTIONAL_TOOLS.len() {
+        if !on_path(OPTIONAL_TOOLS[index].program) {
+            absent.push(index)
+        }
+    }
+    {
+        let mut set = missing().lock()
+        let found = &mut *set
+        for &item in &absent {
+            let _inserted = found.insert(OPTIONAL_TOOLS[item].program)
+        }
+    }
+    if absent.is_empty() {
+        log::write_line("[tools] all optional external tools are available")
+        return
+    }
+    // One line per tool, each naming the consequence. "ffmpeg not found" on its
+    // own is a fact; "ffmpeg not found — audio and video conversion will not
+    // work" is the thing the reader wanted to know.
+    log::write_line(
+        &format("[tools] {} optional external tool(s) are not installed:", absent.len()),
+    )
+    for &at in &absent {
+        log::write_line(
+            &format(
+                "[tools]   {} ({}) not found — without it, {} will not work",
+                OPTIONAL_TOOLS[at].label,
+                OPTIONAL_TOOLS[at].program,
+                OPTIONAL_TOOLS[at].powers,
+            ),
+        )
+    }
+}
+
+/// Records that spawning `program` failed because it does not exist.
+///
+/// An unknown name is ignored rather than allocated: this is a failure path and
+/// must not become a way to grow a set without bound.
+pub fn note_missing(program: &str) {
+    let Some(entry) = tool(program) else {
+        return
+    }
+    let mut set = missing().lock()
+    let found = &mut *set
+    // Log only on the transition, or a gallery of 500 videos would write 500
+    // identical lines.
+    let inserted = found.insert(entry.program)
+    if !inserted {
+        return
+    }
+    log::write_line(
+        &format(
+            "[tools] {} ({}) is not installed — {} will not work",
+            entry.label,
+            entry.program,
+            entry.powers,
+        ),
+    )
+}
+
+/// True when `program` is known to be unavailable.
+pub fn is_missing(program: &str) -> bool {
+    let set = missing().lock()
+    for name in set.iter() {
+        if *name == program {
+            return true
+        }
+    }
+    false
+}
+
+/// A sentence naming the tool and what its absence costs, for an error the user
+/// will read.
+///
+/// Falls back to the bare program name for anything not in the table, so a
+/// caller can use this unconditionally rather than branching.
+pub fn describe_missing(program: &str) -> String {
+    let Some(entry) = tool(program) else {
+        return format("{program} is not installed on this server")
+    }
+    format(
+        "{} ({}) is not installed on this server — without it, {} will not work",
+        entry.label,
+        entry.program,
+        entry.powers,
+    )
+}
+
+/// The missing tools, as the browse page hands them to the UI.
+pub fn missing_report() -> Vec<json::Value> {
+    let mut out: Vec<json::Value> = Vec::new()
+    let set = missing().lock()
+    for program in set.iter() {
+        let Some(entry) = tool(program) else {
+            continue
+        }
+        out.push(entry.to_json())
+    }
+    out
+}
+
+/// Forgets every recorded absence. Test hook.
+pub fn clear_missing() {
+    let mut set = missing().lock()
+    set.clear()
+}
+
+/// How much of a bounded run's output is kept.
+///
+/// Generous enough for `magick -list format` (about 40 KiB) and for a version
+/// banner, small enough that a tool that decides to print its own source cannot
+/// cost the server a gigabyte.
+const BOUNDED_OUTPUT_CAP: usize = 8 * 1024 * 1024
+
+/// Runs `program args…`, killing it after `timeout`.
+///
+/// `None` on spawn failure or timeout; otherwise its (stdout, stderr). A
+/// non-zero exit is NOT a failure: a tool that printed its version and then
+/// complained about the argument has still told us its version.
+pub fn run_bounded(program: &str, args: &[&str], timeout: Duration) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut command = Command::new(program)
+    command.args(args)
+    let Ok(output) = proc::run_capture(&mut command, timeout, BOUNDED_OUTPUT_CAP) else {
+        return None
+    }
+    if output.timed_out {
+        return None
+    }
+    Some((output.stdout, output.stderr))
+}
+
+#[test]
+fn every_tool_names_what_it_powers() {
+    for index in 0..OPTIONAL_TOOLS.len() {
+        assert(!OPTIONAL_TOOLS[index].program.is_empty(), "a tool has no program name")
+        assert(!OPTIONAL_TOOLS[index].label.is_empty(), "a tool has no label")
+        assert(
+            !OPTIONAL_TOOLS[index].powers.is_empty(),
+            &format("{} says nothing about what it powers", OPTIONAL_TOOLS[index].program),
+        )
+        assert(
+            !OPTIONAL_TOOLS[index].version_arg.is_empty(),
+            &format("{} has no version argument", OPTIONAL_TOOLS[index].program),
+        )
+    }
+}
+
+#[test]
+fn the_path_scan_finds_a_program_that_is_definitely_there() {
+    assert(on_path("sh"), "the PATH scan found no /bin/sh")
+    assert(!on_path("shiba-no-such-program-exists"), "it invented a program")
+}
+
+#[test]
+fn windows_tries_pathext_unless_the_name_has_one() {
+    assert(
+        executable_suffixes("magick", false) == vec![String::new()],
+        "elsewhere only the bare name",
+    )
+    let _ext = env::scoped_var("PATHEXT", ".COM;.EXE;.BAT")
+    assert(
+        executable_suffixes("magick", true).join(" ") == ".com .exe .bat",
+        "each PATHEXT extension is tried",
+    )
+    assert(
+        executable_suffixes("magick.EXE", true) == vec![String::new()],
+        "a name with one is used as is",
+    )
+}
+
+#[test]
+fn a_noted_absence_reaches_the_report() {
+    clear_missing()
+    assert(missing_report().is_empty(), "the report starts empty")
+    note_missing("ffmpeg")
+    assert(is_missing("ffmpeg"), "the absence is recorded")
+    let report = missing_report()
+    assert(report.len() == 1, "one absence, one row")
+    clear_missing()
+    assert(!is_missing("ffmpeg"), "clearing forgets it")
+}
+
+#[test]
+fn an_unknown_program_is_not_recorded() {
+    clear_missing()
+    note_missing("definitely-not-a-real-tool")
+    assert(missing_report().is_empty(), "an unknown name grows nothing")
+}
+
+#[test]
+fn the_description_names_the_tool_and_the_consequence() {
+    let text = describe_missing("magick")
+    assert(text.contains("ImageMagick"), "the label is in the sentence")
+    assert(text.contains("magick"), "so is the program")
+    assert(text.contains("thumbnail"), "and what its absence costs")
+    assert(describe_missing("nonesuch").contains("nonesuch"), "an unknown name still names itself")
+}
+
+#[test]
+fn a_hung_probe_is_killed_at_the_deadline() {
+    let started = std::time::Instant::now()
+    assert(
+        run_bounded("sleep", &["30"], Duration::from_millis(200)).is_none(),
+        "a hung probe answers None",
+    )
+    assert(started.elapsed() < Duration::from_secs(10), "and it is killed rather than waited out")
+    let found = run_bounded("echo", &["1.2.3"], Duration::from_secs(5))
+    match found {
+        Some((out, _)) => {
+            let text = String::from_utf8(out).unwrap_or_default()
+            assert(text.trim() == "1.2.3", "a quick probe hands back what it printed")
+        }
+        None => assert(false, "echo should be runnable")
+    }
+}

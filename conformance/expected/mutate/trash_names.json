@@ -1,0 +1,10 @@
+[
+  {"status": 200},
+  {"lines": [{"l": "[1/1] Deleting /a.txt…", "t": "i"}, {"l": "✅ Deleted 1 file(s)", "t": "i"}, {"c": 0, "t": "d"}], "status": 200},
+  {"lines": [{"l": "[1/1] Deleting /z9.txt…", "t": "i"}, {"l": "✅ Deleted 1 file(s)", "t": "i"}, {"c": 0, "t": "d"}], "status": 200},
+  {"listing": [".hidden", "a.txt.deleted", "b", "doc.pdf", "page.html", "secret", "trash.txt.deleted", "upload.shiba-part", "z10.txt", "z9.txt.deleted", "Ünïcode name.txt"]},
+  {"lines": [{"l": "[1/1] Deleting /z9.txt.deleted…", "t": "i"}, {"l": "✅ Deleted 1 file(s)", "t": "i"}, {"c": 0, "t": "d"}], "status": 200},
+  {"listing": [".hidden", "a.txt.deleted", "b", "doc.pdf", "page.html", "secret", "trash.txt.deleted", "upload.shiba-part", "z10.txt", "Ünïcode name.txt"]},
+  {"lines": [{"l": "[1/1] Undeleting /a.txt.deleted…", "t": "i"}, {"l": "✅ Restored 1 file(s)", "t": "i"}, {"c": 0, "t": "d"}], "status": 200},
+  {"listing": [".hidden", "a.txt", "b", "doc.pdf", "page.html", "secret", "trash.txt.deleted", "upload.shiba-part", "z10.txt", "Ünïcode name.txt"]}
+]

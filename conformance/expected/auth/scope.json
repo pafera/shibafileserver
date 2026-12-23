@@ -1,0 +1,4 @@
+[
+  {"json": {"canadmin": false, "canmanage": false, "canread": true, "canshell": false, "canwrite": true}, "status": 200},
+  {"json": {"dirinfos": [], "dirs": [], "files": [{"filename": "c.jpg", "flags": 2, "modified": 1700000000, "size": 22}], "freespace": "<masked>", "lastuseddirs": [], "offset": 0, "totaldirs": 0, "totalfiles": 1, "truncated": false}, "status": 200}
+]

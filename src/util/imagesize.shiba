@@ -1,0 +1,365 @@
+//! Pixel dimensions of an image, read from its header.
+//!
+//! Why this exists: thumbnails are generated as a hard square crop, so the
+//! browser's `naturalWidth` on a tile says nothing about the source, and the
+//! justified layout needs the real proportions. Decoding the image to learn two
+//! integers would mean linking an image codec this project deliberately does
+//! not have — every thumbnail comes from an external tool. Every format here
+//! states its dimensions in a fixed place near the start of the file, so this
+//! reads a header rather than a picture.
+//!
+//! Coverage is deliberately partial: JPEG, PNG, GIF, WebP and BMP. Anything
+//! else is `None`, and the caller falls back to a default ratio — a layout hint
+//! that is absent is a tile of the wrong shape, not a broken page.
+use pkg::sys::fs
+
+/// The most any format here needs read before its dimensions appear.
+///
+/// JPEG is why this is not 32 bytes: its frame header follows however much EXIF,
+/// ICC profile and thumbnail data the camera wrote first, routinely tens of
+/// kilobytes. The scan stops at the first frame header regardless; this is only
+/// the point past which a file is assumed not to be a JPEG worth reading.
+const MAX_HEADER_SCAN: usize = 1 << 20
+
+/// Width and height in pixels, or `None` when the format is unknown, the file
+/// is unreadable, or the header is truncated.
+///
+/// These are the STORED dimensions and do not account for an EXIF orientation
+/// tag. A caller that cares how the image is displayed must swap them for the
+/// rotated orientations — `photos::read_photo_meta` does exactly that.
+pub fn read_image_size(path: &str) -> Option<(u32, u32)> {
+    let Ok(head) = fs::read_prefix(path, 32) else {
+        return None
+    }
+    if head.len() >= 24 && &head[0..8] == b"\x89PNG\r\n\x1a\n" {
+        return png_size(&head)
+    }
+    if (head.len() >= 10 && &head[0..6] == b"GIF87a") ||
+        (head.len() >= 10 && &head[0..6] == b"GIF89a") {
+        // Little-endian, unlike every other format here.
+        return dimensions(le16(&head, 6), le16(&head, 8))
+    }
+    if head.len() >= 30 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        return webp_size(&head)
+    }
+    if head.len() >= 26 && &head[0..2] == b"BM" {
+        // BITMAPINFOHEADER: signed 32-bit, and a negative height means a
+        // top-down bitmap rather than a negative picture.
+        let w = abs_i32(&head, 18)
+        let h = abs_i32(&head, 22)
+        return dimensions(w, h)
+    }
+    if head.len() >= 2 && head[0] == 0xFF && head[1] == 0xD8 {
+        // The frame header is not in the first 32 bytes of any real photo, so
+        // the walk gets the whole scan window.
+        let Ok(whole) = fs::read_prefix(path, MAX_HEADER_SCAN) else {
+            return None
+        }
+        return jpeg_size(&whole)
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Byte reading
+// ---------------------------------------------------------------------------
+fn be16(bytes: &[u8], at: usize) -> u32 {
+    ((bytes[at] as u32) << 8) | bytes[at + 1] as u32
+}
+
+fn be32(bytes: &[u8], at: usize) -> u32 {
+    ((bytes[at] as u32) << 24) | ((bytes[at + 1] as u32) << 16) | ((bytes[at + 2] as u32) << 8) |
+        bytes[at + 3] as u32
+}
+
+fn le16(bytes: &[u8], at: usize) -> u32 {
+    ((bytes[at + 1] as u32) << 8) | bytes[at] as u32
+}
+
+fn le24(bytes: &[u8], at: usize) -> u32 {
+    ((bytes[at + 2] as u32) << 16) | ((bytes[at + 1] as u32) << 8) | bytes[at] as u32
+}
+
+fn le32(bytes: &[u8], at: usize) -> u32 {
+    ((bytes[at + 3] as u32) << 24) | ((bytes[at + 2] as u32) << 16) |
+        ((bytes[at + 1] as u32) << 8) |
+        bytes[at] as u32
+}
+
+/// A 32-bit little-endian field read as a signed number, made positive.
+fn abs_i32(bytes: &[u8], at: usize) -> u32 {
+    let raw = le32(bytes, at) as i64
+    let signed = if raw > 2147483647 {
+        raw - 4294967296
+    } else {
+        raw
+    }
+    if signed < 0 {
+        return u32::saturating_from(-signed)
+    }
+    u32::saturating_from(signed)
+}
+
+/// Rejects a zero in either axis.
+///
+/// A zero is not a small image, it is a failed parse — and it would reach the
+/// layout as a division by zero when the tile's aspect ratio is computed.
+fn dimensions(w: u32, h: u32) -> Option<(u32, u32)> {
+    if w == 0 || h == 0 {
+        return None
+    }
+    Some((w, h))
+}
+
+// ---------------------------------------------------------------------------
+// Formats
+// ---------------------------------------------------------------------------
+fn png_size(head: &[u8]) -> Option<(u32, u32)> {
+    // The IHDR chunk is required to be first, so its payload starts at a fixed
+    // offset: 8 signature + 4 length + 4 type.
+    if &head[12..16] != b"IHDR" {
+        return None
+    }
+    dimensions(be32(head, 16), be32(head, 20))
+}
+
+fn webp_size(head: &[u8]) -> Option<(u32, u32)> {
+    // Three incompatible chunk layouts share the WebP container.
+    if &head[12..16] == b"VP8 " {
+        // Lossy: a 3-byte start code, then 14-bit dimensions.
+        if head.len() < 30 || &head[23..26] != b"\x9d\x01\x2a" {
+            return None
+        }
+        let w = le16(head, 26) & 0x3FFF
+        let h = le16(head, 28) & 0x3FFF
+        return dimensions(w, h)
+    }
+    if &head[12..16] == b"VP8L" {
+        // Lossless: 14-bit fields packed across four bytes, each stored one
+        // less than the real value.
+        if head.len() < 25 || head[20] != 0x2F {
+            return None
+        }
+        let bits = le32(head, 21)
+        return dimensions((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
+    }
+    if &head[12..16] == b"VP8X" {
+        // Extended: 24-bit dimensions, also stored one less.
+        if head.len() < 30 {
+            return None
+        }
+        return dimensions(le24(head, 24) + 1, le24(head, 27) + 1)
+    }
+    None
+}
+
+/// Walks JPEG segments to the first Start Of Frame.
+///
+/// The dimensions are not at a fixed offset: they follow however much EXIF, ICC
+/// profile and thumbnail data the camera wrote first. So this follows the
+/// segment lengths rather than searching for a byte pattern — a search would
+/// find a frame header inside the EXIF thumbnail's own compressed data.
+fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut at = 2
+    while at < bytes.len() {
+        // Segments are byte-aligned, but padding 0xFF bytes between them is
+        // legal, so skip to the marker rather than assuming it is next.
+        while at < bytes.len() && bytes[at] != 0xFF {
+            at += 1
+        }
+        while at < bytes.len() && bytes[at] == 0xFF {
+            at += 1
+        }
+        if at >= bytes.len() {
+            return None
+        }
+        let kind = bytes[at]
+        at += 1
+        // SOF0..SOF15 carry the frame header, except DHT (0xC4), the reserved
+        // 0xC8 and DAC (0xCC), which are different segments in the same range.
+        let is_frame = kind >= 0xC0 && kind <= 0xCF && kind != 0xC4 && kind != 0xC8 && kind != 0xCC
+        if is_frame {
+            // length(2) precision(1) height(2) width(2)
+            if at + 7 > bytes.len() {
+                return None
+            }
+            return dimensions(be16(bytes, at + 5), be16(bytes, at + 3))
+        }
+        // Standalone markers carry no length field to skip over.
+        if kind == 0xD8 || kind == 0x01 || (kind >= 0xD0 && kind <= 0xD7) {
+            continue
+        }
+        // Start of scan: the entropy-coded data begins and there is no frame
+        // header left to find.
+        if kind == 0xDA || kind == 0xD9 {
+            return None
+        }
+        if at + 2 > bytes.len() {
+            return None
+        }
+        let length = be16(bytes, at)
+        // A length below 2 does not describe a segment; treating it as one
+        // would walk backwards forever.
+        if length < 2 {
+            return None
+        }
+        at += length as usize
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+fn scratch(tag: &str) -> String {
+    let base = format("{}", std::fs::TempDir::with_prefix(&format("sfs-{tag}-")).unwrap().keep())
+    base
+}
+
+fn write(name: &str, bytes: &[u8]) -> String {
+    let path = format("{}/{name}", scratch("image"))
+    let _ = fs::write_file(&path, bytes, 420)
+    path
+}
+
+#[test]
+fn png_dimensions_come_from_ihdr() {
+    let mut bytes: Vec<u8> = Vec::new()
+    bytes.extend_from_slice(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    bytes.extend_from_slice(&[0, 0, 0, 13])
+    bytes.extend_from_slice(b"IHDR")
+    bytes.extend_from_slice(&[0, 0, 7, 128])
+    bytes.extend_from_slice(&[0, 0, 4, 56])
+    bytes.extend_from_slice(&[8, 2, 0, 0, 0])
+    assert(read_image_size(&write("a.png", &bytes)) == Some((1920, 1080)), "png")
+}
+
+#[test]
+fn gif_dimensions_are_little_endian() {
+    let mut bytes: Vec<u8> = Vec::new()
+    bytes.extend_from_slice(b"GIF89a")
+    bytes.extend_from_slice(&[0x80, 0x02])
+    bytes.extend_from_slice(&[0xE0, 0x01])
+    bytes.extend_from_slice(&[0; 16])
+    assert(read_image_size(&write("a.gif", &bytes)) == Some((640, 480)), "gif")
+}
+
+#[test]
+fn bmp_reads_a_top_down_bitmap_as_positive() {
+    let mut bytes: Vec<u8> = Vec::new()
+    bytes.extend_from_slice(b"BM")
+    bytes.extend_from_slice(&[0; 16])
+    bytes.extend_from_slice(&[0x20, 0x03, 0x00, 0x00])
+    // Negative height: top-down row order, not a negative picture.
+    bytes.extend_from_slice(&[0xA8, 0xFD, 0xFF, 0xFF])
+    bytes.extend_from_slice(&[0; 8])
+    assert(read_image_size(&write("a.bmp", &bytes)) == Some((800, 600)), "bmp")
+}
+
+#[test]
+fn webp_covers_all_three_chunk_layouts() {
+    // Lossy VP8.
+    let mut lossy: Vec<u8> = Vec::new()
+    lossy.extend_from_slice(b"RIFF\0\0\0\0WEBPVP8 ")
+    lossy.extend_from_slice(&[0; 7])
+    lossy.extend_from_slice(&[0x9D, 0x01, 0x2A])
+    lossy.extend_from_slice(&[0x2C, 0x01])
+    lossy.extend_from_slice(&[0xC8, 0x00])
+    assert(read_image_size(&write("l.webp", &lossy)) == Some((300, 200)), "lossy")
+    // Lossless VP8L: 14-bit fields, each stored one less.
+    let mut lossless: Vec<u8> = Vec::new()
+    lossless.extend_from_slice(b"RIFF\0\0\0\0WEBPVP8L")
+    lossless.extend_from_slice(&[0; 4])
+    lossless.push(0x2F)
+    // (299) | (199 << 14)
+    let packed: u32 = 299 | (199 << 14)
+    lossless.extend_from_slice(
+        &[
+            (packed & 0xFF) as u8,
+            ((packed >> 8) & 0xFF) as u8,
+            ((packed >> 16) & 0xFF) as u8,
+            ((packed >> 24) & 0xFF) as u8,
+        ],
+    )
+    lossless.extend_from_slice(&[0; 8])
+    assert(read_image_size(&write("ll.webp", &lossless)) == Some((300, 200)), "lossless")
+    // Extended VP8X: 24-bit, also one less.
+    let mut extended: Vec<u8> = Vec::new()
+    extended.extend_from_slice(b"RIFF\0\0\0\0WEBPVP8X")
+    extended.extend_from_slice(&[0; 8])
+    extended.extend_from_slice(&[0x2B, 0x01, 0x00])
+    extended.extend_from_slice(&[0xC7, 0x00, 0x00])
+    extended.extend_from_slice(&[0; 4])
+    assert(read_image_size(&write("x.webp", &extended)) == Some((300, 200)), "extended")
+}
+
+#[test]
+fn jpeg_walks_past_metadata_to_the_frame_header() {
+    let mut bytes: Vec<u8> = Vec::new()
+    bytes.extend_from_slice(&[0xFF, 0xD8])
+    // An APP1 segment big enough that a fixed-offset reader would never reach
+    // the frame header behind it.
+    let payload: Vec<u8> = Vec::new()
+    let mut filled = 0
+    let mut payload = payload
+    while filled < 4000 {
+        payload.push(0x41)
+        filled += 1
+    }
+    bytes.extend_from_slice(&[0xFF, 0xE1])
+    let length = payload.len() + 2
+    bytes.extend_from_slice(&[((length >> 8) & 0xFF) as u8, (length & 0xFF) as u8])
+    bytes.extend_from_slice(&payload)
+    // SOF0: length, precision, height, width
+    bytes.extend_from_slice(&[0xFF, 0xC0])
+    bytes.extend_from_slice(&[0x00, 17, 8])
+    bytes.extend_from_slice(&[0x0B, 0xB8])
+    bytes.extend_from_slice(&[0x0F, 0xA0])
+    bytes.extend_from_slice(&[0; 10])
+    assert(read_image_size(&write("a.jpg", &bytes)) == Some((4000, 3000)), "jpeg")
+}
+
+#[test]
+fn a_marker_in_the_numeric_frame_range_that_is_not_one_is_skipped() {
+    let mut bytes: Vec<u8> = Vec::new()
+    bytes.extend_from_slice(&[0xFF, 0xD8])
+    // DHT (0xC4) sits inside 0xC0..=0xCF and is not a frame header.
+    bytes.extend_from_slice(&[0xFF, 0xC4])
+    bytes.extend_from_slice(&[0x00, 6, 1, 2, 3, 4])
+    // Progressive SOF2.
+    bytes.extend_from_slice(&[0xFF, 0xC2])
+    bytes.extend_from_slice(&[0x00, 17, 8])
+    bytes.extend_from_slice(&[0x03, 0x00])
+    bytes.extend_from_slice(&[0x04, 0x00])
+    bytes.extend_from_slice(&[0; 10])
+    assert(read_image_size(&write("b.jpg", &bytes)) == Some((1024, 768)), "progressive")
+}
+
+#[test]
+fn a_truncated_or_unknown_file_yields_nothing_rather_than_a_guess() {
+    assert(read_image_size(&write("t.png", &[0x89, 0x50, 0x4E, 0x47])).is_none(), "truncated png")
+    assert(read_image_size(&write("t.txt", b"hello there")).is_none(), "not an image")
+    assert(
+        read_image_size(&format("{}/missing.jpg", scratch("image-none"))).is_none(),
+        "a missing file",
+    )
+    // A JPEG that never reaches a frame header must terminate.
+    assert(
+        read_image_size(
+            &write("s.jpg", &[0xFF, 0xD8, 0xFF, 0xDA, 0, 0, 0, 0, 0, 0, 0, 0]),
+        ).is_none(),
+        "start of scan",
+    )
+}
+
+#[test]
+fn a_zero_axis_is_a_failed_parse_not_a_small_image() {
+    let mut bytes: Vec<u8> = Vec::new()
+    bytes.extend_from_slice(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    bytes.extend_from_slice(&[0, 0, 0, 13])
+    bytes.extend_from_slice(b"IHDR")
+    bytes.extend_from_slice(&[0, 0, 0, 0])
+    bytes.extend_from_slice(&[0, 0, 4, 56])
+    bytes.extend_from_slice(&[8, 2, 0, 0, 0])
+    assert(read_image_size(&write("z.png", &bytes)).is_none(), "zero width")
+}

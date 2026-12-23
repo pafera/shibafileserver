@@ -1,0 +1,19 @@
+//! `#[json(with = "text_items")]`: a list of strings read tolerantly, as the
+//! state readers always have — non-strings dropped, a non-array read as empty.
+use std::json
+
+pub fn to_json(value: &Vec<String>) -> json::Value {
+    value.to_json()
+}
+
+pub fn from_json(value: &json::Value) -> Result<Vec<String>, json::JsonError> {
+    let mut out: Vec<String> = Vec::new()
+    if let Some(items) = value.as_array() {
+        for item in items {
+            if let Some(text) = item.as_str() {
+                out.push(text.to_string())
+            }
+        }
+    }
+    Ok(out)
+}

@@ -1,0 +1,39 @@
+{
+  "fixture": "listing",
+  "config": {"writepassword": "w"},
+  "normalize": [["[0-9a-f]{32}", "ID"]],
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/delete",
+      "json": {"files": ["/a.txt", "/z9.txt"], "background": 1},
+      "capture": {"name": "jobid", "pattern": "\"id\":\"([0-9a-f]{32})\""},
+      "compare": ["status"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/jobwatch",
+      "json": {"id": "{{jobid}}"},
+      "compare": ["status", "headers:Content-Type", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/jobwatch",
+      "json": {"id": "{{jobid}}", "offset": 2},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/jobwatch",
+      "json": {"id": "00000000000000000000000000000000"},
+      "compare": ["status", "body"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/jobwatch",
+      "json": {"offset": 0},
+      "compare": ["status", "body"]
+    }
+  ]
+}

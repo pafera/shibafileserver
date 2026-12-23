@@ -1,0 +1,166 @@
+//! The boolean feature flags, declared once.
+//!
+//! The table below is the only source: the CLI parser, the file's flag
+//! aggregation and `doctor` all iterate it, so a flag that exists is a flag
+//! that can be set.
+use std::json
+
+/// Prevents anyone from deleting files even with the admin password.
+pub const DISABLE_DELETE: i64 = 0x1
+
+/// Prevents anyone from renaming files even with the admin password.
+pub const DISABLE_RENAME: i64 = 0x2
+
+/// Prevents anyone from moving files even with the admin password.
+pub const DISABLE_MOVE: i64 = 0x4
+
+/// Prevents anyone from copying files even with the admin password.
+pub const DISABLE_COPY: i64 = 0x8
+
+/// Prevents anyone from creating new folders even with the admin password.
+pub const DISABLE_NEW_FOLDER: i64 = 0x10
+
+/// Prevents anyone from permanently deleting files even with the admin password.
+pub const DISABLE_PERMANENT_DELETE: i64 = 0x20
+
+/// Prevents anyone from uploading files even with the admin password.
+pub const DISABLE_UPLOAD: i64 = 0x40
+
+/// Prevents anyone from shutting down the server even with the admin password.
+pub const DISABLE_SHUTDOWN: i64 = 0x80
+
+/// Prevents anyone from transcoding media files even with the admin password.
+pub const DISABLE_TRANSCODE: i64 = 0x100
+
+/// Prevents anyone from compressing files even with the admin password.
+pub const DISABLE_COMPRESS: i64 = 0x200
+
+/// Prevents anyone from decompressing files even with the admin password.
+pub const DISABLE_DECOMPRESS: i64 = 0x400
+
+/// Enables running shell commands; opt-in because the risk is unbounded.
+pub const ENABLE_SHELL_COMMAND: i64 = 0x800
+
+/// Enables ffmpegthumbnailer for faster video thumbnails.
+pub const ENABLE_FFMPEGTHUMBNAILER: i64 = 0x1000
+
+/// Shows files only to logged-in users.
+pub const ENABLE_PRIVATE_FILES: i64 = 0x2000
+
+/// Disables SSH keychecking to automatically rsync to roaming IPs.
+pub const DISABLE_SSH_KEYCHECK: i64 = 0x4000
+
+/// Forces symlink containment: a link whose target leaves the root is refused.
+pub const RESTRICT_SYMLINK_TARGETS: i64 = 0x8000
+
+/// Skip mDNS advertise+browse on startup.
+pub const DISABLE_MDNS: i64 = 0x10000
+
+/// Prevents anyone from duplicating files even with the admin password.
+pub const DISABLE_DUPLICATE: i64 = 0x20000
+
+/// Prevents anyone from creating new files even with the admin password.
+pub const DISABLE_NEW_FILE: i64 = 0x40000
+
+/// Prevents anyone from editing text files even with the admin password.
+pub const DISABLE_EDIT: i64 = 0x80000
+
+/// Opt-in — expose the served root over WebDAV under `/dav`.
+pub const ENABLE_WEBDAV: i64 = 0x100000
+
+/// Opt-out of symlink containment (inverted default since 1.10.23).
+pub const ALLOW_SYMLINK_TARGETS_OUTSIDE_ROOT: i64 = 0x200000
+
+/// Do not spawn a browser at the served URL after binding.
+pub const DISABLE_AUTO_OPEN: i64 = 0x400000
+
+/// Opt-in — the maintenance loop posts operational alerts to the webhooks.
+pub const ENABLE_OPS_ALERTS: i64 = 0x800000
+
+/// Opt-in — WRITE callers may have the server fetch an http(s) URL.
+pub const ENABLE_URL_DOWNLOAD: i64 = 0x1000000
+
+/// Opt-in — index the tree by meaning through an embedding server.
+pub const ENABLE_SEMANTIC_SEARCH: i64 = 0x2000000
+
+/// `(config key / CLI argument, bit)` for every declared flag, in declaration
+/// order.
+pub const FLAGS: [(&str, i64); 26] = [
+    ("disabledelete", DISABLE_DELETE),
+    ("disablerename", DISABLE_RENAME),
+    ("disablemove", DISABLE_MOVE),
+    ("disablecopy", DISABLE_COPY),
+    ("disablenewfolder", DISABLE_NEW_FOLDER),
+    ("disablepermanentdelete", DISABLE_PERMANENT_DELETE),
+    ("disableupload", DISABLE_UPLOAD),
+    ("disableshutdown", DISABLE_SHUTDOWN),
+    ("disabletranscode", DISABLE_TRANSCODE),
+    ("disablecompress", DISABLE_COMPRESS),
+    ("disabledecompress", DISABLE_DECOMPRESS),
+    ("enableshellcommand", ENABLE_SHELL_COMMAND),
+    ("enableffmpegthumbnailer", ENABLE_FFMPEGTHUMBNAILER),
+    ("enableprivatefiles", ENABLE_PRIVATE_FILES),
+    ("disablesshkeycheck", DISABLE_SSH_KEYCHECK),
+    ("restrictsymlinktargets", RESTRICT_SYMLINK_TARGETS),
+    ("disablemdns", DISABLE_MDNS),
+    ("disableduplicate", DISABLE_DUPLICATE),
+    ("disablenewfile", DISABLE_NEW_FILE),
+    ("disableedit", DISABLE_EDIT),
+    ("enablewebdav", ENABLE_WEBDAV),
+    ("allowsymlinktargetsoutsideroot", ALLOW_SYMLINK_TARGETS_OUTSIDE_ROOT),
+    ("noopen", DISABLE_AUTO_OPEN),
+    ("enableopsalerts", ENABLE_OPS_ALERTS),
+    ("enableurldownload", ENABLE_URL_DOWNLOAD),
+    ("enablesemanticsearch", ENABLE_SEMANTIC_SEARCH),
+]
+
+/// The bit `name` sets, when `name` is a flag.
+pub fn bit_of(name: &str) -> Option<i64> {
+    for &(flag, bit) in &FLAGS {
+        if flag == name {
+            return Some(bit)
+        }
+    }
+    None
+}
+
+/// Whether `flags` has `bit` set.
+pub fn is_on(flags: i64, bit: i64) -> bool {
+    (flags & bit) != 0
+}
+
+/// Whether a config-file value turns its flag on: `true`, a non-zero number, or
+/// the strings `"1"` / `"true"` (any case).
+fn truthy(value: &json::Value) -> bool {
+    match value {
+        json::Value::Bool(on) => {
+            *on
+        }
+        json::Value::Number(number) => {
+            match number.as_i64() {
+                Some(whole) => whole != 0
+                None => false
+            }
+        }
+        json::Value::String(text) => {
+            text == "1" || text.to_lowercase() == "true"
+        }
+        _ => {
+            false
+        }
+    }
+}
+
+/// Aggregates the human-readable boolean config keys into the single `flags`
+/// bitfield the rest of the server reads.
+pub fn aggregate(config: &json::Value) -> i64 {
+    let mut flags = 0
+    for &(name, bit) in &FLAGS {
+        if let Some(value) = config.get(name) {
+            if truthy(value) {
+                flags |= bit
+            }
+        }
+    }
+    flags
+}

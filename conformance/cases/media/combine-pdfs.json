@@ -1,0 +1,15 @@
+{
+  "fixture": "media",
+  "config": {"writepassword": "w"},
+  "requires": ["pdfunite"],
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/combine",
+      "json": {"filepaths": ["/doc.pdf", "/doc2.pdf"]},
+      "compare": ["status"]
+    },
+    {"fs": "/doc - combined.pdf", "compare": ["exists"]}
+  ]
+}

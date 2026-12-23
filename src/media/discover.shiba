@@ -1,0 +1,1047 @@
+//! Media extensions this machine's `magick` and `ffmpeg` can read beyond the
+//! curated tables, found once at startup on a background thread.
+//!
+//! Classification only: listing icons, slideshow, search filters and the
+//! semantic index. Thumbnails and conversion stay on the curated tables
+//! ([`classify::thumbnailable_image`], [`classify::transcodable_audio`],
+//! [`classify::transcodable_video`]) — a coder or demuxer found here is one
+//! nobody has vetted for reading references written inside the file.
+//!
+//! Also the extra OUTPUT formats the Convert dialogs offer: writable `magick`
+//! coders and ffmpeg muxers with an encodable default codec. Writing is not the
+//! hazard reading is; the input is still curated.
+use std::collections::BTreeSet
+use std::json
+use std::sync::OnceLock
+use std::thread
+use std::time::Duration
+
+use pkg::media::classify
+use pkg::media::tools
+use pkg::util::formats
+use pkg::util::log
+
+/// How long one probe command may run before it is killed.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10)
+
+/// How many `ffmpeg -h` probes run at once.
+const FFMPEG_WORKERS: usize = 8
+
+/// ImageMagick modules that are pseudo-images, scripts, markup, URL fetchers or
+/// other delegates — never a file kind worth classifying. `VID`, `TILE` and
+/// `STEGANO` read another file named by the input.
+const MAGICK_SKIP_MODULES: [&'static str; 46] = [
+    "CAPTION",
+    "CLIPBOARD",
+    "C2PA",
+    "DOT",
+    "EPHEMERAL",
+    "FRACTAL",
+    "GRADIENT",
+    "HALD",
+    "HISTOGRAM",
+    "HTML",
+    "INFO",
+    "INLINE",
+    "JSON",
+    "LABEL",
+    "MAGICK",
+    "MASK",
+    "MATTE",
+    "MSL",
+    "MVG",
+    "NULL",
+    "PANGO",
+    "PATTERN",
+    "PCL",
+    "PDF",
+    "PLASMA",
+    "PREVIEW",
+    "PS",
+    "PS2",
+    "PS3",
+    "SCREENSHOT",
+    "SHOW",
+    "STEGANO",
+    "STRIMG",
+    "SVG",
+    "THUMBNAIL",
+    "TILE",
+    "TXT",
+    "URL",
+    "VID",
+    "VIDEO",
+    "WMF",
+    "X",
+    "XC",
+    "XPS",
+    "XTRN",
+    "YAML",
+]
+
+/// Writable `magick` modules allowed as Convert targets: each writes one
+/// ordinary image file. An allowlist, because a module outside it may write to a
+/// device, printer, fd or memory (`PRINT`, `FD`, `MPR`, `WIN`).
+const MAGICK_OUTPUT_MODULES: [&'static str; 61] = [
+    "AAI", "ART", "ASE", "AVS", "BMP", "CALS", "CIN", "CIP", "DDS", "DPX", "EPT", "EXR", "FARBFELD",
+    "FAX", "FITS", "FL32", "FPX", "GIF", "HDR", "HEIC", "HRZ", "ICON", "IPL", "JBIG", "JP2", "JPEG",
+    "JXL", "MAT", "MIFF", "MTV", "OTB", "PALM", "PCD", "PCX", "PDB", "PDF", "PGX", "PICT", "PNG",
+    "PNM", "PS", "PS2", "PS3", "PSD", "QOI", "RGF", "SF3", "SGI", "SIXEL", "SUN", "TGA", "TIFF",
+    "VICAR", "VIFF", "VIPS", "WBMP", "WEBP", "WPG", "XBM", "XPM", "XWD",
+]
+
+/// Curated image Convert targets, which the dialog already lists, and coder
+/// variants whose name is not an extension anyone uses (`png24`).
+const SKIP_IMAGE_OUTPUTS: [&'static str; 35] = [
+    "jpg",
+    "jpeg",
+    "png",
+    "webp",
+    "bmp2",
+    "bmp3",
+    "epdf",
+    "epi",
+    "eps2",
+    "eps3",
+    "epsf",
+    "epsi",
+    "ept",
+    "ept2",
+    "ept3",
+    "fax",
+    "g3",
+    "g4",
+    "gif87",
+    "group4",
+    "icon",
+    "jpe",
+    "pcds",
+    "pdfa",
+    "picon",
+    "pjpeg",
+    "png00",
+    "png24",
+    "png32",
+    "png48",
+    "png64",
+    "png8",
+    "pocketmod",
+    "ps2",
+    "ps3",
+]
+
+/// Extensions the curated ffmpeg Convert targets already write.
+const CURATED_FFMPEG_OUTPUT_EXTENSIONS: [&'static str; 5] = ["mp3", "m4a", "opus", "mp4", "mkv"]
+
+/// Muxers that write several files, a stream, a manifest, a checksum or nothing,
+/// or that parse the output name as a spec. `a64`, `fits`, `dvd`, `rawvideo` and
+/// `spdif` write nothing a player opens.
+const FFMPEG_SKIP_MUXERS: [&'static str; 35] = [
+    "a64",
+    "dvd",
+    "fits",
+    "rawvideo",
+    "spdif",
+    "chromaprint",
+    "crc",
+    "dash",
+    "fifo",
+    "fifo_test",
+    "framecrc",
+    "framehash",
+    "framemd5",
+    "ffmetadata",
+    "hash",
+    "hds",
+    "hls",
+    "image2",
+    "image2pipe",
+    "md5",
+    "mpjpeg",
+    "null",
+    "rtp",
+    "rtp_mpegts",
+    "rtsp",
+    "sap",
+    "segment",
+    "smoothstreaming",
+    "ssegment",
+    "stream_segment",
+    "streamhash",
+    "tee",
+    "uncodedframecrc",
+    "webm_chunk",
+    "webm_dash_manifest",
+]
+
+/// Extensions too generic to mean "media" whichever tool claims them.
+/// `ism`/`isma` are Smooth Streaming manifests, `mks` subtitles-only Matroska,
+/// `psp` usually Paint Shop Pro.
+const GENERIC_EXTENSIONS: [&'static str; 44] = [
+    "adf", "apl", "ass", "bin", "bit", "cgi", "csv", "dat", "file", "ftp", "htm", "html", "http",
+    "https", "idf", "ism", "isma", "json", "log", "m3u", "m3u8", "md", "mks", "msl", "null", "psp",
+    "rco", "rt", "sami", "sf", "smi", "son", "srt", "ssa", "str", "sub", "tco", "text", "txt",
+    "vtt", "xl", "xml", "yaml", "yml",
+]
+
+/// Demuxer descriptions that mark text, playlists, scripts or headerless PCM —
+/// files that are not media to a person looking at a listing.
+const FFMPEG_SKIP_WORDS: [&'static str; 7] = [
+    "subtitle", "caption", "script", "playlist", "pcm", "concat", "manifest",
+]
+
+/// Demuxers that read a manifest, playlist or metadata text.
+const FFMPEG_SKIP_DEMUXERS: [&'static str; 5] = ["concat", "dash", "ffmetadata", "hls", "tty"]
+
+/// Demuxer descriptions that say "audio" outright; checked first, so
+/// "MPEG audio layer 2/3" is audio.
+const FFMPEG_AUDIO_WORDS: [&'static str; 5] = ["audio", "sound", "speech", "voice", "music"]
+
+/// Demuxer descriptions that mark video. Anything matching neither list is
+/// audio: on a typical build the unlabelled rest is raw audio codecs and game
+/// audio (ADX, VAG, HCA, BRSTM). Only ever an icon.
+const FFMPEG_VIDEO_WORDS: [&'static str; 21] = [
+    "video",
+    "dvr",
+    "cctv",
+    "clip",
+    "film",
+    "mjpeg",
+    "mpeg",
+    "bitstream",
+    "annex b",
+    "h.26",
+    "avs",
+    "av1",
+    "4:2:",
+    "graphics",
+    "mobiclip",
+    "usm",
+    "sga",
+    "bitpacked",
+    "vivo",
+    "imx",
+    "square svs",
+]
+
+/// One ffmpeg Convert target: `-f muxer`, written as `.ext`.
+#[derive(Serialize)]
+pub struct FfmpegOutput {
+    /// Request key: `ffmpeg:<muxer>`.
+    pub key: String
+    /// The muxer passed to `-f`.
+    pub muxer: String
+    /// Output extension, the muxer's first common one.
+    pub ext: String
+    /// Dialog label.
+    pub label: String
+}
+
+/// Convert targets beyond the curated ones.
+pub struct Outputs {
+    /// `magick` coder names, which are also the output extension.
+    pub images: Vec<String>
+    /// ffmpeg muxers with an audio default codec.
+    pub audios: Vec<FfmpegOutput>
+    /// ffmpeg muxers with a video default codec.
+    pub videos: Vec<FfmpegOutput>
+}
+
+/// Extensions found on this machine, each in exactly one class and in none of
+/// the curated tables.
+pub struct Discovered {
+    /// Image extensions, from `magick -list format`.
+    pub images: Vec<String>
+    /// Audio extensions, from audio-only ffmpeg demuxers.
+    pub audios: Vec<String>
+    /// Video extensions, from every other ffmpeg demuxer.
+    pub videos: Vec<String>
+    /// Extra Convert targets.
+    pub outputs: Outputs
+}
+
+static DISCOVERED: OnceLock<Discovered> = OnceLock::new()
+
+/// `None` until the startup probe has finished.
+pub fn discovered() -> Option<&'static Discovered> {
+    DISCOVERED.get()
+}
+
+/// Starts the probe on a background thread; the server does not wait.
+pub fn start() {
+    let _handle = thread::spawn(
+        fn() {
+            let found = probe()
+            log::write_line(
+                &format(
+                    "[formats] found {} image, {} audio and {} video extension(s) beyond the built-in tables",
+                    found.images.len(),
+                    found.audios.len(),
+                    found.videos.len(),
+                ),
+            )
+            let _set = DISCOVERED.set(found)
+        },
+    )
+}
+
+/// The discovery result as the browse page's `mediaformats` key.
+pub fn to_json(found: &Discovered) -> json::Value {
+    json!({
+        "images": text_array(&found.images),
+        "audios": text_array(&found.audios),
+        "videos": text_array(&found.videos),
+        "outputs": {
+            "images": text_array(&found.outputs.images),
+            "audios": output_array(&found.outputs.audios),
+            "videos": output_array(&found.outputs.videos),
+        },
+    })
+}
+
+fn text_array(items: &[String]) -> json::Value {
+    let mut out: Vec<json::Value> = Vec::new()
+    for item in items {
+        out.push(json::Value::text(item))
+    }
+    json::Value::array(out)
+}
+
+fn output_array(items: &[FfmpegOutput]) -> json::Value {
+    let mut out: Vec<json::Value> = Vec::new()
+    for item in items {
+        out.push(item.to_json())
+    }
+    json::Value::array(out)
+}
+
+/// Whether `extension` belongs to `category`, including what this machine can
+/// read beyond the curated tables; `None` for an unknown category.
+///
+/// This is the classification the listing, the slideshow and the search filter
+/// all ask.
+pub fn in_category(category: &str, extension: &str) -> Option<bool> {
+    let base = formats::in_category(category, extension)?
+    if base {
+        return Some(true)
+    }
+    let Some(found) = discovered() else {
+        return Some(false)
+    }
+    match category {
+        "image" => Some(has_list(&found.images, extension))
+        "video" => Some(has_list(&found.videos, extension))
+        "audio" => Some(has_list(&found.audios, extension))
+        _ => Some(false)
+    }
+}
+
+/// Whether this extension names an image, curated or discovered.
+pub fn is_image(extension: &str) -> bool {
+    if formats::holds(&formats::IMAGES, extension) {
+        return true
+    }
+    let Some(found) = discovered() else {
+        return false
+    }
+    has_list(&found.images, extension)
+}
+
+/// Whether `format` is a discovered image Convert target.
+pub fn image_output(format: &str) -> bool {
+    let Some(found) = discovered() else {
+        return false
+    }
+    has_list(&found.outputs.images, format)
+}
+
+/// The discovered ffmpeg Convert target for `key`, and whether it is audio.
+pub fn ffmpeg_output(key: &str) -> Option<(FfmpegOutput, bool)> {
+    let found = discovered()?
+    for output in &found.outputs.audios {
+        if output.key == key {
+            return Some(
+                (
+                    FfmpegOutput {
+                        key: output.key.clone(),
+                        muxer: output.muxer.clone(),
+                        ext: output.ext.clone(),
+                        label: output.label.clone(),
+                    },
+                    true,
+                ),
+            )
+        }
+    }
+    for output in &found.outputs.videos {
+        if output.key == key {
+            return Some(
+                (
+                    FfmpegOutput {
+                        key: output.key.clone(),
+                        muxer: output.muxer.clone(),
+                        ext: output.ext.clone(),
+                        label: output.label.clone(),
+                    },
+                    false,
+                ),
+            )
+        }
+    }
+    None
+}
+
+/// The probe itself: both tools.
+fn probe() -> Discovered {
+    let mut taken = curated_extensions()
+    let mut images: Vec<String> = Vec::new()
+    let mut audios: Vec<String> = Vec::new()
+    let mut videos: Vec<String> = Vec::new()
+    let mut image_outputs: Vec<String> = Vec::new()
+    let mut audio_outputs: Vec<FfmpegOutput> = Vec::new()
+    let mut video_outputs: Vec<FfmpegOutput> = Vec::new()
+    if tools::locate("magick").is_some() {
+        let listed = tools::run_bounded("magick", &["-list", "format"], PROBE_TIMEOUT)
+        if let Some((out, _)) = listed {
+            let text = String::from_utf8_lossy(&out)
+            for ext in parse_magick_formats(&text, 0, 'r', keep_magick_read) {
+                if usable(&ext) && taken.insert(ext.clone()) {
+                    images.push(ext)
+                }
+            }
+            let mut seen: BTreeSet<String> = BTreeSet::new()
+            for ext in parse_magick_formats(&text, 1, 'w', keep_magick_write) {
+                if usable(&ext) {
+                    let listed = has(&SKIP_IMAGE_OUTPUTS, &ext)
+                    if !listed && seen.insert(ext.clone()) {
+                        image_outputs.push(ext)
+                    }
+                }
+            }
+        }
+    }
+    if tools::locate("ffmpeg").is_some() {
+        for (ext, audio) in ffmpeg_extensions() {
+            if usable(&ext) && taken.insert(ext.clone()) {
+                if audio {
+                    audios.push(ext)
+                } else {
+                    videos.push(ext)
+                }
+            }
+        }
+        let outputs = ffmpeg_outputs()
+        audio_outputs = outputs.0
+        video_outputs = outputs.1
+    }
+    images.sort()
+    audios.sort()
+    videos.sort()
+    image_outputs.sort()
+    Discovered {
+        images,
+        audios,
+        videos,
+        outputs: Outputs {
+            images: image_outputs,
+            audios: audio_outputs,
+            videos: video_outputs,
+        },
+    }
+}
+
+/// Every extension a curated table already classifies.
+fn curated_extensions() -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = BTreeSet::new()
+    for ext in &formats::IMAGES {
+        let _ = out.insert(String::from(*ext))
+    }
+    for ext in &formats::AUDIOS {
+        let _ = out.insert(String::from(*ext))
+    }
+    for ext in &formats::VIDEOS {
+        let _ = out.insert(String::from(*ext))
+    }
+    for ext in &formats::OFFICE_DOCUMENTS {
+        let _ = out.insert(String::from(*ext))
+    }
+    for ext in &formats::DOCUMENT_EXTENSIONS {
+        let _ = out.insert(String::from(*ext))
+    }
+    for ext in &formats::ARCHIVE_EXTENSIONS {
+        let _ = out.insert(String::from(*ext))
+    }
+    out
+}
+
+/// A plain lowercase extension the client tables can carry verbatim.
+fn usable(ext: &str) -> bool {
+    if ext.len() < 2 || ext.len() > 10 {
+        return false
+    }
+    for letter in ext.chars() {
+        if !is_plain_letter(letter) {
+            return false
+        }
+    }
+    !has(&GENERIC_EXTENSIONS, ext)
+}
+
+/// Whether `letter` may appear in a plain lowercase extension.
+fn is_plain_letter(letter: char) -> bool {
+    if letter.is_ascii_lowercase() {
+        return true
+    }
+    if letter.is_ascii_digit() {
+        return true
+    }
+    letter == '+' || letter == '-' || letter == '_'
+}
+
+/// Formats from `magick -list format` whose mode has `flag` at `pos` (`r` at 0
+/// readable, `w` at 1 writable), from modules `keep` accepts.
+///
+/// Rows look like `      AAI* AAI       rw+   AAI Dune image`.
+fn parse_magick_formats(text: &str, pos: usize, flag: char, keep: fn(&str) -> bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    for line in text.lines() {
+        let mut cols = line.split_whitespace()
+        let Some(format) = cols.next() else {
+            continue
+        }
+        let Some(module) = cols.next() else {
+            continue
+        }
+        let Some(mode) = cols.next() else {
+            continue
+        }
+        if mode.len() != 3 {
+            continue
+        }
+        let mut letters = mode.chars()
+        let mut at: Option<char> = None
+        let mut index = 0
+        while index <= pos {
+            at = letters.next()
+            index += 1
+        }
+        let Some(found) = at else {
+            continue
+        }
+        if found != flag {
+            continue
+        }
+        if !keep(module) {
+            continue
+        }
+        out.push(format.trim_end_matches('*').to_ascii_lowercase())
+    }
+    out
+}
+
+fn keep_magick_read(module: &str) -> bool {
+    !has(&MAGICK_SKIP_MODULES, module)
+}
+
+fn keep_magick_write(module: &str) -> bool {
+    has(&MAGICK_OUTPUT_MODULES, module)
+}
+
+/// `(name, description)` for each non-device format in `ffmpeg -demuxers`
+/// (`flag` `D` at 0) or `-muxers` (`flag` `E` at 1).
+///
+/// Rows look like ` D   matroska,webm   Matroska / WebM`; the flags are the
+/// fixed columns 1..4, `d` third for a device.
+fn parse_ffmpeg_formats(text: &str, pos: usize, flag: char) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new()
+    for line in text.lines() {
+        if line.len() < 5 || !ascii_only(line) {
+            continue
+        }
+        let flags = &line[1..4]
+        let mut letters = flags.chars()
+        let mut at: Option<char> = None
+        let mut index = 0
+        while index <= pos {
+            at = letters.next()
+            index += 1
+        }
+        let Some(found) = at else {
+            continue
+        }
+        if found != flag {
+            continue
+        }
+        if flags.contains('.') || flags.contains('d') {
+            continue
+        }
+        let rest = &line[4..]
+        let mut cols = rest.split_whitespace()
+        let Some(name) = cols.next() else {
+            continue
+        }
+        let mut words: Vec<&str> = Vec::new()
+        for word in cols {
+            words.push(word)
+        }
+        let description = words.join(" ")
+        for one in name.split(',') {
+            out.push((one.to_string(), description.clone()))
+        }
+    }
+    out
+}
+
+/// Whether every byte of `text` is ASCII, so a byte-index slice is a char
+/// boundary.
+fn ascii_only(text: &str) -> bool {
+    for byte in text.as_bytes() {
+        if *byte >= 0x80 {
+            return false
+        }
+    }
+    true
+}
+
+/// The `Common extensions:` line of `ffmpeg -h demuxer=…`.
+fn parse_common_extensions(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    for line in text.lines() {
+        let trimmed = line.trim()
+        let Some(list) = trimmed.strip_prefix("Common extensions:") else {
+            continue
+        }
+        let cleaned = list.trim().trim_end_matches('.')
+        for one in cleaned.split(',') {
+            let ext = one.trim().to_ascii_lowercase()
+            if !ext.is_empty() {
+                out.push(ext)
+            }
+        }
+        return out
+    }
+    out
+}
+
+/// `None` to skip a demuxer, else whether it is audio-only.
+fn classify_demuxer(name: &str, description: &str) -> Option<bool> {
+    let lower = description.to_ascii_lowercase()
+    if name.starts_with("image") || name.ends_with("_pipe") || has(&FFMPEG_SKIP_DEMUXERS, name) {
+        return None
+    }
+    if contains_any(&lower, &FFMPEG_SKIP_WORDS) {
+        return None
+    }
+    let audio = contains_any(&lower, &FFMPEG_AUDIO_WORDS)
+    let video = contains_any(&lower, &FFMPEG_VIDEO_WORDS)
+    Some(audio || !video)
+}
+
+/// `(extension, is_audio)` for every classifiable demuxer, in demuxer order.
+fn ffmpeg_extensions() -> Vec<(String, bool)> {
+    let listed = tools::run_bounded("ffmpeg", &["-hide_banner", "-demuxers"], PROBE_TIMEOUT)
+    let Some((out, _)) = listed else {
+        return Vec::new()
+    }
+    let text = String::from_utf8_lossy(&out)
+    let mut kept: Vec<(String, String)> = Vec::new()
+    for (name, description) in parse_ffmpeg_formats(&text, 0, 'D') {
+        if let Some(_) = classify_demuxer(&name, &description) {
+            kept.push((name, description))
+        }
+    }
+    let mut out: Vec<(String, bool)> = Vec::new()
+    for ((name, description), help) in help_each("demuxer", kept) {
+        let Some(audio) = classify_demuxer(&name, &description) else {
+            continue
+        }
+        for ext in parse_common_extensions(&help) {
+            out.push((ext, audio))
+        }
+    }
+    out
+}
+
+/// `ffmpeg -h <what>=<name>` for each item, over a few threads, in order.
+fn help_each(what: &'static str, items: Vec<(String, String)>) -> Vec<((String, String), String)> {
+    let mut out: Vec<((String, String), String)> = Vec::new()
+    if items.is_empty() {
+        return out
+    }
+    let chunk = (items.len() + FFMPEG_WORKERS - 1) / FFMPEG_WORKERS
+    let mut handles: Vec<thread::JoinHandle<Vec<((String, String), String)>>> = Vec::new()
+    let mut start = 0
+    while start < items.len() {
+        let mut end = start + chunk
+        if end > items.len() {
+            end = items.len()
+        }
+        let part: Vec<(String, String)> = items[start..end].to_vec()
+        let handle = thread::spawn(
+            move fn() -> Vec<((String, String), String)> {
+                let mut done: Vec<((String, String), String)> = Vec::new()
+                for item in part {
+                    let arg = format("{what}={}", item.0)
+                    if let Some((text, _)) = tools::run_bounded(
+                        "ffmpeg",
+                        &["-hide_banner", "-h", &arg],
+                        PROBE_TIMEOUT,
+                    ) {
+                        done.push((item, String::from_utf8_lossy(&text)))
+                    }
+                }
+                done
+            },
+        )
+        handles.push(handle)
+        start = end
+    }
+    for handle in handles {
+        if let Ok(found) = handle.join() {
+            for one in found {
+                out.push(one)
+            }
+        }
+    }
+    out
+}
+
+/// What `ffmpeg -h muxer=…` says about one muxer.
+struct MuxerHelp {
+    ext: Option<String>
+    mime: String
+    video: Option<String>
+    audio: Option<String>
+}
+
+fn parse_muxer_help(text: &str) -> MuxerHelp {
+    let extensions = parse_common_extensions(text)
+    let mut ext: Option<String> = None
+    if let Some(found) = extensions.first() {
+        ext = Some(found.clone())
+    }
+    MuxerHelp {
+        ext,
+        mime: field_of(text, "Mime type:"),
+        video: optional_field_of(text, "Default video codec:"),
+        audio: optional_field_of(text, "Default audio codec:"),
+    }
+}
+
+/// The value after `name` on the line that carries it, or the empty string.
+fn field_of(text: &str, name: &str) -> String {
+    optional_field_of(text, name).unwrap_or_default()
+}
+
+fn optional_field_of(text: &str, name: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if let Some(found) = trimmed.strip_prefix(name) {
+            return Some(found.trim().trim_end_matches('.').to_string())
+        }
+    }
+    None
+}
+
+/// Codecs this build can encode, from `ffmpeg -codecs`.
+///
+/// Rows look like ` DEV.LS h264   H.264 / AVC`; `E` second means encodable.
+fn parse_encodable_codecs(text: &str) -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = BTreeSet::new()
+    for line in text.lines() {
+        let mut cols = line.split_whitespace()
+        let Some(flags) = cols.next() else {
+            continue
+        }
+        let Some(name) = cols.next() else {
+            continue
+        }
+        if flags.len() != 6 || name == "=" {
+            continue
+        }
+        let mut letters = flags.chars()
+        let _first = letters.next()
+        let Some(found) = letters.next() else {
+            continue
+        }
+        if found != 'E' {
+            continue
+        }
+        let _inserted = out.insert(name.to_string())
+    }
+    out
+}
+
+/// `None` to skip a muxer, else whether it is an audio target.
+/// `description` skips headerless PCM, which no player can open.
+fn classify_muxer(
+    help: &MuxerHelp,
+    description: &str,
+    encodable: &BTreeSet<String>,
+) -> Option<bool> {
+    let headerless_pcm = description.starts_with("PCM ")
+    if help.mime.starts_with("image/") || help.mime.starts_with("text/") || headerless_pcm {
+        return None
+    }
+    let has_video = encodable_holds(encodable, &help.video)
+    let has_audio = encodable_holds(encodable, &help.audio)
+    if has_video && !help.mime.starts_with("audio/") {
+        return Some(false)
+    }
+    if has_audio && (help.video.is_none() || help.mime.starts_with("audio/")) {
+        return Some(true)
+    }
+    None
+}
+
+fn encodable_holds(encodable: &BTreeSet<String>, codec: &Option<String>) -> bool {
+    let Some(name) = codec else {
+        return false
+    }
+    has_set(encodable, name)
+}
+
+/// `(audio, video)` Convert targets: one per extension, by label.
+fn ffmpeg_outputs() -> (Vec<FfmpegOutput>, Vec<FfmpegOutput>) {
+    let Some((out, _)) = tools::run_bounded(
+        "ffmpeg",
+        &["-hide_banner", "-muxers"],
+        PROBE_TIMEOUT,
+    ) else {
+        return (Vec::new(), Vec::new())
+    }
+    let muxers = String::from_utf8_lossy(&out)
+    let Some((out, _)) = tools::run_bounded(
+        "ffmpeg",
+        &["-hide_banner", "-codecs"],
+        PROBE_TIMEOUT,
+    ) else {
+        return (Vec::new(), Vec::new())
+    }
+    let codecs = String::from_utf8_lossy(&out)
+    let encodable = parse_encodable_codecs(&codecs)
+    let mut candidates: Vec<(String, String)> = Vec::new()
+    for (name, description) in parse_ffmpeg_formats(&muxers, 1, 'E') {
+        if has(&FFMPEG_SKIP_MUXERS, &name) {
+            continue
+        }
+        candidates.push((name, description))
+    }
+    let mut seen: BTreeSet<String> = BTreeSet::new()
+    for ext in &CURATED_FFMPEG_OUTPUT_EXTENSIONS {
+        let _inserted = seen.insert(String::from(*ext))
+    }
+    let mut audios: Vec<FfmpegOutput> = Vec::new()
+    let mut videos: Vec<FfmpegOutput> = Vec::new()
+    for ((muxer, description), text) in help_each("muxer", candidates) {
+        let help = parse_muxer_help(&text)
+        let Some(found) = &help.ext else {
+            continue
+        }
+        if !usable(found) {
+            continue
+        }
+        let ext = found.clone()
+        let Some(audio) = classify_muxer(&help, &description, &encodable) else {
+            continue
+        }
+        if !seen.insert(ext.clone()) {
+            continue
+        }
+        let output = FfmpegOutput {
+            key: format("ffmpeg:{muxer}"),
+            label: format("{description} (.{ext})"),
+            muxer,
+            ext,
+        }
+        if audio {
+            audios.push(output)
+        } else {
+            videos.push(output)
+        }
+    }
+    audios.sort_by_key(sort_key)
+    videos.sort_by_key(sort_key)
+    (audios, videos)
+}
+
+fn sort_key(output: &FfmpegOutput) -> String {
+    output.label.to_lowercase()
+}
+
+/// Linear membership over a `&[&str]` table, so a new table needs no ordering.
+fn has(table: &[&str], value: &str) -> bool {
+    for &item in table {
+        if item == value {
+            return true
+        }
+    }
+    false
+}
+
+/// Linear membership over a `Vec<String>`, for the discovered sets.
+fn has_list(table: &[String], value: &str) -> bool {
+    for item in table {
+        if *item == value {
+            return true
+        }
+    }
+    false
+}
+
+fn has_set(table: &BTreeSet<String>, value: &str) -> bool {
+    for item in table.iter() {
+        if item == value {
+            return true
+        }
+    }
+    false
+}
+
+fn contains_any(text: &str, words: &[&str]) -> bool {
+    for &word in words {
+        if text.contains(word) {
+            return true
+        }
+    }
+    false
+}
+
+/// Joins `parts` with newlines, so a fixture reads as one line per row.
+fn rows(parts: &[&str]) -> String {
+    let mut out = String::new()
+    for part in parts {
+        out.push_str(part)
+        out.push('\n')
+    }
+    out
+}
+
+#[test]
+fn magick_rows_keep_readable_raster_coders_only() {
+    let text = rows(
+        &[
+            "   Format  Module    Mode  Description",
+            "------------------------------------",
+            "     3FR  DNG       r--   Hasselblad Raw",
+            "     ASE* ASE       rw+   Aseprite",
+            "  ASHLAR* ASHLAR    -w+   write only",
+            "     MSL  MSL       rw+   Magick Scripting Language",
+            "   HTTPS  URL       r--   Uniform Resource Locator",
+            "     TXT  TXT       rw+   Text",
+            "     AVI  VIDEO     r--   Microsoft Audio/Visual Interleaved",
+        ],
+    )
+    let found = parse_magick_formats(&text, 0, 'r', keep_magick_read)
+    assert(found.len() == 2, "two readable raster coders survive")
+    assert(found[0] == "3fr", "the first is 3fr")
+    assert(found[1] == "ase", "the star is stripped and the name lowered")
+}
+
+#[test]
+fn ffmpeg_demuxer_rows_split_aliases_and_skip_devices() {
+    let text = rows(
+        &[
+            "Formats:",
+            " D.. = Demuxing supported",
+            " ---",
+            " D   matroska,webm   Matroska / WebM",
+            "  E  mp4             MP4 (MPEG-4 Part 14)",
+            " D d avfoundation    AVFoundation input device",
+            " D   simbiosis_imx   Simbiosis Interactive IMX",
+        ],
+    )
+    let found = parse_ffmpeg_formats(&text, 0, 'D')
+    assert(found.len() == 3, "aliases split, devices and muxers skipped")
+    assert(found[0].0 == "matroska", "the alias is split")
+    assert(found[1].0 == "webm", "both halves are kept")
+    assert(found[2].0 == "simbiosis_imx", "the device is skipped, not the one after")
+}
+
+#[test]
+fn common_extensions_are_parsed() {
+    let text = "Demuxer mov [QuickTime / MOV]:\n    Common extensions: mov,mp4,M4A.\n"
+    let found = parse_common_extensions(text)
+    assert(found.len() == 3, "three extensions")
+    assert(found[0] == "mov", "lowered")
+    assert(found[2] == "m4a", "and the trailing dot stripped")
+    assert(parse_common_extensions("Demuxer x [X]:\n").is_empty(), "none is none")
+}
+
+#[test]
+fn demuxers_are_classified_or_skipped() {
+    assert(classify_demuxer("wv", "WavPack") == Some(true), "an unlabelled codec is audio")
+    assert(classify_demuxer("ast", "AST (Audio Stream)") == Some(true), "audio")
+    assert(classify_demuxer("mxg", "MxPEG clip") == Some(false), "video")
+    assert(classify_demuxer("sami", "SAMI subtitle format") == None, "subtitles")
+    assert(classify_demuxer("s16le", "PCM signed 16-bit little-endian") == None, "raw PCM")
+    assert(classify_demuxer("image2", "image2 sequence") == None, "an image sequence")
+    assert(classify_demuxer("png_pipe", "piped png sequence") == None, "a piped sequence")
+}
+
+#[test]
+fn muxers_are_classified_or_skipped() {
+    let mut encodable: BTreeSet<String> = BTreeSet::new()
+    let _a = encodable.insert("aac")
+    let _b = encodable.insert("libx264")
+    let audio_help = parse_muxer_help(
+        "Muxer mp3 [MP3 (MPEG audio layer 3)]:\n    Common extensions: mp3.\n    Mime type: audio/mpeg\n    Default audio codec: libmp3lame\n",
+    )
+    assert(audio_help.ext == Some("mp3".to_string()), "the extension is parsed")
+    assert(audio_help.mime == "audio/mpeg", "so is the mime type")
+    let video_help = parse_muxer_help(
+        "Muxer mp4 [MP4]:\n    Common extensions: mp4.\n    Mime type: video/mp4\n    Default video codec: h264\n    Default audio codec: aac\n",
+    )
+    assert(video_help.video == Some("h264".to_string()), "the video codec is parsed")
+    let mut set: BTreeSet<String> = BTreeSet::new()
+    let _c = set.insert("h264")
+    assert(classify_muxer(&video_help, "MP4", &set) == Some(false), "a video target")
+    assert(
+        classify_muxer(&audio_help, "MP3", &set) == None,
+        "an unencodable audio codec is skipped",
+    )
+    let mut image_help = parse_muxer_help("Common extensions: png.\nMime type: image/png\n")
+    image_help.ext = Some("png")
+    assert(classify_muxer(&image_help, "PNG", &set) == None, "an image muxer is skipped")
+}
+
+#[test]
+fn a_usable_extension_is_plain_and_not_generic() {
+    assert(usable("mkv"), "a plain extension is usable")
+    assert(usable("x3f"), "digits are allowed")
+    assert(!usable("a"), "one letter is too generic")
+    assert(!usable("SOMETHINGLONG"), "uppercase is not an extension the tables carry")
+    assert(!usable("txt"), "a generic extension is refused")
+    assert(!usable("m3u8"), "so is a playlist")
+}
+
+fn one_output() -> Vec<FfmpegOutput> {
+    let mut out: Vec<FfmpegOutput> = Vec::new()
+    out.push(
+        FfmpegOutput {
+            key: "ffmpeg:mp3",
+            muxer: "mp3",
+            ext: "mp3",
+            label: "MP3 (.mp3)",
+        },
+    )
+    out
+}
+
+#[test]
+fn the_result_serializes_to_the_island_shape() {
+    let found = Discovered {
+        images: vec!["3fr"],
+        audios: Vec::new(),
+        videos: Vec::new(),
+        outputs: Outputs {
+            images: vec!["ase"],
+            audios: one_output(),
+            videos: Vec::new(),
+        },
+    }
+    let text = json::to_string(&to_json(&found))
+    assert(text.contains("\"images\":[\"3fr\"]"), "images is a plain array")
+    assert(text.contains("\"key\":\"ffmpeg:mp3\""), "an output carries its key")
+    assert(text.contains("\"outputs\":"), "outputs is its own object")
+}

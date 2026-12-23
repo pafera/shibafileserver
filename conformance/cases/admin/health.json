@@ -1,0 +1,15 @@
+{
+  "fixture": "basic",
+  "config": {"writepassword": "w", "readpassword": "r"},
+  "steps": [
+    {"method": "GET", "path": "/_fileapi/health",
+     "compare": ["status", "json"], "ignore": ["/uptime", "/version"]},
+    {"login": "r", "compare": ["status", "json"]},
+    {"method": "GET", "path": "/_fileapi/health",
+     "compare": ["status"],
+     "ignore": ["/uptime", "/version", "/disk/*", "/index/*", "/watcher/*", "/tools",
+                "/update/*", "/jobs/*", "/counters/*"]},
+    {"method": "GET", "path": "/_fileapi/metrics",
+     "compare": ["status", "headers:Content-Type"]}
+  ]
+}

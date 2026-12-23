@@ -1,0 +1,28 @@
+{
+  "fixture": "basic",
+  "raw": [
+    {"name": "a bad request line is 400",
+     "send": "GARBAGE\r\n\r\n",
+     "expect": {"status": 400, "body_length": 0, "headers": {"Connection": "close"}}},
+
+    {"name": "an unknown version is 400",
+     "send": "GET / HTTP/9.9\r\n\r\n",
+     "expect": {"status": 400}},
+
+    {"name": "too many headers is 431",
+     "send": "GET /_fileapi/version HTTP/1.1\r\n@100headers\r\n\r\n",
+     "expect": {"status": 431, "headers": {"Connection": "close"}}},
+
+    {"name": "an oversized header section is 431",
+     "send": "GET /_fileapi/version HTTP/1.1\r\nX-Big: @70000bytes\r\n\r\n",
+     "expect": {"status": 431}},
+
+    {"name": "both framings at once is 400",
+     "send": "POST /_fileapi/version HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nhello",
+     "expect": {"status": 400}},
+
+    {"name": "two pipelined requests both answer",
+     "send": "GET /_fileapi/version HTTP/1.1\r\n\r\nGET /_fileapi/version HTTP/1.1\r\n\r\n",
+     "expect": {"responses": [{"status": 200}, {"status": 200}]}}
+  ]
+}

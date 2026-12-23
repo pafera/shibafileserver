@@ -1,0 +1,6 @@
+[
+  {"status": 200},
+  {"json_sorted": {"contentindexed": 0, "contentread": 8, "files": [{"filename": "/a.txt", "flags": 2, "modified": 1700000000, "size": 6}], "source": "walk", "truncated": false}, "status": 200},
+  {"json_sorted": {"files": [], "source": "walk", "truncated": false}, "status": 200},
+  {"json_sorted": {"contentindexed": 0, "contentread": 4, "files": [{"filename": "/Ünïcode name.txt", "flags": 2, "modified": 1700000000, "size": 8}, {"filename": "/a.txt", "flags": 2, "modified": 1700000000, "size": 6}, {"filename": "/doc.pdf", "flags": 2, "modified": 1700000000, "size": 19}, {"filename": "/page.html", "flags": 2, "modified": 1700000000, "size": 29}, {"filename": "/upload.shiba-part", "flags": 2, "modified": 1700000000, "size": 8}], "source": "walk", "truncated": false}, "status": 200}
+]

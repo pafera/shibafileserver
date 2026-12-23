@@ -1,0 +1,22 @@
+{
+  "fixture": "basic",
+  "config": {"shellpassword": "s", "enableshellcommand": true, "allowed_commands": ["echo"]},
+  "steps": [
+    {"login": "s", "compare": ["status", "json"]},
+    {"method": "POST", "path": "/_fileapi/runshellcommand",
+     "json": {"folder": "/", "command": "echo hi"},
+     "compare": ["status", "json"]},
+    {"method": "POST", "path": "/_fileapi/runshellcommand",
+     "json": {"folder": "/", "command": "sh -c id"},
+     "compare": ["status", "json"]},
+    {"method": "POST", "path": "/_fileapi/runshellcommand",
+     "json": {"folder": "/", "command": "echo a;b"},
+     "compare": ["status", "json"]},
+    {"method": "POST", "path": "/_fileapi/runshellcommand",
+     "json": {"folder": "/nope", "command": "echo hi"},
+     "compare": ["status", "json"]},
+    {"method": "POST", "path": "/_fileapi/runshellcommand",
+     "json": {"folder": "/", "command": ""},
+     "compare": ["status", "json"]}
+  ]
+}

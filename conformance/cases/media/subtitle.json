@@ -1,0 +1,21 @@
+{
+  "fixture": "media",
+  "steps": [
+    {
+      "path": "/_subtitle/movie.srt",
+      "compare": ["status", "headers:Content-Type", "body"]
+    },
+    {
+      "path": "/_subtitle/movie.srt",
+      "compare": ["status", "body"]
+    },
+    {
+      "path": "/_subtitle/photo.jpg",
+      "compare": ["status", "body"]
+    },
+    {
+      "path": "/_subtitle/missing.srt",
+      "compare": ["status", "body"]
+    }
+  ]
+}

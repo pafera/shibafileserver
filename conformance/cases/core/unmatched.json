@@ -1,0 +1,17 @@
+{
+  "fixture": "basic",
+  "steps": [
+    {"method": "GET", "path": "/_fileapi/nope", "compare": ["status", "body"]},
+    {"method": "POST", "path": "/_fileapi/nope", "compare": ["status", "body"]},
+    {"method": "GET", "path": "/_fileapi/version", "compare": ["status"]},
+    {"method": "HEAD", "path": "/_fileapi/version",
+     "expect": {"status": 405, "body_length": 0,
+                "headers": {"Allow": "GET", "Content-Length": "83"}}},
+    {"method": "PUT", "path": "/_fileapi/version", "compare": ["status", "body"]},
+    {"method": "DELETE", "path": "/_fileapi/version", "compare": ["status", "body"]},
+    {"method": "GET", "path": "/_fileapi/nope?token=abcdefghijkl", "compare": ["status", "body"]},
+    {"method": "POST", "path": "/_fileapi/version",
+     "expect": {"status": 405,
+                "body": "{\"code\":\"method-not-allowed\",\"errors\":[\"POST is not allowed on /_fileapi/version\"]}"}}
+  ]
+}

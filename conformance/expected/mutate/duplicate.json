@@ -1,0 +1,12 @@
+[
+  {"status": 200},
+  {"lines": [{"l": "[1/1] Duplicating /a.txt…", "t": "i"}, {"l": "✅ Duplicated 1 file(s)", "t": "i"}, {"c": 0, "t": "d"}], "status": 200},
+  {"content": "hello\n", "exists": true},
+  {"content": "hello\n", "exists": true},
+  {"lines": [{"l": "[1/1] Duplicating /a.txt…", "t": "i"}, {"l": "✅ Duplicated 1 file(s)", "t": "i"}, {"c": 0, "t": "d"}], "status": 200},
+  {"content": "hello\n", "exists": true},
+  {"content": "hello\n", "exists": true},
+  {"lines": [{"l": "[1/1] Duplicating /doc.pdf…", "t": "i"}, {"l": "✅ Duplicated 1 file(s)", "t": "i"}, {"c": 0, "t": "d"}], "status": 200},
+  {"content": "%PDF-1.4\n%fake pdf\n", "exists": true},
+  {"lines": [{"l": "[1/1] Duplicating /nope.txt…", "t": "i"}, {"k": "not-found", "l": "File was not found", "p": "/nope.txt", "t": "x"}, {"c": 1, "t": "d"}], "status": 200}
+]

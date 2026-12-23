@@ -1,0 +1,50 @@
+{
+  "fixture": "listing",
+  "config": {"writepassword": "w"},
+  "normalize": [["\"source\":\"(index|scan)\"", "\"source\":\"walk\""]],
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/search",
+      "json": {"foldername": "/", "searchterm": "z"},
+      "compare": ["status", "json_sorted"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/search",
+      "json": {"foldername": "/", "searchterm": "Z9"},
+      "compare": ["status", "json_sorted"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/search",
+      "json": {"foldername": "/b", "searchterm": "c"},
+      "compare": ["status", "json_sorted"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/search",
+      "json": {"foldername": "/", "searchterm": ""},
+      "compare": ["status", "json_sorted"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/search",
+      "json": {"foldername": "/", "searchterm": "hidden", "showhiddenfiles": 1},
+      "compare": ["status", "json_sorted"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/search",
+      "json": {"foldername": "/", "searchterm": "hidden"},
+      "compare": ["status", "json_sorted"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/search",
+      "json": {"filepath": "/a.txt"},
+      "compare": ["status", "json_sorted"]
+    }
+  ]
+}

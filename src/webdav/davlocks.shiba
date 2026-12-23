@@ -1,0 +1,463 @@
+//! WebDAV locking.
+//!
+//! Exclusive write locks with a token, an owner, a depth and a timeout,
+//! enforced by every mutating verb. Each lock is bound to the authenticated
+//! *principal* that took it, and its token is disclosed to nobody else —
+//! `owner` is client-supplied display text and was never an identity.
+//!
+//! Deliberately absent: shared locks, and full RFC 4918 `If:` evaluation (see
+//! [`tokens_in_if_header`]).
+//!
+//! Locks are in memory. A restart drops every lock, which is a decision: a
+//! persisted lock would come back held by a client that is gone, and nothing
+//! could clear it except waiting out the timeout.
+use std::collections::Map
+use std::sync::LazyLock
+use std::sync::Mutex
+use std::time::Duration
+use std::time::Instant
+
+use pkg::sys::rand
+
+/// Longest lifetime granted, whatever the client asks for.
+const MAX_LOCK_SECONDS: u64 = 600
+
+/// Granted when the client asks for `Infinite`, or asks for nothing.
+const DEFAULT_LOCK_SECONDS: u64 = 300
+
+/// Ceiling on live locks.
+const MAX_LOCKS: usize = 4_096
+
+/// The scheme every token this server mints uses.
+pub const TOKEN_SCHEME: &str = "opaquelocktoken:"
+
+/// One held lock.
+#[derive(Clone)]
+pub struct DavLock {
+    /// The absolute on-disk path this lock covers.
+    pub path: String
+    /// The `opaquelocktoken:` URI, without angle brackets.
+    pub token: String
+    /// Whatever the client put in `<D:owner>`, echoed back verbatim. A display
+    /// string, never an identity.
+    pub owner: String
+    /// The authenticated principal that took this lock.
+    pub principal: String
+    /// True for `Depth: infinity`.
+    pub depth_infinity: bool
+    /// When this lock stops being enforced.
+    pub expires: Instant
+}
+
+impl DavLock {
+    /// Seconds left, for the `<D:timeout>` element.
+    pub fn remaining_seconds(&self) -> u64 {
+        self.expires.duration_since(Instant::now()).as_secs()
+    }
+}
+
+fn make_table() -> Mutex<Map<String, DavLock>> {
+    Mutex::new(Map::new())
+}
+
+static LOCKS: LazyLock<Mutex<Map<String, DavLock>>> = LazyLock::new(make_table)
+
+/// Drops every expired lock.
+fn sweep(table: &mut Map<String, DavLock>) {
+    let now = Instant::now()
+    table.retain(fn(_key, lock) { lock.expires > now })
+}
+
+/// How long to grant, given the client's `Timeout` header.
+///
+/// `Infinite` is clamped rather than honoured: an infinite lock is one a
+/// crashed client leaves behind permanently.
+pub fn grant_seconds(header: Option<&str>) -> u64 {
+    let Some(header) = header else {
+        return DEFAULT_LOCK_SECONDS
+    }
+    for candidate in header.split(',') {
+        let trimmed = candidate.trim()
+        if trimmed.to_lowercase() == "infinite" {
+            continue
+        }
+        let value = match trimmed.strip_prefix("Second-") {
+            Some(found) => found
+            None => match trimmed.strip_prefix("second-") {
+                Some(found) => found
+                None => continue
+            }
+        }
+        let Ok(seconds) = value.trim().parse::<u64>() else {
+            continue
+        }
+        if seconds == 0 {
+            continue
+        }
+        return if seconds < MAX_LOCK_SECONDS {
+            seconds
+        } else {
+            MAX_LOCK_SECONDS
+        }
+    }
+    DEFAULT_LOCK_SECONDS
+}
+
+/// Every lock token named anywhere in an `If:` header.
+///
+/// RFC 4918's `If:` is a small expression language; this extracts the
+/// `opaquelocktoken:` URIs and nothing else. The simplification is biased so
+/// that under-parsing refuses a write rather than allowing one.
+pub fn tokens_in_if_header(header: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new()
+    let mut rest = header
+    loop {
+        let Some(start) = rest.find(TOKEN_SCHEME) else {
+            break
+        }
+        let tail = &rest[start..]
+        let mut end = tail.len()
+        for delimiter in ['>', ')', ' ', ','] {
+            if let Some(at) = tail.find(delimiter) {
+                if at < end {
+                    end = at
+                }
+            }
+        }
+        found.push(String::from(&tail[..end]))
+        rest = &tail[end..]
+    }
+    found
+}
+
+/// Whether `ancestor` covers `descendant` as a filesystem path, compared
+/// segment-wise so a lock on `/srv/notes` does not also lock
+/// `/srv/notes-archive`.
+fn covers(ancestor: &str, descendant: &str) -> bool {
+    if ancestor == descendant {
+        return true
+    }
+    if !descendant.starts_with(ancestor) {
+        return false
+    }
+    descendant[ancestor.len()..].starts_with('/')
+}
+
+/// The key `path` is matched under.
+///
+/// Folded to lower case, which is the same assumption `batchrename` makes: a
+/// case-insensitive volume treats two spellings as one entry, and folding can
+/// only refuse more writes, never let one through a lock.
+fn keyed(path: &str) -> String {
+    std::normalize::fold_name(path.trim_end_matches('/'))
+}
+
+/// Every lock that stands in the way of touching `path`.
+fn blocking_locks(
+    table: &Map<String, DavLock>,
+    path: &str,
+    include_descendants: bool,
+) -> Vec<DavLock> {
+    let key = keyed(path)
+    let mut found: Vec<DavLock> = Vec::new()
+    for (_, lock) in table.iter() {
+        let lock_key = keyed(&lock.path)
+        let blocks = lock_key == key || (lock.depth_infinity && covers(&lock_key, &key)) ||
+            (include_descendants && covers(&key, &lock_key))
+        if blocks {
+            found.push(lock.clone())
+        }
+    }
+    found
+}
+
+/// Why a `LOCK` request could not be granted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LockRefusal {
+    /// Someone else holds a conflicting lock. Answered `423 Locked`.
+    Conflict
+    /// The lock table is full. Answered `503`.
+    TableFull
+    /// A refresh named a token this server does not hold. Answered `412`.
+    UnknownToken
+}
+
+/// Grants a new exclusive write lock on `path`, or says why not.
+pub fn acquire(
+    path: &str,
+    owner: &str,
+    principal: &str,
+    depth_infinity: bool,
+    seconds: u64,
+    token: &str,
+) -> Result<DavLock, LockRefusal> {
+    let mut guard = LOCKS.force().lock()
+    let table = &mut *guard
+    sweep(table)
+    if !blocking_locks(table, path, depth_infinity).is_empty() {
+        return Err(LockRefusal::Conflict)
+    }
+    if table.len() >= MAX_LOCKS {
+        return Err(LockRefusal::TableFull)
+    }
+    let lock = DavLock {
+        path: path.to_string(),
+        token: token.to_string(),
+        owner: owner.to_string(),
+        principal: principal.to_string(),
+        depth_infinity,
+        expires: Instant::now() + Duration::from_secs(seconds),
+    }
+    let _previous = table.insert(token.to_string(), lock.clone())
+    Ok(lock)
+}
+
+/// Extends an existing lock's lifetime.
+///
+/// A `LOCK` with no body and an `If:` naming a token is a refresh, not a new
+/// lock — treating it as a new one would fail its own conflict check against
+/// the lock it is trying to renew.
+pub fn refresh(tokens: &[String], principal: &str, seconds: u64) -> Result<DavLock, LockRefusal> {
+    let mut guard = LOCKS.force().lock()
+    let table = &mut *guard
+    sweep(table)
+    for token in tokens {
+        let mut renewed: Option<DavLock> = None
+        if let Some(lock) = table.get_mut(token) {
+            if lock.principal == principal {
+                lock.expires = Instant::now() + Duration::from_secs(seconds)
+                renewed = Some(lock.clone())
+            }
+        }
+        if let Some(found) = renewed {
+            return Ok(found)
+        }
+    }
+    Err(LockRefusal::UnknownToken)
+}
+
+/// What `UNLOCK` did.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseOutcome {
+    Released
+    NoSuchLock
+    NotOwner
+}
+
+/// Releases a lock by token, if `principal` is the one that took it.
+pub fn release(token: &str, principal: &str) -> ReleaseOutcome {
+    let mut guard = LOCKS.force().lock()
+    let table = &mut *guard
+    sweep(table)
+    let mut owner: Option<String> = None
+    let mut exists = false
+    let key = token.to_string()
+    if let Some(lock) = table.get(&key) {
+        exists = true
+        owner = Some(lock.principal.clone())
+    }
+    if !exists {
+        return ReleaseOutcome::NoSuchLock
+    }
+    let Some(found) = owner else {
+        return ReleaseOutcome::NoSuchLock
+    }
+    if found != principal {
+        return ReleaseOutcome::NotOwner
+    }
+    let _removed = table.remove(&key)
+    ReleaseOutcome::Released
+}
+
+/// Whether a mutating request may proceed against `path`.
+///
+/// Naming the token is not on its own enough: the caller must also be the
+/// principal the lock was granted to.
+pub fn check(
+    path: &str,
+    held_tokens: &[String],
+    include_descendants: bool,
+    principal: &str,
+) -> Option<DavLock> {
+    let mut guard = LOCKS.force().lock()
+    let table = &mut *guard
+    sweep(table)
+    for lock in blocking_locks(table, path, include_descendants) {
+        let mut named = false
+        for token in held_tokens {
+            if token == &lock.token {
+                named = true
+            }
+        }
+        if !(named && lock.principal == principal) {
+            return Some(lock)
+        }
+    }
+    None
+}
+
+/// Drops every lock covering `path` (and, if `subtree`, anything under it)
+/// after the resource it protected stopped existing at that path.
+pub fn release_covering(path: &str, subtree: bool) {
+    let mut guard = LOCKS.force().lock()
+    let table = &mut *guard
+    let key = keyed(path)
+    let mut doomed: Vec<String> = Vec::new()
+    for (token, lock) in table.iter() {
+        let lock_key = keyed(&lock.path)
+        if lock_key == key || (subtree && covers(&key, &lock_key)) {
+            doomed.push(token.clone())
+        }
+    }
+    for token in doomed.iter() {
+        let _removed = table.remove(token)
+    }
+}
+
+/// Re-keys every lock covering `old_path` (and, if `subtree`, under it) to
+/// `new_path` after a successful MOVE, so a lock follows its resource.
+pub fn rename_covering(old_path: &str, new_path: &str, subtree: bool) {
+    let mut guard = LOCKS.force().lock()
+    let table = &mut *guard
+    let old_key = keyed(old_path)
+    for (_, lock) in table.iter_mut() {
+        let lock_key = keyed(&lock.path)
+        if lock_key == old_key {
+            lock.path = new_path.to_string()
+        } else if subtree && covers(&old_key, &lock_key) {
+            if let Some(rest) = lock.path.strip_prefix(old_path) {
+                lock.path = format("{new_path}{rest}")
+            }
+        }
+    }
+}
+
+/// Every live lock covering `path`, for `PROPFIND`'s `lockdiscovery`.
+pub fn locks_on(path: &str) -> Vec<DavLock> {
+    let mut guard = LOCKS.force().lock()
+    let table = &mut *guard
+    sweep(table)
+    let key = keyed(path)
+    let mut found: Vec<DavLock> = Vec::new()
+    for (_, lock) in table.iter() {
+        let lock_key = keyed(&lock.path)
+        if lock_key == key || (lock.depth_infinity && covers(&lock_key, &key)) {
+            found.push(lock.clone())
+        }
+    }
+    found
+}
+
+/// The locks covering `path`, as they may be **disclosed** to `principal`.
+///
+/// A token is the capability that gets a write through a lock, so it survives
+/// only for the principal that took the lock, or for a caller already naming
+/// it. Everyone else gets the same lock with an empty token, which the renderer
+/// emits without a `<D:locktoken>` element.
+pub fn locks_visible_to(path: &str, principal: &str, held_tokens: &[String]) -> Vec<DavLock> {
+    let mut found: Vec<DavLock> = Vec::new()
+    for mut lock in locks_on(path) {
+        let mut disclosed = lock.principal == principal
+        for token in held_tokens {
+            if token == &lock.token {
+                disclosed = true
+            }
+        }
+        if !disclosed {
+            lock.token = String::new()
+        }
+        found.push(lock)
+    }
+    found
+}
+
+/// Mints a fresh, unguessable lock token. `""` when the OS RNG fails, which
+/// the caller turns into a `503` rather than minting a guessable token.
+pub fn mint_token() -> String {
+    let bytes = rand::bytes(16)
+    if bytes.len() != 16 {
+        return String::new()
+    }
+    let mut token = TOKEN_SCHEME.to_string()
+    token.push_str(&rand::hex_text(16))
+    token
+}
+
+/// Drops every lock, for a test.
+pub fn clear_all() {
+    let mut guard = LOCKS.force().lock()
+    guard.clear()
+}
+
+#[test]
+fn a_lock_on_one_folder_does_not_cover_a_sibling_with_its_prefix() {
+    assert(covers("/srv/notes", "/srv/notes/a.txt"), "a child")
+    assert(covers("/srv/notes", "/srv/notes"), "itself")
+    assert(!covers("/srv/notes", "/srv/notes-archive"), "a sibling prefix")
+}
+
+#[test]
+fn a_timeout_header_is_a_preference_list_with_infinite_clamped() {
+    assert(grant_seconds(None) == 300, "the default")
+    assert(grant_seconds(Some("Second-600")) == 600, "granted")
+    assert(grant_seconds(Some("Second-99999")) == 600, "capped")
+    assert(grant_seconds(Some("Infinite")) == 300, "Infinite is refused")
+    assert(grant_seconds(Some("Infinite, Second-120")) == 120, "the next candidate")
+    assert(grant_seconds(Some("Second-0, Second-60")) == 60, "zero is skipped")
+}
+
+#[test]
+fn tokens_are_read_out_of_an_if_header() {
+    let header = "(<opaquelocktoken:abc>) (Not <opaquelocktoken:def>)"
+    let found = tokens_in_if_header(header)
+    assert(found.len() == 2, "two tokens")
+    assert(found[0] == "opaquelocktoken:abc", "the first")
+    assert(found[1] == "opaquelocktoken:def", "the second")
+    assert(tokens_in_if_header("").is_empty(), "nothing named")
+}
+
+#[test]
+fn a_lock_blocks_a_write_until_its_holder_names_the_token() {
+    clear_all()
+    let token = "opaquelocktoken:test-1".to_string()
+    if let Err(_) = acquire("/tmp/sfs-davlock/a.txt", "", "alice", false, 600, &token) {
+        panic("the first lock is granted")
+    }
+    let mut none: Vec<String> = Vec::new()
+    assert(check("/tmp/sfs-davlock/a.txt", &none, false, "alice").is_some(), "no token")
+    assert(check("/tmp/sfs-davlock/a.txt", &none, false, "bob").is_some(), "another principal")
+    let mut held: Vec<String> = Vec::new()
+    held.push(token.clone())
+    assert(check("/tmp/sfs-davlock/a.txt", &held, false, "alice").is_none(), "its holder")
+    assert(check("/tmp/sfs-davlock/a.txt", &held, false, "bob").is_some(), "a stolen token")
+    // A second lock on the same path is refused.
+    match acquire("/tmp/sfs-davlock/a.txt", "", "bob", false, 600, "opaquelocktoken:test-2") {
+        Err(LockRefusal::Conflict) => {}
+        _ => panic("a conflicting lock is refused")
+    }
+    // A subtree delete is blocked by a lock on a child.
+    assert(
+        check("/tmp/sfs-davlock", &none, true, "dave").is_some(),
+        "a locked child blocks the parent",
+    )
+    // The holder of the child lock may release it; another principal may not.
+    assert(release(&token, "bob") == ReleaseOutcome::NotOwner, "not its owner")
+    assert(release(&token, "alice") == ReleaseOutcome::Released, "its owner")
+    assert(release(&token, "alice") == ReleaseOutcome::NoSuchLock, "already gone")
+    // A depth-infinity lock on a folder covers everything below it — taken on
+    // a tree of its own, because a lock over a subtree that already holds one
+    // conflicts, which is the previous assertion.
+    if let Err(_) = acquire("/tmp/sfs-davlock2", "", "carol", true, 600, "opaquelocktoken:test-3") {
+        panic("a parent lock is granted")
+    }
+    assert(
+        check("/tmp/sfs-davlock2/a.txt", &none, false, "dave").is_some(),
+        "covered by the parent",
+    )
+    // A lock follows a rename.
+    rename_covering("/tmp/sfs-davlock2", "/tmp/sfs-davlock3", true)
+    assert(check("/tmp/sfs-davlock3/a.txt", &none, false, "dave").is_some(), "moved with it")
+    release_covering("/tmp/sfs-davlock3", true)
+    assert(check("/tmp/sfs-davlock3/a.txt", &none, false, "dave").is_none(), "released")
+    clear_all()
+}

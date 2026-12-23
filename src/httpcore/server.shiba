@@ -1,0 +1,422 @@
+//! The accept loop and the per-connection loop.
+//!
+//! No async runtime: `std::net::Server` runs a worker per core over a poller,
+//! with at most `MAX_CONNECTIONS` connections. The 257th client waits in the
+//! accept backlog rather than being refused, which is what keeps a burst of
+//! short-lived connections from returning errors that the browser would show.
+use std::env
+use std::net
+use std::net::Server
+use std::net::Service
+use std::net::SocketAddr
+use std::net::Step
+use std::net::TcpListener
+use std::net::TcpStream
+use std::sync::Arc
+use std::sync::Condvar
+use std::sync::LazyLock
+use std::sync::Mutex
+use std::thread
+use std::time::Duration
+
+use pkg::auth::access
+use pkg::auth::policy
+use pkg::features::health
+use pkg::httpcore::app::Context
+use pkg::httpcore::app::strip_basepath
+use pkg::httpcore::conn::Conn
+use pkg::httpcore::request::read_request
+use pkg::httpcore::response::Response
+use pkg::httpcore::response::write_response
+use pkg::httpcore::router::Router
+use pkg::sys::signal
+use pkg::sys::time
+use pkg::sys::tls::Acceptor
+use pkg::util::log
+
+/// The most connections served at once; the rest wait in the accept loop.
+pub const MAX_CONNECTIONS: usize = 256
+
+/// How long a kept-alive connection may sit idle before it is closed.
+pub const IDLE_TIMEOUT: Duration = Duration::new(30, 0)
+
+/// A counting semaphore of connections.
+pub struct Gate {
+    free: Mutex<usize>
+    ready: Condvar
+}
+
+impl Gate {
+    pub fn new(count: usize) -> Gate {
+        Gate {
+            free: Mutex::new(count),
+            ready: Condvar::new(),
+        }
+    }
+    /// Takes one permit, waiting until there is one.
+    pub fn acquire(&self) {
+        let mut guard = self.free.lock()
+        loop {
+            if *guard > 0 {
+                *guard = *guard - 1
+                return
+            }
+            self.ready.wait(&mut guard)
+        }
+    }
+    /// Returns one permit.
+    pub fn release(&self) {
+        let mut guard = self.free.lock()
+        *guard = *guard + 1
+        self.ready.notify_one()
+    }
+}
+
+/// The run permits: how many threads may be inside a `Running` section.
+static RUNNING: LazyLock<Gate> = LazyLock::new(make_running)
+
+fn make_running() -> Gate {
+    Gate::new(run_permits(thread::available_parallelism()))
+}
+
+/// Three quarters of the cores, and at least one.
+///
+/// With a thread per connection and more connections than cores, a thread that
+/// loses its core in the middle of a request can wait 125 ms for the scheduler
+/// to give it back. Fewer threads computing than cores keeps that from
+/// happening; the rest is left to the kernel's side of the sockets.
+pub fn run_permits(cores: usize) -> usize {
+    let count = cores * 3 / 4
+    if count == 0 {
+        return 1
+    }
+    count
+}
+
+/// A run permit, held until it is dropped.
+///
+/// For a stretch of pure computation only. Nothing that waits (a socket, a
+/// child process, a lock held across either, a slow disk) belongs under one:
+/// the permits are few, and a holder that waits holds everyone else up.
+pub struct Running { held: bool }
+
+impl Running {
+    /// Takes a permit, waiting for one.
+    pub fn enter() -> Running {
+        RUNNING.acquire()
+        Running { held: true }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if self.held {
+            self.held = false
+            RUNNING.release()
+        }
+    }
+}
+
+/// What the server's workers run: one connection's handshake, then one
+/// request each time it is readable.
+struct Site {
+    context: Arc<Context>
+    router: Arc<Router>
+    acceptor: Arc<Acceptor>
+}
+
+impl Service for Site {
+    type Conn = Conn
+    fn on_open(&self, stream: TcpStream, peer: SocketAddr) -> Option<Conn> {
+        let peer_text = peer.to_string()
+        if self.acceptor.is_secure() {
+            // A client that connects and says nothing must not hold a worker
+            // while its handshake times out.
+            let _ = net::detach()
+        }
+        match self.acceptor.wrap(stream) {
+            Ok(wrapped) => {
+                let mut conn = Conn::new(wrapped, &peer_text)
+                let _ = conn.set_read_timeout(Some(IDLE_TIMEOUT))
+                Some(conn)
+            }
+            Err(why) => {
+                log::write_line(&format("TLS handshake with {peer_text} failed: {why}"))
+                None
+            }
+        }
+    }
+    fn on_readable(&self, conn: &mut Conn) -> Step {
+        if signal::term_requested() {
+            return Step::Close
+        }
+        if serve_one(conn, &self.context, &self.router, time::now_ns()) {
+            return Step::Keep
+        }
+        Step::Close
+    }
+    fn has_input(&self, conn: &Conn) -> bool {
+        conn.has_buffered()
+    }
+}
+
+/// Serves connections on `listener` until a shutdown signal arrives.
+///
+/// A worker per core (`std::net::Server`): idle connections wait in a
+/// poller, so `MAX_CONNECTIONS` of them cost no threads. `acceptor` decides
+/// whether an accepted socket becomes a plain or a TLS stream.
+pub fn run(
+    listener: TcpListener,
+    context: Arc<Context>,
+    router: Arc<Router>,
+    acceptor: Arc<Acceptor>,
+) {
+    let site = Site {
+        context,
+        router,
+        acceptor,
+    }
+    let server = Server::new(listener, site).workers(workers()).max_connections(
+        MAX_CONNECTIONS,
+    ).idle_timeout(Some(IDLE_TIMEOUT))
+    let handle = match server.start() {
+        Ok(handle) => handle
+        Err(why) => {
+            log::write_line(&format("the server could not start: {why}"))
+            return
+        }
+    }
+    signal::wait_term()
+    handle.shutdown()
+}
+
+/// How many workers serve requests: `SFS_WORKERS`, else one per core.
+fn workers() -> usize {
+    match env::var("SFS_WORKERS") {
+        Ok(text) => text.parse::<usize>().unwrap_or_else(fn(_) { thread::available_parallelism() })
+        Err(_) => thread::available_parallelism()
+    }
+}
+
+/// One connection: as many requests as keep-alive allows.
+pub fn serve_connection(mut conn: Conn, context: &Arc<Context>, router: &Arc<Router>) {
+    loop {
+        if signal::term_requested() {
+            return
+        }
+        let _ = conn.set_read_timeout(Some(IDLE_TIMEOUT))
+        let started = time::now_ns()
+        if !serve_one(&mut conn, context, router, started) {
+            return
+        }
+    }
+}
+
+/// What one exchange leaves behind for the log line.
+///
+/// It exists because the request borrows the connection: the response cannot
+/// be written on that connection until the borrow is over, so everything the
+/// log line needs is copied out first.
+struct Exchange {
+    response: Response
+    keep_alive: bool
+    head_only: bool
+    method: String
+    request_id: String
+    target: String
+    version: String
+    referer: String
+    user_agent: String
+}
+
+/// One request and its response. False means the connection must close.
+fn serve_one(conn: &mut Conn, context: &Arc<Context>, router: &Arc<Router>, started: u64) -> bool {
+    let mut exchange = {
+        let mut request = match read_request(conn) {
+            Ok(Some(request)) => request
+            Ok(None) => return false
+            Err(failure) => {
+                // The framing is unknown, so the connection cannot be reused:
+                // answer and close. The body is empty: there is no request to
+                // describe.
+                let mut response = Response::new(failure.status)
+                let _ = write_response(conn, &mut response, false, false)
+                return false
+            }
+        }
+        // Middleware, as plain calls in a fixed order. The request tally is
+        // kept here rather than in each handler: a count maintained by sixty
+        // handlers remembering to maintain it is wrong within two commits, and
+        // wrong in a way nothing reveals — an undercount looks exactly like a
+        // quiet server.
+        health::note_request()
+        request.request_id = match request.header("X-Request-Id") {
+            Some(supplied) => log::sanitize_request_id(supplied)
+            None => log::next_request_id()
+        }
+        let mut mounted = true
+        if !context.basepath().is_empty() {
+            match strip_basepath(&context.basepath(), &request.path) {
+                Some(stripped) => {
+                    request.target = format("{}{}", context.basepath(), request.target)
+                    request.path = stripped
+                }
+                None => {
+                    mounted = false
+                }
+            }
+        }
+        let mut response = if mounted {
+            // Who the caller is, once per request, before anything decides
+            // whether they may do this.
+            request.principal = access::resolve(context, &request)
+            match policy::check(context, &mut request) {
+                Some(refusal) => refusal
+                None => router.dispatch(context, &mut request)
+            }
+        } else {
+            Response::text(
+                404,
+                &format("Not found. This server is mounted under {}", context.basepath()),
+            )
+        }
+        // The body may be unread; the connection can only be reused when every
+        // byte the client promised has been taken off the socket.
+        if !request.body.is_finished() {
+            if request.body.is_broken() {
+                request.close_connection()
+            } else if request.body.remaining() <= DRAIN_LIMIT {
+                request.body.drain()
+            } else {
+                request.close_connection()
+            }
+        }
+        if request.body.is_broken() {
+            request.close_connection()
+        }
+        apply_security_headers(&mut response)
+        force_json_error_type(&mut response)
+        response.set_header("X-Request-Id", &request.request_id)
+        Exchange {
+            keep_alive: request.keep_alive,
+            head_only: request.method == "HEAD",
+            method: request.method.clone(),
+            request_id: request.request_id.clone(),
+            target: log::redacted_target(&context.basepath(), &request.target, &request.query),
+            version: match request.minor {
+                b'\0' => "HTTP/1.0"
+                _ => "HTTP/1.1"
+            },
+            referer: match request.header("Referer") {
+                Some(text) => text.to_string()
+                None => "-"
+            },
+            user_agent: match request.header("User-Agent") {
+                Some(text) => text.to_string()
+                None => "-"
+            },
+            response,
+        }
+    }
+    // A streamed body (a download, an archive, a long poll) may take as long
+    // as the client likes: this worker leaves the pool for it.
+    if exchange.response.is_streamed() {
+        let _ = net::detach()
+    }
+    let written = write_response(
+        conn,
+        &mut exchange.response,
+        exchange.head_only,
+        exchange.keep_alive,
+    )
+    let record = log::AccessRecord {
+        peer: conn.peer().to_string(),
+        method: exchange.method,
+        target: exchange.target,
+        version: exchange.version,
+        status: exchange.response.status,
+        bytes: exchange.response.body_length(),
+        referer: exchange.referer,
+        user_agent: exchange.user_agent,
+        secs: (time::now_ns() - started) as f64 / 1000000000.0,
+        request_id: exchange.request_id,
+    }
+    {
+        // Every request ends here, at one mutex: fewer contenders than cores.
+        let _run = Running::enter()
+        log::write_record(&record)
+    }
+    if let Err(_) = written {
+        return false
+    }
+    exchange.keep_alive
+}
+
+/// The most unread body the server will swallow to keep a connection alive;
+/// past it the connection is closed instead of reading bytes nobody wants.
+const DRAIN_LIMIT: usize = 1024 * 1024
+
+/// The headers every response carries.
+///
+/// Each is set only when the handler did not, which is what lets a file
+/// response replace the CSP with its own `sandbox` policy.
+fn apply_security_headers(response: &mut Response) {
+    if response.headers.get("X-Content-Type-Options").is_none() {
+        response.set_header("X-Content-Type-Options", "nosniff")
+    }
+    if response.headers.get("X-Frame-Options").is_none() {
+        response.set_header("X-Frame-Options", "DENY")
+    }
+    if response.headers.get("Content-Security-Policy").is_none() {
+        response.set_header("Content-Security-Policy", "frame-ancestors 'none'")
+    }
+    if response.headers.get("Referrer-Policy").is_none() {
+        response.set_header("Referrer-Policy", "same-origin")
+    }
+    if response.headers.get("Permissions-Policy").is_none() {
+        response.set_header(
+            "Permissions-Policy",
+            "geolocation=(), microphone=(), camera=(), usb=(), payment=()",
+        )
+    }
+}
+
+/// The statuses whose body must be JSON whatever the handler said, which is
+/// what PaferaFileServer's `ErrorHandlers` + `add_error_header` pair does.
+///
+/// It REPLACES the type rather than filling one in, and that is not an
+/// oversight in PaferaFileServer: the styled 404 page and the plain-text 403
+/// answer `content-type: application/json` on the wire. A client reads the
+/// `code` key, so the body is what it is, and the label is what the middleware
+/// makes it.
+fn force_json_error_type(response: &mut Response) {
+    let status = response.status
+    let mut is_error = false
+    if status == 400 || status == 403 || status == 404 || status == 405 {
+        is_error = true
+    }
+    if status == 413 || status == 500 {
+        is_error = true
+    }
+    if !is_error {
+        return
+    }
+    response.set_header("Content-Type", "application/json")
+}
+
+#[test]
+fn run_permits_leave_cores_free() {
+    assert_eq(run_permits(16), 12)
+    assert_eq(run_permits(4), 3)
+    assert_eq(run_permits(2), 1)
+    assert_eq(run_permits(1), 1)
+}
+
+#[test]
+fn a_dropped_run_permit_is_returned() {
+    // More sections than there are permits: this hangs if a drop keeps one.
+    let rounds = run_permits(thread::available_parallelism()) * 2 + 1
+    for index in 0..rounds {
+        let _run = Running::enter()
+    }
+}

@@ -1,0 +1,508 @@
+//! The pure half of Combine (`/_fileapi/combine`).
+//!
+//! Which tool does the work follows from what was SELECTED, and is derived here
+//! from the extensions rather than sent by the client: a scripted caller cannot
+//! ask to combine an mp4 with a png and get a half-written file out of it.
+//!
+//! Two rules shape the whole feature.
+//!
+//! **A row per input.** The browser builds its checklist from the same list it
+//! sent, so every input gets a `file_start`/`file_done` pair and the final step
+//! gets one more row at index `len` — the row whose bar belongs to the encode.
+//!
+//! **Always one pass, as `tohevc` does it.** A `-c copy` concat of "matching"
+//! inputs was dropped: two files that agree on codec, size and pix_fmt can still
+//! disagree on codec extradata or timestamps, and a copy of those plays wrong
+//! rather than failing.
+//!
+//! Everything here is IO-free, so the argv and the filter graph are asserted in a
+//! test instead of being discovered by running ffmpeg.
+use pkg::media::classify
+use pkg::media::transcode
+use pkg::util::formats
+
+/// Ceiling on one probe or identify invocation, in seconds.
+///
+/// `ffprobe` on a truncated file can block on a stalled read, and this runs on a
+/// request path with no other deadline. Generous — a probe is milliseconds — but
+/// finite.
+pub const PROBE_TIMEOUT_SECS: u64 = 30
+
+/// How long each image is shown in the animated WebP, in 1/100 s.
+pub const WEBP_FRAME_DELAY: &str = "100"
+
+/// The silence a source with no audio of its own is given a track from.
+///
+/// `tohevc` refuses an input with no audio stream, and it is right to: a
+/// concatenation whose segments disagree about having audio plays the later ones
+/// out of sync rather than failing, so the user cannot tell it happened.
+pub const SILENT_AUDIO_SOURCE: &str = "anullsrc=r=48000:cl=stereo"
+
+/// How far under the source's own length that silence is cut.
+pub const SILENT_MARGIN_SECS: f64 = 0.1
+
+/// What to fall back on when neither probe reported a duration. `concat` pads a
+/// short audio segment up to its video, so a short one is still right; a long one
+/// would not be.
+pub const SILENT_FALLBACK_SECS: f64 = 0.5
+
+/// The frame rate to ask the filter for when the source's own is unusable.
+pub const FALLBACK_FPS: &str = "30"
+
+/// The kind of combination a selection asks for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CombineKind {
+    Image
+    Video
+    Pdf
+}
+
+/// The one kind every path in `files` shares.
+///
+/// PDF is tested first because `pdf` is in the image extension table too: the
+/// entry that puts it there is about ImageMagick reaching Ghostscript, and it says
+/// nothing about what a PDF is. Reading the tables in the other order would send
+/// every PDF to ImageMagick, which is the delegate this server refuses everywhere
+/// else.
+pub fn combine_kind(files: &[String]) -> Result<CombineKind, String> {
+    if files.len() < 2 {
+        return Err("Select at least two files to combine.")
+    }
+    let mut kind: Option<CombineKind> = None
+    for file in files {
+        let filepath = file.as_str()
+        let (_, extension) = transcode::split_extension(filepath)
+        let extension = extension.to_lowercase()
+        let this = if classify::is_pdf_extension(&extension) {
+            CombineKind::Pdf
+        } else if formats::holds(&formats::IMAGES, &extension) {
+            CombineKind::Image
+        } else if classify::transcodable_video(&extension) {
+            CombineKind::Video
+        } else {
+            return Err(format("{filepath} is not an image, a video or a PDF file."))
+        }
+        match kind {
+            None => kind = Some(this)
+            Some(previous) => {
+                if previous != this {
+                    return Err(
+                        "Combine needs files of one kind — all images, all videos, or all PDFs.",
+                    )
+                }
+            }
+        }
+    }
+    match kind {
+        Some(found) => Ok(found)
+        None => Err("Select at least two files to combine.")
+    }
+}
+
+/// The title a job covering `files` is listed under.
+pub fn combine_job_title(files: &[String]) -> String {
+    if files.len() > 1 {
+        return format("Combining {} files", files.len())
+    }
+    let first = match files.first() {
+        Some(found) => found.as_str()
+        None => ""
+    }
+    format("Combining {first}")
+}
+
+/// The root-relative name the combined file gets: the FIRST selected file's name
+/// plus a suffix, so the output sorts beside the inputs it came from.
+pub fn combine_relative_name(decoded_first: &str, suffix: &str) -> String {
+    let (rel_stem, _) = transcode::split_extension(decoded_first)
+    format("{rel_stem}{suffix}")
+}
+
+/// Everything one video contributes to the decision to transcode.
+pub struct VideoInfo {
+    pub vcodec: String
+    pub width: i32
+    pub height: i32
+    pub pix_fmt: String
+    pub fps: String
+    pub acodec: String
+    pub sample_rate: String
+    pub channels: String
+    pub duration: Option<f64>
+    /// The video stream's own length, when the stream reports one.
+    ///
+    /// Separate from `duration` because they disagree: the container's spans
+    /// every stream, so on a file whose audio outlasts its video it is longer —
+    /// and the silent track built for such a file has to fit inside its video,
+    /// not its container.
+    pub video_duration: Option<f64>
+}
+
+impl VideoInfo {
+    /// True when this source carries an audio stream of its own.
+    pub fn has_audio(&self) -> bool {
+        !self.acodec.is_empty()
+    }
+    /// A short human summary for the progress line.
+    pub fn describe(&self) -> String {
+        let audio = if self.has_audio() {
+            format(" + {} {}Hz/{}ch", self.acodec, self.sample_rate, self.channels)
+        } else {
+            String::new()
+        }
+        format(
+            "{} {}x{} {} @{}{audio}",
+            self.vcodec,
+            self.width,
+            self.height,
+            self.pix_fmt,
+            self.fps,
+        )
+    }
+}
+
+/// Whether a probed frame rate can be handed to `-r` at all.
+///
+/// A rate of `0/0` is what ffprobe reports for a stream it could not time.
+pub fn unusable_fps(fps: &str) -> bool {
+    if fps.is_empty() {
+        return true
+    }
+    fps.starts_with("0/")
+}
+
+/// How much silence to give an input that has no audio of its own.
+///
+/// Deliberately *under* the source's length. The `concat` filter pads a short
+/// audio segment with silence to match its video, but a LONGER one makes the
+/// segment longer than its video, and the filter freezes the last frame for the
+/// difference — a measured 4s of silence on a 2s clip produced a 7s file where 5s
+/// was expected. A tenth of a second of margin is inaudible on a track that is
+/// silent either way.
+///
+/// The video stream's own duration is preferred over the container's: the
+/// container's includes the audio, so on a file whose audio outlasts its video it
+/// is exactly the over-estimate this has to avoid.
+pub fn silence_length(info: &VideoInfo) -> f64 {
+    let mut known = SILENT_FALLBACK_SECS
+    match info.video_duration {
+        Some(found) => known = found
+        None => {
+            if let Some(found) = info.duration {
+                known = found
+            }
+        }
+    }
+    let cut = known - SILENT_MARGIN_SECS
+    if cut < SILENT_MARGIN_SECS {
+        return SILENT_MARGIN_SECS
+    }
+    cut
+}
+
+/// One input's contribution to the concat filter.
+#[derive(Clone)]
+pub struct Segment {
+    /// The input's index on the ffmpeg command line.
+    pub input: usize
+    /// `Some(seconds)` when this source has no audio of its own and the concat
+    /// needs a silent track of that length to pair with its video.
+    pub silence: Option<f64>
+}
+
+/// The filter graph that concatenates every segment in one pass.
+///
+/// Each segment's video is fitted into the shared canvas by
+/// `scale=…:force_original_aspect_ratio=decrease` and the remainder is
+/// letterboxed by `pad`, so nothing is cropped and every segment ends up exactly
+/// `width`x`height`; `setsar=1` normalizes the sample aspect ratio, which two
+/// sources can disagree about while agreeing on every pixel dimension;
+/// `format=yuv420p` is what makes the result play anywhere but a desktop player.
+///
+/// `aresample=async=1:first_pts=0` re-bases each segment's audio to zero. A
+/// source whose audio starts at -0.02s (an MP4 whose encoder padded the first AAC
+/// frame, an MPEG-TS capture) otherwise drags every later segment out of sync by
+/// that much per join.
+///
+/// `anullsrc` is a filter SOURCE, so the silent track is generated inside the
+/// graph and costs no extra input and no extra pass over the file.
+pub fn build_concat_filter(segments: &[Segment], width: i32, height: i32) -> String {
+    let mut parts: Vec<String> = Vec::new()
+    for (index, segment) in segments.iter().enumerate() {
+        parts.push(
+            format(
+                "[{}:v:0]scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[v{index}]",
+                segment.input,
+            ),
+        )
+        let audio = match &segment.silence {
+            Some(seconds) => format(
+                "{SILENT_AUDIO_SOURCE}:d={seconds:.3},aformat=sample_rates=48000:channel_layouts=stereo[a{index}]",
+            )
+            None => format(
+                "[{}:a:0]aresample=async=1:first_pts=0,aformat=sample_rates=48000:channel_layouts=stereo[a{index}]",
+                segment.input,
+            )
+        }
+        parts.push(audio)
+    }
+    let mut joined = String::new()
+    for at in 0..segments.len() {
+        joined.push_str(&format("[v{at}][a{at}]"))
+    }
+    parts.push(format("{joined}concat=n={}:v=1:a=1[v][a]", segments.len()))
+    let mut out = String::new()
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            out.push_str(";")
+        }
+        out.push_str(part)
+    }
+    out
+}
+
+/// The ffmpeg argument vector for a video combine.
+///
+/// The mapped streams are the filter graph's outputs, not an input's, and the
+/// encode forces 4:2:0 — a source that arrives as 4:4:4 or 10-bit otherwise
+/// leaves an output most players refuse.
+pub fn build_concat_filter_args(
+    inputs: &[String],
+    segments: &[Segment],
+    width: i32,
+    height: i32,
+    fps: &str,
+    out: &str,
+) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new()
+    args.push("-y")
+    for input in inputs {
+        args.push("-i")
+        args.push(input.clone())
+    }
+    let rate = if unusable_fps(fps) {
+        FALLBACK_FPS.to_string()
+    } else {
+        fps.to_string()
+    }
+    args.push("-filter_complex")
+    args.push(build_concat_filter(segments, width, height))
+    args.push("-map")
+    args.push("[v]")
+    args.push("-map")
+    args.push("[a]")
+    args.push("-r")
+    args.push(rate)
+    args.push("-c:v")
+    args.push("libx264")
+    args.push("-preset")
+    args.push("veryfast")
+    args.push("-crf")
+    args.push("23")
+    args.push("-pix_fmt")
+    args.push("yuv420p")
+    args.push("-c:a")
+    args.push("aac")
+    args.push("-b:a")
+    args.push("128k")
+    args.push("-ar")
+    args.push("48000")
+    args.push("-ac")
+    args.push("2")
+    args.push("-movflags")
+    args.push("+faststart")
+    args.push(out.to_string())
+    args
+}
+
+#[test]
+fn a_selection_of_one_kind_decides_the_kind() {
+    let images: Vec<String> = vec!["/a.jpg", "/b.png"]
+    let videos: Vec<String> = vec!["/a.mp4", "/b.mkv"]
+    let pdfs: Vec<String> = vec!["/a.pdf", "/b.pdf"]
+    assert(combine_kind(&images).unwrap() == CombineKind::Image, "two images")
+    assert(combine_kind(&videos).unwrap() == CombineKind::Video, "two videos")
+    assert(combine_kind(&pdfs).unwrap() == CombineKind::Pdf, "two PDFs")
+}
+
+#[test]
+fn a_pdf_is_a_pdf_and_not_an_image() {
+    // `pdf` is in the IMAGES table too, so the PDF test has to come first or
+    // every PDF is handed to the Ghostscript delegate.
+    assert(formats::holds(&formats::IMAGES, "pdf"), "pdf is in the image table")
+    let pdfs: Vec<String> = vec!["/a.pdf", "/b.pdf"]
+    assert(combine_kind(&pdfs).unwrap() == CombineKind::Pdf, "a PDF is a PDF")
+}
+
+#[test]
+fn a_mixed_or_short_selection_is_refused() {
+    let mixed: Vec<String> = vec!["/a.png", "/b.mp4"]
+    let one: Vec<String> = vec!["/a.png"]
+    let empty: Vec<String> = Vec::new()
+    let text: Vec<String> = vec!["/a.png", "/b.txt"]
+    assert(combine_kind(&mixed).is_err(), "a mixed selection names no one tool")
+    assert(combine_kind(&one).is_err(), "one file is not a combination")
+    assert(combine_kind(&empty).is_err(), "an empty selection")
+    let err = combine_kind(&text).unwrap_err()
+    assert(err.contains("/b.txt"), "the refusal names the file it could not place")
+}
+
+#[test]
+fn the_extension_match_is_case_insensitive() {
+    let shouty: Vec<String> = vec!["/A.JPG", "/b.PNG"]
+    assert(
+        combine_kind(&shouty).unwrap() == CombineKind::Image,
+        "an upper-case extension is the same format",
+    )
+}
+
+#[test]
+fn the_output_takes_the_first_files_stem() {
+    assert(
+        combine_relative_name(
+            "/photos/holiday.png",
+            " - combined.webp",
+        ) == "/photos/holiday - combined.webp",
+        "the stem, not the extension",
+    )
+    // A name with no dot keeps the whole thing as the stem, which is what
+    // split_extension does everywhere else.
+    assert(
+        combine_relative_name(
+            "/photos/README",
+            " - combined.pdf",
+        ) == "/photos/README - combined.pdf",
+        "no extension to strip",
+    )
+}
+
+#[test]
+fn the_job_title_counts_files_rather_than_naming_one() {
+    let one: Vec<String> = vec!["/a.jpg"]
+    let two: Vec<String> = vec!["/a.jpg", "/b.jpg"]
+    assert(combine_job_title(&one) == "Combining /a.jpg", "one file is named")
+    assert(combine_job_title(&two) == "Combining 2 files", "several are counted")
+}
+
+#[test]
+fn the_silent_track_is_cut_short_of_the_video_it_accompanies() {
+    let info = VideoInfo {
+        vcodec: "h264",
+        width: 640,
+        height: 480,
+        pix_fmt: "yuv420p",
+        fps: "30/1",
+        acodec: String::new(),
+        sample_rate: String::new(),
+        channels: String::new(),
+        duration: Some(30.0),
+        video_duration: Some(20.0),
+    }
+    // The video stream's length, not the container's, and under it.
+    assert(silence_length(&info) < 20.0, "under the video")
+    assert(silence_length(&info) > 19.0, "but not by much")
+    let containeronly = VideoInfo {
+        vcodec: "h264",
+        width: 640,
+        height: 480,
+        pix_fmt: "yuv420p",
+        fps: "30/1",
+        acodec: String::new(),
+        sample_rate: String::new(),
+        channels: String::new(),
+        duration: Some(30.0),
+        video_duration: None,
+    }
+    assert(
+        silence_length(&containeronly) == 29.9,
+        "the container's length is the fallback when the stream reports none",
+    )
+    let nothing = VideoInfo {
+        vcodec: String::new(),
+        width: 0,
+        height: 0,
+        pix_fmt: String::new(),
+        fps: String::new(),
+        acodec: String::new(),
+        sample_rate: String::new(),
+        channels: String::new(),
+        duration: None,
+        video_duration: None,
+    }
+    assert(
+        silence_length(&nothing) == SILENT_FALLBACK_SECS - SILENT_MARGIN_SECS,
+        "nothing probed still yields a usable, short length",
+    )
+}
+
+#[test]
+fn the_concat_graph_fits_rebases_and_joins_every_segment() {
+    let segments: Vec<Segment> = Vec::from(
+        &[
+            Segment {
+                input: 0,
+                silence: None,
+            },
+            Segment {
+                input: 1,
+                silence: Some(1.9),
+            },
+        ],
+    )
+    let graph = build_concat_filter(&segments, 1280, 720)
+    let expected = "[0:v:0]scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[v0];[0:a:0]aresample=async=1:first_pts=0,aformat=sample_rates=48000:channel_layouts=stereo[a0];[1:v:0]scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[v1];anullsrc=r=48000:cl=stereo:d=1.900,aformat=sample_rates=48000:channel_layouts=stereo[a1];[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]"
+    assert(graph == expected, "the exact graph")
+}
+
+#[test]
+fn the_concat_command_maps_the_graph_and_forces_4_2_0() {
+    let inputs: Vec<String> = vec!["/in/a.mp4", "/in/b.mp4"]
+    let segments: Vec<Segment> = Vec::from(
+        &[
+            Segment {
+                input: 0,
+                silence: None,
+            },
+            Segment {
+                input: 1,
+                silence: None,
+            },
+        ],
+    )
+    let args = build_concat_filter_args(&inputs, &segments, 1280, 720, "30/1", "/out/movie.mp4")
+    assert(args[0] == "-y", "-y comes first")
+    let mut inputs_seen = 0
+    for arg in &args {
+        if *arg == "-i" {
+            inputs_seen += 1
+        }
+    }
+    assert(inputs_seen == 2, "one -i per input")
+    assert(args.contains(&"yuv420p".to_string()), "4:2:0 is forced")
+    assert(args.contains(&"veryfast".to_string()), "the tohevc preset")
+    assert(args.contains(&"+faststart".to_string()), "a moov atom at the front")
+    assert(args[args.len() - 1] == "/out/movie.mp4", "the output path is last")
+    let broken = build_concat_filter_args(&inputs, &segments, 2, 2, "0/0", "/o.mp4")
+    assert(
+        broken.contains(&FALLBACK_FPS.to_string()),
+        "an unusable rate falls back rather than failing the whole run",
+    )
+}
+
+#[test]
+fn a_silent_video_reports_no_audio() {
+    let silent = VideoInfo {
+        vcodec: "h264",
+        width: 640,
+        height: 480,
+        pix_fmt: "yuv420p",
+        fps: "30/1",
+        acodec: String::new(),
+        sample_rate: String::new(),
+        channels: String::new(),
+        duration: None,
+        video_duration: None,
+    }
+    assert(!silent.has_audio(), "no audio stream")
+    assert(!silent.describe().contains("Hz"), "and none is described")
+}

@@ -1,0 +1,211 @@
+//! Route registration and dispatch.
+//!
+//! Routes are matched in the order they were added, so the order a caller
+//! registers them in is the order PaferaFileServer's route table relies on. The
+//! first match wins.
+use std::collections::Map
+
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+
+/// One segment of a route pattern.
+enum Segment {
+    /// A literal path segment.
+    Literal(String)
+    /// `{name}`: exactly one segment, captured.
+    Param(String)
+    /// `{tail:.*}`: the rest of the path, possibly empty.
+    Tail(String)
+    /// `_thumbnailer{tail:.*}`: a literal prefix glued to a tail.
+    Prefixed(String, String)
+}
+
+struct Route {
+    method: &'static str
+    pattern: &'static str
+    segments: Vec<Segment>
+    handler: Handler
+}
+
+/// A request handler: the shared context, the request, and the response.
+pub type Handler = Box<dyn Fn(&Context, &mut Request) -> Response + Send + Sync>
+
+pub struct Router {
+    routes: Vec<Route>
+    /// The handler for a request no route took, or `None` for the built-in
+    /// 404/405 answers.
+    default: Option<Handler>
+}
+
+impl Router {
+    pub fn new() -> Router {
+        Router {
+            routes: Vec::new(),
+            default: None,
+        }
+    }
+    /// Sets the handler that answers a request no route matched.
+    ///
+    /// Once the browse catch-all is registered, "no route" is a question only
+    /// the route *table* can answer (a path under `/_fileapi/` is a 404 there
+    /// even though the catch-all would match it), so the router must hand the
+    /// request on rather than decide from the routes it happens to hold.
+    pub fn set_default(&mut self, handler: Handler) {
+        self.default = Some(handler)
+    }
+    /// Every registered `(method, pattern)` pair, in registration order.
+    pub fn routes(&self) -> Vec<(&'static str, &'static str)> {
+        let mut out = Vec::new()
+        for route in &self.routes {
+            out.push((route.method, route.pattern))
+        }
+        out
+    }
+    /// Registers `handler` for `method` on `pattern`, keeping registration
+    /// order.
+    pub fn add(&mut self, method: &'static str, pattern: &'static str, handler: Handler) {
+        self.routes.push(
+            Route {
+                method,
+                pattern,
+                segments: parse_pattern(pattern),
+                handler,
+            },
+        )
+    }
+    /// The number of registered routes, which a startup check counts.
+    pub fn len(&self) -> usize {
+        self.routes.len()
+    }
+    /// Dispatches `request`, or answers 404/405.
+    ///
+    /// A path that some route matches but with a method it does not allow is
+    /// 405 with `Allow`, which is the only way a client learns what to send
+    /// instead. An unmatched path is 404 whatever the method, so probing with
+    /// `POST` does not reveal which paths exist.
+    pub fn dispatch(&self, context: &Context, request: &mut Request) -> Response {
+        let mut allowed: Vec<&'static str> = Vec::new()
+        for route in &self.routes {
+            let mut captures = Map::new()
+            if !matches(route, &request.path, &mut captures) {
+                continue
+            }
+            allowed.push(route.method)
+            if route.method != "*" && route.method != request.method {
+                continue
+            }
+            request.params = captures
+            return (route.handler)(context, request)
+        }
+        if let Some(handler) = &self.default {
+            return (*handler)(context, request)
+        }
+        if allowed.is_empty() {
+            return Response::error("not-found", &format("{} not found", request.path))
+        }
+        allowed.sort()
+        allowed.dedup()
+        // `*` is not a method a client may send, and a route that takes any
+        // method has already answered its own 405.
+        allowed.retain(fn(method) { *method != "*" })
+        if allowed.is_empty() {
+            return Response::error("not-found", &format("{} not found", request.path))
+        }
+        let mut response = Response::error(
+            "method-not-allowed",
+            &format("{} is not allowed on {}", request.method, request.path),
+        )
+        response.set_header("Allow", &allowed.join(", "))
+        response
+    }
+}
+
+/// Splits a pattern into segments, recognising the three capture forms.
+fn parse_pattern(pattern: &str) -> Vec<Segment> {
+    let mut out = Vec::new()
+    for part in pattern.split('/') {
+        out.push(parse_segment(part))
+    }
+    out
+}
+
+fn parse_segment(part: &str) -> Segment {
+    let Some(open) = part.find('{') else {
+        return Segment::Literal(part.to_string())
+    }
+    let Some(close) = part.rfind('}') else {
+        return Segment::Literal(part.to_string())
+    }
+    if close <= open {
+        return Segment::Literal(part.to_string())
+    }
+    let body = &part[open + 1..close]
+    let name = match body.find(':') {
+        Some(at) => &body[..at]
+        None => body
+    }
+    let is_tail = body.contains(":.*")
+    let prefix = &part[..open]
+    if prefix.is_empty() {
+        return if is_tail {
+            Segment::Tail(name.to_string())
+        } else {
+            Segment::Param(name.to_string())
+        }
+    }
+    Segment::Prefixed(prefix.to_string(), name.to_string())
+}
+
+/// Whether `pattern` matches `path`, filling `captures` when it does.
+fn matches(route: &Route, path: &str, captures: &mut Map<String, String>) -> bool {
+    let parts: Vec<&str> = path.split('/').collect()
+    let mut index = 0
+    let mut at = 0
+    while index < route.segments.len() {
+        match &route.segments[index] {
+            Segment::Literal(text) => {
+                if at >= parts.len() || parts[at] != text {
+                    return false
+                }
+                at += 1
+            }
+            Segment::Param(name) => {
+                if at >= parts.len() || parts[at].is_empty() {
+                    return false
+                }
+                captures.insert(name.clone(), parts[at].to_string())
+                at += 1
+            }
+            Segment::Tail(name) => {
+                let mut tail = String::new()
+                for rest in at..parts.len() {
+                    if rest > at {
+                        tail.push('/')
+                    }
+                    tail.push_str(parts[rest])
+                }
+                captures.insert(name.clone(), tail)
+                return true
+            }
+            Segment::Prefixed(prefix, name) => {
+                if at >= parts.len() {
+                    return false
+                }
+                let part = parts[at]
+                let Some(rest) = part.strip_prefix(prefix.as_str()) else {
+                    return false
+                }
+                let mut tail = rest.to_string()
+                for next in at + 1..parts.len() {
+                    tail.push('/')
+                    tail.push_str(parts[next])
+                }
+                captures.insert(name.clone(), tail)
+                return true
+            }
+        }
+        index += 1
+    }
+    at == parts.len()
+}

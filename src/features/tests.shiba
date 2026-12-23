@@ -1,0 +1,381 @@
+//! Tests for asset tags, revalidation, gzip and the page shell.
+use pkg::auth::scope::{AccessLevel, Principal}
+use pkg::compress
+use pkg::config::load::StaticConfig
+use pkg::crypto
+use pkg::features::assets
+use pkg::features::page
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::fsops::walk
+use pkg::httpcore::app::Context
+use pkg::httpcore::response::ResponseBody
+use pkg::regex::Regex
+use pkg::sys::fs
+use pkg::sys::time
+use pkg::util::percent
+
+#[test]
+fn every_asset_is_reachable_by_its_own_path() {
+    for index in 0..assets::ASSETS.len() {
+        let path = assets::ASSETS[index].path
+        match assets::index_of(path) {
+            Some(found) => assert(found == index, "an asset resolves to another asset")
+            None => assert(false, "an asset's own path does not resolve")
+        }
+        assert(assets::version_of(path).len() == 32, "the cache buster is 128 bits of hex")
+    }
+    assert(assets::index_of("/_static/nope").is_none(), "an unknown path resolves to no asset")
+}
+
+#[test]
+fn each_asset_has_a_quoted_32_hex_content_tag() {
+    for index in 0..assets::ASSETS.len() {
+        let tag = assets::etag(index)
+        assert(tag.len() == 34, "an ETag is a quoted 128-bit hash")
+        assert(tag.starts_with('"'), "the tag is quoted")
+        assert(tag.ends_with('"'), "the tag is quoted")
+        for character in tag.chars() {
+            if character == '"' {
+                continue
+            }
+            let is_digit = character.is_ascii_digit()
+            let is_lower = character >= 'a' && character <= 'f'
+            assert(is_digit || is_lower, "the tag is lowercase hex")
+        }
+    }
+}
+
+/// Each bundled asset carries its own token, so a change to one does not force
+/// a re-download of the others.
+#[test]
+fn no_two_assets_share_a_cache_buster() {
+    for index in 0..assets::ASSETS.len() {
+        for other in index + 1..assets::ASSETS.len() {
+            assert(
+                assets::version(index) != assets::version(other),
+                "two bundled assets share a cache buster",
+            )
+        }
+    }
+}
+
+/// A stale `.gz` beside a fresh identity body would ship a corrupted script to
+/// every gzip-accepting browser while the response still said 200.
+#[test]
+fn every_gzip_copy_decompresses_to_its_identity_body() {
+    for index in 0..assets::ASSETS.len() {
+        let asset = &assets::ASSETS[index]
+        match asset.gzip {
+            Some(compressed) => {
+                match compress::gzip_decode(compressed, 32 * 1024 * 1024) {
+                    Ok(plain) => {
+                        assert(
+                            plain == asset.body.to_vec(),
+                            "a precompressed asset does not match its identity bytes",
+                        )
+                    }
+                    Err(_) => assert(false, "a precompressed asset is not a gzip stream")
+                }
+            }
+            None => assert(false, "every bundled asset ships a gzip copy")
+        }
+    }
+}
+
+#[test]
+fn if_none_match_recognizes_exact_weak_list_and_wildcard() {
+    let etag = "\"abc123\""
+    for header in ["\"abc123\"", "W/\"abc123\"", "\"other\", \"abc123\"", "*"] {
+        assert(
+            assets::if_none_match_hit(Some(header), etag),
+            "a matching If-None-Match revalidates",
+        )
+    }
+}
+
+#[test]
+fn if_none_match_misses_on_a_different_or_absent_tag() {
+    let etag = "\"abc123\""
+    assert(!assets::if_none_match_hit(Some("\"stale\""), etag), "a different tag is a miss")
+    assert(!assets::if_none_match_hit(None, etag), "no header at all is the first-visit case")
+}
+
+#[test]
+fn accepts_gzip_recognizes_the_common_forms() {
+    for header in ["gzip", "gzip, deflate, br", "deflate, gzip;q=0.8"] {
+        assert(assets::accepts_gzip(Some(header)), "a client offering gzip gets gzip")
+    }
+    assert(!assets::accepts_gzip(Some("gzip;q=0")), "q=0 explicitly declines gzip")
+    assert(!assets::accepts_gzip(Some("br")), "gzip was not offered")
+    assert(!assets::accepts_gzip(None), "no Accept-Encoding at all must not accept gzip")
+}
+
+#[test]
+fn the_page_csp_names_the_nonce_and_locks_the_origin() {
+    let policy = page::page_csp("deadbeef")
+    assert(policy.contains("'nonce-deadbeef'"), "the nonce is allowed by value")
+    assert(policy.contains("default-src 'self'"), "everything else is same-origin")
+    assert(policy.contains("object-src 'none'"), "no plugin document")
+    assert(policy.contains("base-uri 'self'"), "no rewritten base")
+    assert(policy.contains("frame-ancestors 'none'"), "no framing")
+}
+
+#[test]
+fn the_title_names_the_folder_and_the_server() {
+    assert(page::title_for("/", "box") == "Home — box", "the root is Home")
+    assert(
+        page::title_for("/Photos/2024", "box") == "2024 — box",
+        "a folder is its own last component",
+    )
+    assert(
+        page::title_for("/Photos/", "") == "Photos",
+        "without a hostname the folder stands alone",
+    )
+}
+
+#[test]
+fn the_not_found_page_is_styled_and_escapes_the_path() {
+    let response = page::not_found_response("/</title><script>x</script>", "/pfs")
+    let body = match &response.body {
+        ResponseBody::Bytes(bytes) => String::from_utf8(bytes.clone()).unwrap()
+        _ => String::new()
+    }
+    assert(body.contains("/pfs/_static/index.css"), "the 404 page is styled by the app's own sheet")
+    assert(body.contains("Back to files"), "and it offers a way back")
+    assert(!body.contains("<script>"), "a path cannot inject a script")
+}
+
+#[test]
+fn the_json_island_never_carries_a_script_terminator() {
+    let escaped = page::json_island_escape("{\"name\":\"evil</script><script>x</script>\"}")
+    assert(!escaped.contains("</script"), "the island cannot be closed early")
+    assert(escaped.contains("<\\/script"), "and the escape is the JSON one")
+    assert(
+        page::json_island_escape("abc</bcd</efg") == "abc<\\/bcd<\\/efg",
+        "every </ is escaped, not only </script",
+    )
+    assert(
+        page::json_island_escape("{\"name\":\"normal.txt\"}") == "{\"name\":\"normal.txt\"}",
+        "safe input passes through",
+    )
+}
+
+#[test]
+fn a_malformed_escape_is_kept_but_bad_utf8_is_refused() {
+    assert(
+        percent::decode_lenient("/nope%zz").unwrap() == "/nope%zz",
+        "a % that starts no escape is a literal, as urlencoding::decode says",
+    )
+    assert(percent::decode_lenient("/a%2Fb").unwrap() == "/a/b", "a real escape decodes")
+    assert(
+        percent::decode_lenient("/%ff").is_err(),
+        "a path that decodes to invalid UTF-8 is an error",
+    )
+}
+
+#[test]
+fn an_unsecured_server_is_readable_and_a_secured_one_is_not() {
+    let open = Context::bare("", "0", "test", ".")
+    let anonymous = Principal::anonymous(".")
+    assert(anonymous.can_read(open.reads_require_auth()), "a server with no credential is open")
+    let mut config = StaticConfig::bare(".")
+    config.readpassword = "secret"
+    let closed = Context::new(&config, "0", "test")
+    assert(!anonymous.can_read(closed.reads_require_auth()), "a secured server is not open")
+    assert(!anonymous.allows(&AccessLevel::Write), "an anonymous visitor has no WRITE tier")
+}
+
+// ---------------------------------------------------------------------------
+// The walker, the pattern table a `nameregex` and a batch rename depend on, and
+// the two hashes a duplicate scan stages.
+/// Whether `texts` holds `wanted`.
+fn holds(texts: &[String], wanted: &str) -> bool {
+    for text in texts {
+        if *text == wanted {
+            return true
+        }
+    }
+    false
+}
+
+/// A fresh empty directory under the temp dir, canonicalized.
+///
+/// Canonicalized AFTER it exists: on macOS the temp dir is reached through a
+/// symlink, so the two spellings of the same path would not share a prefix and
+/// every `strip_prefix` in the walker would miss.
+fn scratch(tag: &str) -> String {
+    let base = format("{}", std::fs::TempDir::with_prefix(&format("sfs-{tag}-")).unwrap().keep())
+    resolve::display_root(&base)
+}
+
+/// The relative paths a walk yields, in the order it yielded them.
+fn walk_paths(root: &str, options: walk::WalkOptions) -> Vec<String> {
+    let mut walker = walk::Walker::new(root, options)
+    let mut seen: Vec<String> = Vec::new()
+    loop {
+        let Some(entry) = walker.next() else {
+            break
+        }
+        seen.push(entry.relative.clone())
+    }
+    seen
+}
+
+#[test]
+fn a_walk_yields_the_root_descends_and_prunes() {
+    let root = scratch("walk")
+    assert(fs::write_file(&format("{root}/a.txt"), b"a", 420).is_ok(), "a file")
+    assert(fs::mkdir(&format("{root}/sub"), 493).is_ok(), "a folder")
+    assert(fs::write_file(&format("{root}/sub/b.txt"), b"bb", 420).is_ok(), "a nested file")
+    assert(fs::mkdir(&format("{root}/.dot"), 493).is_ok(), "a hidden folder")
+    assert(fs::write_file(&format("{root}/.dot/c.txt"), b"c", 420).is_ok(), "a hidden file")
+    assert(fs::write_file(&format("{root}/gone.txt.deleted"), b"d", 420).is_ok(), "a trashed name")
+    let options = walk::WalkOptions::new(false, Audience::Served)
+    let seen = walk_paths(&root, options)
+    assert(seen.len() == 4, "the root, a file, a folder and its file")
+    assert(holds(&seen, ""), "the root is the first entry, as WalkDir yields it")
+    assert(holds(&seen, "/a.txt"), "a file is visited")
+    assert(holds(&seen, "/sub"), "a folder is visited")
+    assert(holds(&seen, "/sub/b.txt"), "a folder is descended into")
+    assert(!holds(&seen, "/.dot"), "a dot name is pruned without showhiddenfiles")
+    assert(!holds(&seen, "/.dot/c.txt"), "and a pruned folder is not descended into")
+    assert(!holds(&seen, "/gone.txt.deleted"), "a soft-deleted name is pruned")
+}
+
+#[test]
+fn a_dot_name_is_visited_when_it_is_asked_for() {
+    let root = scratch("walk-hidden")
+    assert(fs::mkdir(&format("{root}/.dot"), 493).is_ok(), "a hidden folder")
+    assert(fs::write_file(&format("{root}/.dot/c.txt"), b"c", 420).is_ok(), "a hidden file")
+    let options = walk::WalkOptions::new(true, Audience::Served)
+    let seen = walk_paths(&root, options)
+    assert(holds(&seen, "/.dot/c.txt"), "showhiddenfiles visits a dot folder's contents")
+}
+
+#[test]
+fn the_entry_cap_stops_the_walk_and_says_so() {
+    let root = scratch("walk-cap")
+    assert(fs::write_file(&format("{root}/a.txt"), b"a", 420).is_ok(), "a file")
+    assert(fs::write_file(&format("{root}/b.txt"), b"b", 420).is_ok(), "a file")
+    assert(fs::write_file(&format("{root}/c.txt"), b"c", 420).is_ok(), "a file")
+    let mut options = walk::WalkOptions::new(false, Audience::Served)
+    options.max_entries = 2
+    let mut walker = walk::Walker::new(&root, options)
+    while let Some(_) = walker.next() {}
+    let report = walker.report()
+    assert(report.truncated, "the cap marks the walk truncated")
+    assert(report.max_entries_hit, "and says which bound it hit")
+    // The entry that trips the cap is counted: the bound is noticed at the top
+    // of the loop body, after the visit.
+    assert(report.scanned == 3, "the root, one file, and the file that tripped the cap")
+}
+
+#[test]
+fn skipping_an_open_folder_drops_its_contents() {
+    let root = scratch("walk-skip")
+    assert(fs::mkdir(&format("{root}/sub"), 493).is_ok(), "a folder")
+    assert(fs::write_file(&format("{root}/sub/b.txt"), b"bb", 420).is_ok(), "a nested file")
+    let mut walker = walk::Walker::new(&root, walk::WalkOptions::new(false, Audience::Served))
+    let mut seen: Vec<String> = Vec::new()
+    loop {
+        let Some(entry) = walker.next() else {
+            break
+        }
+        if entry.is_dir && entry.relative == "/sub" {
+            walker.skip_current()
+        }
+        seen.push(entry.relative.clone())
+    }
+    assert(holds(&seen, "/sub"), "the folder itself is still one row")
+    assert(!holds(&seen, "/sub/b.txt"), "nothing under it is")
+}
+
+#[test]
+fn the_patterns_a_rename_and_a_nameregex_use_match() {
+    // Compiled exactly as `filters.nameregex` is: case-insensitively, because
+    // the name is folded before it is matched.
+    let cases: [(&str, &str, bool); 16] = [
+        ("^img_\\d{4}", "img_2024", true),
+        ("^img_\\d{4}", "IMG_2024", true),
+        ("^img_\\d{4}", "my_img_2024", false),
+        ("\\.(jpg|jpeg|png)$", "a.PNG", true),
+        ("^\\d+ - ", "12 - song.mp3", true),
+        ("[0-9]{2,4}", "abc1234", true),
+        ("a.*z", "abcz", true),
+        ("^$", "", true),
+        ("\\bcat\\b", "a cat here", true),
+        ("\\bcat\\b", "scatter", false),
+        ("x{2,}", "xxx", true),
+        ("x{2,}", "xy", false),
+        ("[^abc]", "abc", false),
+        ("a+?b", "aab", true),
+        ("^(\\d{4})-(\\d{2})$", "2024-11", true),
+        ("(?:foo|bar)\\.txt", "BAR.TXT", true),
+    ]
+    for &(pattern, input, want) in &cases {
+        let folded = format("(?i){pattern}")
+        let regex = match Regex::new(&folded) {
+            Ok(found) => found
+            Err(why) => {
+                panic(&format("{pattern} does not compile: {}", why.message()))
+            }
+        }
+        assert(
+            regex.is_match(input) == want,
+            &format("{pattern} against {input:?} should be {want}"),
+        )
+    }
+}
+
+#[test]
+fn a_hostile_pattern_cannot_backtrack() {
+    // The Pike VM has no backtracks to give: this is the pattern that makes a
+    // backtracking engine take exponential time, and the bound is the whole
+    // reason the package is a Thompson simulation.
+    let Ok(regex) = Regex::new("(a*)*b") else {
+        panic("the pattern should compile")
+    }
+    let mut text = String::new()
+    for index in 0..30 {
+        text.push('a')
+    }
+    let started = std::time::Instant::now()
+    let matched = regex.is_match(&text)
+    assert(!matched, "there is no b in it")
+    assert(started.elapsed().as_millis() < 10, "thirty a's must not take ten milliseconds")
+}
+
+#[test]
+fn a_prefix_digest_separates_files_that_share_a_head() {
+    // The staging a duplicate scan does: two files with the same first 64 KiB
+    // survive the prefix pass, and only the full digest tells them apart.
+    let root = scratch("dupes-prefix")
+    let head = vec![97u8; 65536]
+    let mut same = head.clone()
+    same.extend_from_slice(&[97u8; 4096])
+    let mut tail = head.clone()
+    tail.extend_from_slice(&[98u8; 4096])
+    let left = format("{root}/left.bin")
+    let right = format("{root}/right.bin")
+    assert(fs::write_file(&left, &same, 420).is_ok(), "the first file")
+    assert(fs::write_file(&right, &tail, 420).is_ok(), "the second file")
+    let Some(found) = crypto::sha256_file(&left, 65536) else {
+        panic("the first file should read")
+    }
+    let left_prefix = crypto::to_hex(&found)
+    let Some(found) = crypto::sha256_file(&right, 65536) else {
+        panic("the second file should read")
+    }
+    let right_prefix = crypto::to_hex(&found)
+    assert(left_prefix == right_prefix, "the heads are the same")
+    let Some(found) = crypto::sha256_file(&left, 0) else {
+        panic("the first file should read")
+    }
+    let left_full = crypto::to_hex(&found)
+    let Some(found) = crypto::sha256_file(&right, 0) else {
+        panic("the second file should read")
+    }
+    let right_full = crypto::to_hex(&found)
+    assert(left_full != right_full, "and the tails are not")
+}

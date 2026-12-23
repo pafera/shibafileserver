@@ -1,0 +1,226 @@
+//! `POST /_fileapi/zip`: stream a selection as a ZIP archive.
+//!
+//! READ-gated: this produces nothing the caller could not already download one
+//! file at a time, so requiring WRITE — as the disk-writing `compress`
+//! endpoint must — would gate the wrong thing.
+use std::json
+use std::sync::Arc
+use std::sync::Sender
+use std::sync::atomic::AtomicBool
+use std::sync::sync_channel
+use std::thread
+
+use pkg::compress::zipwrite
+use pkg::compress::zipwrite::ChunkSink
+use pkg::compress::zipwrite::Source
+use pkg::features::page
+use pkg::features::serve
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::DEFAULT_JSON_LIMIT
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::ChannelStream
+use pkg::httpcore::response::Response
+use pkg::util::percent
+
+/// Chunks the producer may run ahead of the client.
+const CHANNEL_DEPTH: usize = 4
+
+/// What to put in the archive, after the form's `request` field is parsed.
+struct ZipRequest {
+    folder: String
+    files: Vec<String>
+    name: String
+}
+
+/// A refusal: `errors` and nothing else.
+///
+/// Other routes' error bodies carry a `code` too; the frontend only needs the
+/// `errors` key here.
+fn errors_only(status: u16, message: &str) -> Response {
+    let body = json!({"errors": [message]})
+    Response::json(status, &body)
+}
+
+/// `request` parsed strictly: three known fields, no others.
+fn parse_request(text: &str) -> Result<ZipRequest, String> {
+    let value = json::from_str::<json::Value>(text).map_err(
+        fn(why) { format("Invalid archive request: {}", why.message()) },
+    )?
+    let Some(object) = value.as_object() else {
+        return Err("Invalid archive request: invalid type: expected a map")
+    }
+    let mut index = 0
+    for (key, _value) in object.iter() {
+        index += 1
+        let _ = index
+        if key != "folder" && key != "files" && key != "name" {
+            return Err(
+                format(
+                    "Invalid archive request: unknown field `{key}`, expected one of `folder`, `files`, `name`",
+                ),
+            )
+        }
+    }
+    let Some(found) = object.get("folder") else {
+        return Err("Invalid archive request: missing field `folder`")
+    }
+    let Some(text) = found.as_str() else {
+        return Err("Invalid archive request: invalid type: `folder` is not a string")
+    }
+    let folder = text.to_string()
+    let mut files: Vec<String> = Vec::new()
+    let Some(found) = object.get("files") else {
+        return Err("Invalid archive request: missing field `files`")
+    }
+    let Some(items) = found.as_array() else {
+        return Err("Invalid archive request: invalid type: `files` is not a list")
+    }
+    for item in items {
+        let Some(text) = item.as_str() else {
+            return Err("Invalid archive request: invalid type: a `files` entry is not a string")
+        }
+        files.push(text.to_string())
+    }
+    let name = match object.get("name") {
+        Some(found) => {
+            let Some(text) = found.as_str() else {
+                return Err("Invalid archive request: invalid type: `name` is not a string")
+            }
+            text.to_string()
+        }
+        None => String::new()
+    }
+    Ok(
+        ZipRequest {
+            folder,
+            files,
+            name,
+        },
+    )
+}
+
+/// Resolves the selection, dropping anything that does not exist or does not
+/// live under the served root.
+///
+/// Dropping silently is right here and only here: the response body *is* the
+/// archive, so there is no envelope in which to report a per-item failure, and
+/// failing the whole download because one of forty photos was deleted a second
+/// ago would be worse for everyone.
+fn resolve_selection(request: &ZipRequest, serverroot: &str, flags: i64) -> Vec<Source> {
+    let mut sources: Vec<Source> = Vec::new()
+    let folder = request.folder.trim_end_matches('/')
+    for raw in &request.files {
+        let Ok(decoded) = percent::decode(raw) else {
+            continue
+        }
+        // `folder` and `files[]` arrive as independent fields, so an entry
+        // names a full root-relative path and must lie inside `folder`. Stated
+        // as a prefix requirement rather than assumed, so a name the caller
+        // chose cannot land mid-character.
+        let relative = if folder.is_empty() {
+            decoded.trim_start_matches('/').to_string()
+        } else {
+            let Some(rest) = decoded.strip_prefix(folder) else {
+                continue
+            }
+            let Some(inner) = rest.strip_prefix('/') else {
+                continue
+            }
+            inner.to_string()
+        }
+        if relative.is_empty() {
+            continue
+        }
+        let combined = format("{folder}/{relative}")
+        let Some(disk) = resolve::read_with_flags(
+            serverroot,
+            &combined,
+            flags,
+            Audience::Served,
+        ) else {
+            continue
+        }
+        sources.push(
+            Source {
+                disk,
+                entry: relative,
+            },
+        )
+    }
+    sources
+}
+
+/// The channel the archive is written into.
+struct ChannelSink {
+    tx: Sender<Vec<u8>>
+    closed: Arc<AtomicBool>
+}
+
+impl ChunkSink for ChannelSink {
+    fn push(&mut self, bytes: &[u8]) -> bool {
+        if self.closed.load() {
+            return false
+        }
+        match self.tx.send(bytes.to_vec()) {
+            Ok(_) => true
+            Err(_) => false
+        }
+    }
+}
+
+/// Streams `sources` as a ZIP body under `filename`.
+///
+/// The one place a ZIP becomes a response, so the three things that are easy to
+/// get subtly wrong here are stated once: no `Content-Length` (the size is not
+/// known until the last entry is deflated), the hardening every file body gets,
+/// and `Content-Encoding: identity`, which keeps a compressing middleware off a
+/// streaming body.
+pub fn stream_zip(sources: Vec<Source>, filename: &str) -> Response {
+    let (tx, rx) = sync_channel::<Vec<u8>>(CHANNEL_DEPTH)
+    let closed = Arc::new(AtomicBool::new(false))
+    let stop = Arc::clone(&closed)
+    let _ = thread::spawn(
+        move fn() -> () {
+            let mut sink = ChannelSink {
+                tx,
+                closed: stop,
+            }
+            let _ = zipwrite::write_archive(&sources, &mut sink)
+        },
+    )
+    let mut response = Response::stream(200, Box::new(ChannelStream::new(rx, closed)))
+    response.set_header("Content-Type", "application/zip")
+    response.set_header("Content-Disposition", &format("attachment; filename=\"{filename}\""))
+    response.set_header("Cache-Control", "no-store")
+    serve::harden(response, "application/zip")
+}
+
+/// `POST /_fileapi/zip`, an `application/x-www-form-urlencoded` request.
+///
+/// The CSRF token arrives as a body field and was already checked by the
+/// policy middleware, which reads a form body for the token when there is no
+/// header — a form POST cannot set one.
+pub fn zip_selection(context: &Context, request: &mut Request) -> Response {
+    let fields = request.read_form(DEFAULT_JSON_LIMIT)?
+    let raw = match fields.get(&"request".to_string()) {
+        Some(found) => found.clone()
+        None => String::new()
+    }
+    let parsed = match parse_request(&raw) {
+        Ok(found) => found
+        Err(message) => return errors_only(400, &message)
+    }
+    if parsed.files.is_empty() {
+        return errors_only(400, "Nothing was selected to download.")
+    }
+    let serverroot = page::served_root(context, request)
+    let flags = context.config().flags
+    let sources = resolve_selection(&parsed, &serverroot, flags)
+    if sources.is_empty() {
+        return errors_only(404, "None of the selected items could be found.")
+    }
+    let filename = flate::zip::safe_archive_name(&parsed.name)
+    stream_zip(sources, &filename)
+}

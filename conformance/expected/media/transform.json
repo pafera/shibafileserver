@@ -1,0 +1,11 @@
+[
+  {"status": 200},
+  {"json": {"path": "/photo (Edited).jpg", "replaced": false, "tool": "jpegtran"}, "status": 200},
+  {"exists": false},
+  {"json": {"code": "invalid-request", "errors": ["Invalid request: rotate must be a multiple of 90"]}, "status": 400},
+  {"json": {"code": "invalid-request", "errors": ["Invalid request: nothing to do: give rotate, flip or crop"]}, "status": 400},
+  {"json": {"code": "unsupported", "errors": ["Unsupported: /logo.svg is not an image format that can be transformed"]}, "status": 422},
+  {"json": {"code": "not-found", "errors": ["Not found"]}, "status": 404},
+  {"json": {"path": "/photo.jpg", "replaced": true, "tool": "jpegtran"}, "status": 200},
+  {"exists": true}
+]

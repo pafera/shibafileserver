@@ -1,0 +1,20 @@
+{
+  "fixture": "listing",
+  "config": {"writepassword": "w"},
+  "normalize": [["\"deleted_at\":\\d+", "\"deleted_at\":0"]],
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/listtrash",
+      "json": {"path": "/"},
+      "compare": ["status", "json_sorted"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/listtrash",
+      "json": {"path": "/nope"},
+      "compare": ["status", "json"]
+    }
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "fixture": "media",
+  "config": {"writepassword": "w"},
+  "requires": ["ffmpeg"],
+  "steps": [
+    {"login": "w", "compare": ["status"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/transcode",
+      "json": {
+        "filepath": "/clip.mp4",
+        "format": "h264",
+        "resolution": "360",
+        "quality": "28"
+      },
+      "compare": ["status"]
+    },
+    {"fs": "/clip - h264 360 q28.mp4", "compare": ["exists"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/transcode",
+      "json": {
+        "filepath": "/clip.mp4",
+        "format": "mp3",
+        "resolution": "original",
+        "quality": "128k"
+      },
+      "compare": ["status"]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/transcode",
+      "json": {
+        "filepath": "/clip.mp4",
+        "format": "h264",
+        "resolution": "999",
+        "quality": "28"
+      },
+      "compare": ["status", "body"]
+    }
+  ]
+}

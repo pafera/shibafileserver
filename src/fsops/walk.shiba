@@ -1,0 +1,241 @@
+use std::sync::Arc
+//! The directory walker every scanning endpoint shares.
+//!
+//! `std::walk` does the traversal (iterative, so a deep tree cannot overflow
+//! the stack; entry cap, deadline and cancel flag checked inside it). What this
+//! module adds is the server's prune policy, as a `filter_entry`.
+//!
+//! These are pruned: a directory the folder policy declares hidden, a reserved
+//! server path, a `.deleted` name, and — unless the caller asked for them — a
+//! dot name. A pruned directory is not descended into, and a pruned entry is
+//! not yielded, so it does not count in `scanned`.
+//!
+//! A symbolic link is never followed: it is neither a directory to descend into
+//! nor a file to read, but its size and mtime are the target's.
+use std::sync::atomic::AtomicBool
+use std::time::Duration
+
+use pkg::fsops::folderpolicy
+use pkg::fsops::names
+use pkg::fsops::reserved::Audience
+use pkg::sys::fs
+
+/// One row of a listing, as the scanning endpoints report it.
+pub struct WalkEntry {
+    /// The absolute path.
+    pub path: String
+    /// The path under the walk root, starting with `/`; empty for the root
+    /// itself. The leading slash is kept because the answer's `filename`
+    /// shaping is defined on it: `"/a/b"` becomes `"a/b"` under a folder and
+    /// stays `"/a/b"` under the root.
+    pub relative: String
+    /// The last path component.
+    pub name: String
+    /// Whether `readdir` said this is a directory. A link to one is not.
+    pub is_dir: bool
+    /// Whether `readdir` said this is a regular file.
+    pub is_file: bool
+    /// `FileEntry` flag bits, from the metadata of the target.
+    pub flags: i64
+    /// The target's size in bytes, or 0 when it cannot be stat'd.
+    pub size: u64
+    /// The target's mtime in unix seconds, or 0.
+    pub modified: i64
+}
+
+/// `FileEntry::IS_DIR`.
+const IS_DIR: i64 = 1
+
+/// `FileEntry::IS_FILE`.
+const IS_FILE: i64 = 2
+
+/// How a walk prunes, and when it stops.
+pub struct WalkOptions {
+    /// Whether a dot name is visited. A `.shibapolicy` hidden flag prunes
+    /// either way: that one is the server's rule, not a display preference.
+    pub include_hidden: bool
+    pub audience: Audience
+    /// How deep to descend; 0 means no limit, and the root is depth 0.
+    pub max_depth: usize
+    /// How long the walk may run; 0 means no deadline.
+    pub max_seconds: u64
+    /// How many entries it may yield; 0 means no cap.
+    pub max_entries: usize
+    /// Set to stop: a disconnected client, or a job that was cancelled.
+    pub cancel: Option<Arc<AtomicBool>>
+    /// Whether a `.deleted` name is pruned. The trash listing is the one walk
+    /// that must find them.
+    pub prune_soft_deleted: bool
+}
+
+impl WalkOptions {
+    /// The defaults the scanning endpoints start from.
+    pub fn new(include_hidden: bool, audience: Audience) -> WalkOptions {
+        WalkOptions {
+            include_hidden,
+            audience,
+            max_depth: 0,
+            max_seconds: 0,
+            max_entries: 0,
+            cancel: None,
+            prune_soft_deleted: true,
+        }
+    }
+}
+
+/// How a finished walk ended.
+pub struct WalkReport {
+    /// Entries yielded (`scanned` in the answer).
+    pub scanned: usize
+    /// Whether a cap, the deadline or the cancel flag stopped it early.
+    pub truncated: bool
+    pub cancelled: bool
+    pub deadline_hit: bool
+    pub max_entries_hit: bool
+}
+
+/// A depth-first walk over `root`.
+pub struct Walker {
+    root: String
+    inner: std::walk::Walk
+    options: WalkOptions
+    /// Whether the last entry yielded was a directory, for `skip_current`.
+    last_dir: bool
+}
+
+impl Walker {
+    /// A walk over `root`, which must be a directory the caller has already
+    /// resolved. The root itself is the first entry, as `WalkDir` yields it.
+    pub fn new(root: &str, options: WalkOptions) -> Walker {
+        let mut builder = std::walk::WalkBuilder::new(root)
+        // The policy below is the only filter: no dot, ignore or git rules.
+        builder.hidden(false)
+        builder.ignore(false)
+        builder.parents(false)
+        builder.git_ignore(false)
+        builder.git_global(false)
+        builder.git_exclude(false)
+        if options.max_depth > 0 {
+            builder.max_depth(options.max_depth)
+        }
+        if options.max_entries > 0 {
+            builder.max_entries(options.max_entries)
+        }
+        if options.max_seconds > 0 {
+            builder.max_time(Duration::from_secs(options.max_seconds))
+        }
+        if let Some(flag) = &options.cancel {
+            builder.cancel(Arc::clone(flag))
+        }
+        let mut inner = builder.build()
+        let audience = options.audience
+        let include_hidden = options.include_hidden
+        let prune_soft_deleted = options.prune_soft_deleted
+        inner.filter_entry(
+            move fn(entry) {
+                let name = entry.file_name().unwrap_or("")
+                if folderpolicy::excluded(entry.path_str(), entry.is_dir(), audience) {
+                    return false
+                }
+                if prune_soft_deleted && names::is_soft_deleted(name) {
+                    return false
+                }
+                include_hidden || !name.starts_with(".")
+            },
+        )
+        Walker {
+            root: root.to_string(),
+            inner,
+            options,
+            last_dir: false,
+        }
+    }
+    /// The next entry, or `None` once the walk is over. An unreadable directory
+    /// is skipped in silence, as PaferaFileServer's `filter_map(|entry|
+    /// entry.ok())` does: there is no error line in the stream protocol for it,
+    /// so a failure here is a smaller `scanned`.
+    pub fn next(&mut self) -> Option<WalkEntry> {
+        loop {
+            let Some(found) = self.inner.next() else {
+                return None
+            }
+            let Ok(entry) = found else {
+                continue
+            }
+            self.last_dir = entry.is_dir()
+            let path = entry.path_str().to_string()
+            let (flags, size, modified) = describe(&path)
+            return Some(
+                WalkEntry {
+                    relative: relative_of(&self.root, &path),
+                    name: entry.file_name().unwrap_or("").to_string(),
+                    is_dir: entry.is_dir(),
+                    is_file: entry.is_file(),
+                    path,
+                    flags,
+                    size,
+                    modified,
+                },
+            )
+        }
+    }
+    /// How the walk ended; meaningful once [`Walker::next`] has returned
+    /// `None`.
+    pub fn report(&self) -> WalkReport {
+        let report = self.inner.report()
+        // The entry that tripped a bound was visited, though not yielded.
+        let tripped = if report.truncated {
+            1
+        } else {
+            0
+        }
+        WalkReport {
+            scanned: report.yielded + tripped,
+            truncated: report.truncated,
+            cancelled: report.cancelled,
+            deadline_hit: report.deadline_hit,
+            max_entries_hit: report.max_entries_hit,
+        }
+    }
+    /// Whether this walk has stopped early.
+    pub fn truncated(&self) -> bool {
+        self.inner.report().truncated
+    }
+    /// Whether the caller asked for dot names.
+    pub fn include_hidden(&self) -> bool {
+        self.options.include_hidden
+    }
+    /// Does not descend into the directory [`Walker::next`] just returned.
+    ///
+    /// Called for a directory the caller treats as one unit — a trashed
+    /// folder — so its contents are neither listed as rows of their own nor
+    /// counted twice in a total.
+    pub fn skip_current(&mut self) {
+        if self.last_dir {
+            self.inner.skip_current_dir()
+        }
+    }
+}
+
+/// `(flags, size, modified)` for `path`, from the metadata of its target.
+fn describe(path: &str) -> (i64, u64, i64) {
+    let Ok(metadata) = fs::stat(path) else {
+        return (0, 0, 0)
+    }
+    let mut flags = 0
+    if metadata.is_dir() {
+        flags |= IS_DIR
+    }
+    if metadata.is_file() {
+        flags |= IS_FILE
+    }
+    (flags, metadata.len(), fs::mtime_secs(&metadata))
+}
+
+/// `path` with `root` removed, keeping the separator that follows it.
+fn relative_of(root: &str, path: &str) -> String {
+    match path.strip_prefix(root) {
+        Some(rest) => rest.to_string()
+        None => path.to_string()
+    }
+}

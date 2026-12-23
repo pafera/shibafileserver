@@ -1,0 +1,122 @@
+//! What every handler is given besides its request.
+//!
+//! One `Arc<Context>` is built at startup and handed to each connection, so
+//! the settings a handler needs are read once rather than re-parsed per
+//! request.
+//!
+//! It carries the whole `StaticConfig` rather than a field per need: the page
+//! shell alone reads the hostname, the flags, the basepath, whether any
+//! credential exists and where the config directory is.
+//!
+//! The config can change while the process runs: `setup` and `revokesessions`
+//! write the config file and then reload it, so a credential or an epoch bump
+//! takes effect on the next request rather than on the next restart.
+use std::sync::RwLock
+use std::time::SystemTime
+
+use pkg::config::flags
+use pkg::config::load
+use pkg::config::load::StaticConfig
+use pkg::sys::time
+
+pub struct Context {
+    /// The settings snapshot, replaced wholesale by `reload`.
+    settings: RwLock<StaticConfig>
+    /// The command line this process started with, replayed by `reload` so a
+    /// value that only ever existed as an argument is not dropped.
+    pub args: Vec<String>
+    pub version: String
+    pub servicename: String
+    pub started: SystemTime
+}
+
+impl Context {
+    /// The context a started server runs with.
+    pub fn new(config: &StaticConfig, version: &str, servicename: &str) -> Context {
+        Context::with_args(config, version, servicename, Vec::new())
+    }
+    /// The context a started server runs with, keeping its command line.
+    pub fn with_args(
+        config: &StaticConfig,
+        version: &str,
+        servicename: &str,
+        args: Vec<String>,
+    ) -> Context {
+        Context {
+            settings: RwLock::new(config.clone()),
+            args,
+            version: version.to_string(),
+            servicename: servicename.to_string(),
+            started: time::now(),
+        }
+    }
+    /// A context with nothing configured, for the tests that only dispatch a
+    /// route and never read a setting.
+    pub fn bare(basepath: &str, version: &str, servicename: &str, serverroot: &str) -> Context {
+        let mut config = StaticConfig::bare(serverroot)
+        config.basepath = basepath.to_string()
+        Context::new(&config, version, servicename)
+    }
+    /// The settings snapshot, as a value.
+    ///
+    /// A clone rather than a guard: a handler that holds a guard across a
+    /// blocking call would stop the reload that a settings save needs, and the
+    /// snapshot is a handful of strings and a small document.
+    pub fn config(&self) -> StaticConfig {
+        let guard = self.settings.read()
+        guard.clone()
+    }
+    /// Re-reads the config file and the same command line, which is what
+    /// `setup`, `saveconfig` and `revokesessions` do after writing it.
+    pub fn reload(&self) -> Option<String> {
+        let outcome = load::load(&self.args)
+        let failure = outcome.failure.clone()
+        let mut guard = self.settings.write()
+        *guard = outcome.config
+        failure
+    }
+    /// The prefix the server is mounted under, `""` at the root.
+    pub fn basepath(&self) -> String {
+        let config = self.config()
+        config.basepath.clone()
+    }
+    /// The directory being served.
+    pub fn serverroot(&self) -> String {
+        let config = self.config()
+        config.serverroot.clone()
+    }
+    /// The port this server listens on, which is also part of the cookie name.
+    pub fn port(&self) -> u16 {
+        let config = self.config()
+        config.port
+    }
+    /// Whether a read needs a credential: a secured server, or
+    /// `enableprivatefiles`.
+    pub fn reads_require_auth(&self) -> bool {
+        let config = self.config()
+        if config.is_secured() {
+            return true
+        }
+        (config.flags & flags::ENABLE_PRIVATE_FILES) != 0
+    }
+    /// How long the process has been up, in whole seconds.
+    pub fn uptime_secs(&self) -> i64 {
+        time::now_unix() - i64::saturating_from(self.started.duration_since_epoch().as_secs())
+    }
+}
+
+/// Strips `base` from the front of `path`, or `None` when `path` is not under
+/// it. `base` is `""` at the root, where every path is under it.
+pub fn strip_basepath(base: &str, path: &str) -> Option<String> {
+    if base.is_empty() {
+        return Some(path.to_string())
+    }
+    let rest = path.strip_prefix(base)?
+    if rest.is_empty() {
+        return Some("/")
+    }
+    if rest.starts_with('/') {
+        return Some(rest.to_string())
+    }
+    None
+}

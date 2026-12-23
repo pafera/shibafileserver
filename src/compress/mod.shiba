@@ -1,0 +1,51 @@
+//! DEFLATE, zlib and gzip, from the `flate` package.
+pub use flate::Deflater
+pub use flate::Inflater
+pub use flate::Status
+
+pub use pkg::compress::archive
+pub use pkg::compress::zipwrite
+
+/// The compression level every caller starts from.
+pub const DEFAULT_LEVEL: u8 = 6
+
+/// Raw DEFLATE of `input`.
+pub fn deflate(input: &[u8], level: u8) -> Vec<u8> {
+    flate::deflate::deflate(input, level)
+}
+
+/// Inflate raw DEFLATE, refusing output past `limit` bytes.
+pub fn inflate(input: &[u8], limit: usize) -> Result<Vec<u8>, flate::FlateError> {
+    flate::inflate::inflate(input, limit)
+}
+
+/// A zlib (RFC 1950) stream of `input`.
+pub fn zlib_compress(input: &[u8], level: u8) -> Vec<u8> {
+    flate::zlib::compress(input, level)
+}
+
+/// Read a zlib stream, refusing output past `limit` bytes.
+pub fn zlib_decompress(input: &[u8], limit: usize) -> Result<Vec<u8>, flate::FlateError> {
+    flate::zlib::decompress(input, limit)
+}
+
+/// A gzip (RFC 1952) member holding `input`, which is what the precompressed
+/// static assets are.
+pub fn gzip_encode(input: &[u8], level: u8) -> Vec<u8> {
+    flate::gzip::compress(input, level)
+}
+
+/// Read a gzip member, refusing output past `limit` bytes.
+pub fn gzip_decode(input: &[u8], limit: usize) -> Result<Vec<u8>, flate::FlateError> {
+    flate::gzip::decompress(input, limit)
+}
+
+/// The CRC-32 of `bytes`, which gzip and zip both carry.
+pub fn crc32(bytes: &[u8]) -> u32 {
+    flate::crc32::crc32(bytes)
+}
+
+/// The Adler-32 of `bytes`, which zlib carries.
+pub fn adler32(bytes: &[u8]) -> u32 {
+    flate::crc32::adler32(bytes)
+}

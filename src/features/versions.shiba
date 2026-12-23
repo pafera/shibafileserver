@@ -1,0 +1,418 @@
+//! Previous versions of one file: `POST /_fileapi/versions` (list, restore)
+//! and `GET /_fileapi/versiondownload`.
+//!
+//! An overwrite already backs up whatever it replaced — `upload`'s
+//! `soft_delete_for_overwrite` records the displaced entry as an `Overwritten`
+//! trash entry — but nothing showed that history: the Recycle Bin lists the
+//! trash by *where it currently sits*, not by *what live file it used to be*.
+//! This answers the second question from the manifest's `original` field,
+//! filtered to `Overwritten` records. An ordinary deletion stays the Recycle
+//! Bin's story, not this one's.
+use std::json
+use std::path::Path
+
+use pkg::auth::scope
+use pkg::config::flags
+use pkg::features::page
+use pkg::features::serve
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::fsops::trash
+use pkg::fsops::undo
+use pkg::fsops::upload
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::sys::fs
+use pkg::util::percent
+
+/// The one answer to every refused version lookup, so an id cannot tell
+/// "not in the manifest" from "not yours" from "gone".
+pub const VERSION_UNAVAILABLE: &str = "That version is not available."
+
+// ---------------------------------------------------------------------------
+// The manifest question
+// ---------------------------------------------------------------------------
+/// Every remembered overwrite-backup of the live file `fullpath`, newest first.
+///
+/// `record.original` is stored root-relative by `trash::record_delete`, and
+/// `fullpath` is spelled the same way here, so the comparison is exact.
+pub fn versions_of(fullpath: &str) -> Vec<(String, trash::TrashRecord)> {
+    let mut found: Vec<(String, trash::TrashRecord)> = Vec::new()
+    for (key, record) in trash::records() {
+        if record.kind != trash::TrashKind::Overwritten {
+            continue
+        }
+        if record.original != fullpath {
+            continue
+        }
+        found.push((key, record))
+    }
+    found.sort_by(fn(a, b) { b.1.seq.cmp(&a.1.seq) })
+    found
+}
+
+/// The trashed path an opaque version id names, if it is a well-formed manifest
+/// key with an `Overwritten` record, inside the caller's scope, and still on
+/// disk.
+///
+/// The manifest is asked before the filesystem, so an invented id is never
+/// `stat`ed.
+fn find_version(serverroot: &str, id: &str, audience: Audience) -> Option<(
+    String,
+    trash::TrashRecord,
+)> {
+    if !trash::key_is_well_formed(id) {
+        return None
+    }
+    let record = trash::lookup_key(id)?
+    if record.kind != trash::TrashKind::Overwritten {
+        return None
+    }
+    let scoperoot = resolve::display_root(serverroot)
+    let trashed = trash::absolute_of(id, &scoperoot)
+    if !resolve::under(&trashed, &scoperoot) {
+        return None
+    }
+    // Refused outright on a scope miss, rather than letting a restore fall
+    // through to a name-derived guess that does not check scope at all.
+    let destination = trash::absolute_of(&record.original, &scoperoot)
+    if !resolve::under(&destination, &scoperoot) {
+        return None
+    }
+    if let Err(_) = fs::lstat(&trashed) {
+        return None
+    }
+    Some((trashed, record))
+}
+
+// ---------------------------------------------------------------------------
+// Request body
+// ---------------------------------------------------------------------------
+/// The request body of `POST /_fileapi/versions`.
+#[derive(Deserialize)]
+struct VersionsRequest {
+    #[json(default, error = "`action` is not a string", check = "action_present")]
+    action: String
+    #[json(default, alias = "dirname", alias = "foldername", alias = "filename", alias = "filepath", error = "`path` is not a string")]
+    path: String
+    #[json(default, error = "`version` is not a string")]
+    version: String
+}
+
+fn action_present(action: &String) -> Result<(), String> {
+    if action.is_empty() {
+        return Err("missing field `action`")
+    }
+    Ok(())
+}
+
+fn parse_request(value: &json::Value) -> Result<VersionsRequest, String> {
+    let Some(object) = value.as_object() else {
+        return Err("invalid type: expected a map")
+    }
+    for (key, _value) in object.iter() {
+        let known = key == "action" || key == "path" || key == "version" || key == "dirname" ||
+            key == "foldername" ||
+            key == "filename" ||
+            key == "filepath" ||
+            key == "csrf_token"
+        if !known {
+            return Err(format("unknown field `{key}`"))
+        }
+    }
+    json::from_value(value).map_err(fn(why) { why.message().to_string() })
+}
+
+// ---------------------------------------------------------------------------
+// `POST /_fileapi/versions`
+// ---------------------------------------------------------------------------
+pub fn versions_api(context: &Context, request: &mut Request) -> Response {
+    let body = request.read_json_default()?
+    let parsed = match parse_request(&body) {
+        Ok(found) => found
+        Err(message) => {
+            return Response::error("invalid-request", &format("Invalid request: {message}"))
+        }
+    }
+    if !page::may_read(context, request) {
+        return Response::error(
+            "permission-denied",
+            "Version history requires login. Please log in first.",
+        )
+    }
+    let siteflags = context.config().flags
+    if flags::is_on(siteflags, flags::DISABLE_DELETE) {
+        // Versions are backups living in the same `.deleted` trash a disabled
+        // recycle bin turns off; there is nothing to show or restore without it.
+        return Response::error(
+            "feature-disabled",
+            "Version history is disabled by server configuration.",
+        )
+    }
+    let serverroot = page::served_root(context, request)
+    if parsed.action == "list" {
+        return list_versions(context, request, &serverroot, &parsed.path)
+    }
+    if parsed.action == "restore" {
+        return restore_version(context, request, &serverroot, &parsed.version)
+    }
+    Response::error(
+        "invalid-request",
+        &format("Unknown versions action \"{}\" — expected list or restore", parsed.action),
+    )
+}
+
+/// `list`: every remembered overwrite-backup of `rawpath`, newest first.
+fn list_versions(
+    context: &Context,
+    request: &Request,
+    serverroot: &str,
+    rawpath: &str,
+) -> Response {
+    if rawpath.is_empty() {
+        return Response::error("invalid-request", "No path was specified.")
+    }
+    let Ok(decoded) = percent::decode(rawpath) else {
+        return Response::error("invalid-request", "Invalid path encoding for path")
+    }
+    let audience = request.principal.audience()
+    let Some(fullpath) = resolve::strict(serverroot, &decoded, audience) else {
+        return Response::error("not-found", "File was not found")
+    }
+    let shown = resolve::display_path(serverroot, &fullpath)
+    let scoperoot = resolve::display_root(serverroot)
+    let mut items: Vec<json::Value> = Vec::new()
+    for (id, record) in versions_of(&shown) {
+        let absolute = trash::absolute_of(&id, &scoperoot)
+        // Re-verify: the manifest is a claim, the filesystem is the fact. An
+        // entry purged, restored or moved since it was recorded must not be
+        // offered.
+        if !resolve::under(&absolute, &scoperoot) {
+            continue
+        }
+        if let Err(_) = fs::lstat(&absolute) {
+            continue
+        }
+        // A directory's recorded size is 0 by construction: computing a
+        // subtree total on the delete path would turn a rename into a walk.
+        items.push(
+            json!({
+                "id": id,
+                "size": record.size,
+                "modified": record.modified,
+                "replaced": record.deleted,
+                "by": record.actor,
+            }),
+        )
+    }
+    let answer = json!({"path": &shown, "versions": items})
+    Response::json(200, &answer)
+}
+
+/// `restore`: the chosen version becomes the live file.
+///
+/// What currently occupies that spot (if anything) is trashed as a new version
+/// rather than destroyed — the same rule every overwrite in this server
+/// follows — and the whole thing is undoable through the same `undelete` arm a
+/// Recycle Bin restore is.
+fn restore_version(
+    context: &Context,
+    request: &Request,
+    serverroot: &str,
+    versionid: &str,
+) -> Response {
+    if versionid.is_empty() {
+        return Response::error("invalid-request", "No version was specified.")
+    }
+    let audience = request.principal.audience()
+    let Some((trashed, record)) = find_version(serverroot, versionid, audience) else {
+        return Response::error("not-found", VERSION_UNAVAILABLE)
+    }
+    let scoperoot = resolve::display_root(serverroot)
+    let target = trash::absolute_of(&record.original, &scoperoot)
+    let shown = resolve::display_path(serverroot, &target)
+    let siteflags = context.config().flags
+    // `new_for_write` asks the policy about the parent when the leaf does not
+    // exist, because a policy is declared by a directory.
+    resolve::new_for_write(serverroot, &shown, audience)?
+    let occupied = fs::lstat(&target).is_ok()
+    if occupied {
+        // The check above covers only the target's OWN policy chain, and what
+        // follows RELOCATES the occupant into the trash. The invariant for a
+        // relocation is `authorize_mutation`: reserved ancestors, the whole
+        // policy chain, and the entire subtree.
+        resolve::authorize_mutation(serverroot, &target, audience)?
+        if let Err(why) = upload::soft_delete_for_overwrite(&target, serverroot) {
+            return Response::error(
+                "io-failed",
+                &format("Could not restore this version: {}", why.message()),
+            )
+        }
+    }
+    if let Err(why) = fs::rename(&trashed, &target) {
+        return Response::error(
+            "io-failed",
+            &format("Could not restore this version: {}", why.message()),
+        )
+    }
+    trash::forget(&trashed, serverroot)
+    undo::record("undelete", &target, "")
+    let mut changed: Vec<String> = Vec::new()
+    changed.push(target.clone())
+    scope::audit(&request.principal, "restored a version of", &changed)
+    let answer = json!({"restored": true, "path": &shown})
+    Response::json(200, &answer)
+}
+
+// ---------------------------------------------------------------------------
+// `GET /_fileapi/versiondownload`
+// ---------------------------------------------------------------------------
+/// The bytes of one version, without restoring it. Same scope and kind checks
+/// as `restore`, minus the mutation.
+pub fn version_download(context: &Context, request: &mut Request) -> Response {
+    if !page::may_read(context, request) {
+        return Response::error("permission-denied", VERSION_UNAVAILABLE)
+    }
+    let siteflags = context.config().flags
+    if flags::is_on(siteflags, flags::DISABLE_DELETE) {
+        return Response::error("not-found", VERSION_UNAVAILABLE)
+    }
+    let id = request.query_param("id").unwrap_or_default()
+    let id = percent::decode(&id).unwrap_or_default()
+    if id.is_empty() {
+        return Response::error("not-found", VERSION_UNAVAILABLE)
+    }
+    let serverroot = page::served_root(context, request)
+    let audience = request.principal.audience()
+    let Some((trashed, record)) = find_version(&serverroot, &id, audience) else {
+        return Response::error("not-found", VERSION_UNAVAILABLE)
+    }
+    // Only a plain file has bytes to stream; a trashed folder-overwrite has
+    // none, and a vanished entry is equally a 404.
+    let Ok(meta) = fs::lstat(&trashed) else {
+        return Response::error("not-found", VERSION_UNAVAILABLE)
+    }
+    if meta.is_dir() {
+        return Response::error("not-found", VERSION_UNAVAILABLE)
+    }
+    // The suggested name is the ORIGINAL name, not the on-disk `.deleted` one —
+    // the point of downloading a version is a file that opens like the one it
+    // is a version of.
+    let suggested = match Path::new(&record.original).file_name() {
+        Some(found) => found.to_string()
+        None => "download"
+    }
+    let shown = resolve::display_path(&serverroot, &record.original)
+    let mut response = serve::serve_file_trusted(context, request, &trashed, &shown)
+    if response.status == 200 {
+        response.set_header(
+            "Content-Disposition",
+            &serve::disposition_value("attachment", &suggested),
+        )
+    }
+    response
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+fn scratch(tag: &str) -> String {
+    let base = format("{}", std::fs::TempDir::with_prefix(&format("sfs-{tag}-")).unwrap().keep())
+    resolve::display_root(&base)
+}
+
+#[test]
+fn versions_of_answers_only_overwrite_backups_of_that_file() {
+    trash::reset_for_test()
+    let root = scratch("versions-of")
+    let live = format("{root}/a.txt")
+    let version = format("{root}/a.txt (2).deleted")
+    let other = format("{root}/b.txt")
+    assert(fs::write_file(&version, b"old", 420).is_ok(), "a version")
+    assert(fs::write_file(&live, b"new", 420).is_ok(), "the live file")
+    trash::record_delete(&version, &live, 1700, 3, "shared", &root, trash::TrashKind::Overwritten)
+    // An ordinary deletion of a sibling must not show up under `a.txt`.
+    trash::record_delete(&other, &other, 1701, 0, "shared", &root, trash::TrashKind::Deletion)
+    let shown = resolve::display_path(&root, &live)
+    let found = versions_of(&shown)
+    assert(found.len() == 1, "exactly the one overwrite backup")
+    assert(found[0].1.modified == 1700, "the recorded mtime")
+}
+
+#[test]
+fn find_version_refuses_an_id_that_is_not_a_manifest_key() {
+    trash::reset_for_test()
+    let root = scratch("versions-refuse")
+    let audience = Audience::Served
+    assert(find_version(&root, "/../../etc/passwd", audience).is_none(), "traversal is not a key")
+    assert(find_version(&root, "", audience).is_none(), "empty is not a key")
+    assert(find_version(&root, "/a.txt", audience).is_none(), "an unrecorded path has no version")
+}
+
+#[test]
+fn find_version_refuses_an_ordinary_deletion() {
+    trash::reset_for_test()
+    let root = scratch("versions-kind")
+    let live = format("{root}/a.txt")
+    let trashed = format("{root}/a.txt.deleted")
+    assert(fs::write_file(&trashed, b"x", 420).is_ok(), "a trash file")
+    assert(fs::write_file(&live, b"y", 420).is_ok(), "the live file")
+    trash::record_delete(&trashed, &live, 1700, 1, "shared", &root, trash::TrashKind::Deletion)
+    let Some(key) = trash::manifest_key(&trashed, &root) else {
+        assert(false, "the trash file is under the root")
+        return
+    }
+    assert(
+        find_version(&root, &key, Audience::Served).is_none(),
+        "a delete is the recycle bin's story, not a version",
+    )
+}
+
+#[test]
+fn a_request_body_that_is_not_a_map_is_refused() {
+    assert(parse_request(&json::Value::int(1)).is_err(), "a scalar body is not a request")
+    assert(parse_request(&json!({})).is_err(), "`action` is required")
+}
+
+#[test]
+fn an_unknown_body_field_is_refused() {
+    let object = json!({"action": "list", "nonsense": "x"})
+    assert(parse_request(&object).is_err(), "deny_unknown_fields")
+}
+
+#[test]
+fn each_versions_key_is_read_or_refused() {
+    let cases: [(&str, &str); 22] = [
+        ("{}", "missing field `action`"),
+        ("{\"action\":5}", "`action` is not a string"),
+        ("{\"action\":null}", "`action` is not a string"),
+        ("{\"action\":\"\"}", "missing field `action`"),
+        ("{\"action\":\"list\",\"path\":\"/a\",\"version\":\"v\"}", "list|/a|v"),
+        ("{\"action\":\"list\",\"dirname\":\"/d\"}", "list|/d|"),
+        ("{\"action\":\"a\",\"dirname\":\"/d\",\"path\":\"/p\"}", "a|/p|"),
+        ("{\"action\":\"a\",\"filepath\":\"/f\",\"dirname\":\"/d\"}", "a|/d|"),
+        ("{\"action\":\"a\",\"dirname\":5,\"path\":\"/p\"}", "a|/p|"),
+        ("{\"action\":\"a\",\"path\":\"/p\",\"dirname\":5}", "a|/p|"),
+        ("{\"action\":\"a\",\"path\":1,\"version\":2}", "`path` is not a string"),
+        ("{\"action\":\"a\",\"path\":null}", "`path` is not a string"),
+        ("{\"action\":\"a\",\"filename\":3}", "`path` is not a string"),
+        ("{\"action\":\"a\",\"version\":2}", "`version` is not a string"),
+        ("{\"action\":\"a\",\"version\":null}", "`version` is not a string"),
+        ("{\"path\":5}", "missing field `action`"),
+        ("{\"action\":5,\"path\":5}", "`action` is not a string"),
+        ("{\"action\":\"a\",\"other\":1}", "unknown field `other`"),
+        ("{\"action\":\"a\",\"csrf_token\":\"t\"}", "a||"),
+        ("[1]", "invalid type: expected a map"),
+        ("null", "invalid type: expected a map"),
+        ("\"s\"", "invalid type: expected a map"),
+    ]
+    for case in &cases {
+        let body = json::from_str::<json::Value>(case.0).unwrap()
+        let got = match parse_request(&body) {
+            Ok(found) => format("{}|{}|{}", found.action, found.path, found.version)
+            Err(why) => why
+        }
+        assert_eq(got.as_str(), case.1)
+    }
+}

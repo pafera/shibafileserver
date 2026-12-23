@@ -1,0 +1,609 @@
+//! Which addresses the server is willing to fetch from.
+//!
+//! The classification is a table rather than a call to `is_private` because the
+//! two questions differ: a download must not reach a link-local address, a
+//! cloud metadata endpoint, a documentation range or a NAT64 wrapper around any
+//! of them, and `urldownloadallowprivate` may lift only the private half — a
+//! multicast or unspecified address is never fetched from, whatever the flag
+//! says.
+//!
+//! The check runs on every hop: a name that resolves to a public address and
+//! then answers `302 http://169.254.169.254/` is the attack this exists for, so
+//! a redirect is re-vetted and re-resolved rather than followed by the client.
+use std::net::IpAddr
+use std::net::Ipv4Addr
+use std::net::Ipv6Addr
+use std::net::SocketAddr
+
+use pkg::httpcore::client
+use pkg::httpcore::client::Incoming
+use pkg::httpcore::client::Target
+
+/// A private address, which `urldownloadallowprivate` can lift.
+pub const PRIVATE: i64 = 1
+
+/// An address no fetch may ever reach.
+pub const NEVER: i64 = 2
+
+/// How an address is classified, and the word the refusal uses.
+pub struct Class {
+    pub kind: i64
+    pub why: &'static str
+}
+
+fn private(why: &'static str) -> Class {
+    Class {
+        kind: PRIVATE,
+        why,
+    }
+}
+
+fn never(why: &'static str) -> Class {
+    Class {
+        kind: NEVER,
+        why,
+    }
+}
+
+/// Why a fetch did not start.
+///
+/// `code` is the slug the answer carries: a rule that refused the request is
+/// the caller's mistake (`invalid-request`), while the network failing is ours
+/// to report (`io-failed`). PaferaFileServer makes the same split, and a client
+/// that retries only `io-failed` depends on it.
+pub struct Refusal {
+    pub code: &'static str
+    pub message: String
+}
+
+impl Refusal {
+    /// A rule refused it: scheme, host, address, redirect cap.
+    ///
+    /// The prefix is PaferaFileServer's, which the error body carries verbatim.
+    pub fn refused(message: String) -> Refusal {
+        Refusal {
+            code: "invalid-request",
+            message: format("Invalid request: {message}"),
+        }
+    }
+    /// The network did: DNS, connect, timeout, HTTP status.
+    pub fn failed(message: String) -> Refusal {
+        Refusal {
+            code: "io-failed",
+            message,
+        }
+    }
+    /// A feature this build does not have, which answers 422 rather than 400.
+    pub fn unsupported(message: String) -> Refusal {
+        Refusal {
+            code: "unsupported",
+            message,
+        }
+    }
+}
+
+/// The class of `ip`, or `None` for an ordinary public address.
+pub fn classify(ip: &IpAddr) -> Option<Class> {
+    match ip {
+        IpAddr::V4(four) => v4_class(four)
+        IpAddr::V6(six) => v6_class(six)
+    }
+}
+
+fn v4_class(ip: &Ipv4Addr) -> Option<Class> {
+    let octets = ip.octets()
+    let a = octets[0] as i64
+    let b = octets[1] as i64
+    let c = octets[2] as i64
+    let d = octets[3] as i64
+    if a == 0 {
+        return Some(never("unspecified"))
+    }
+    if a == 127 {
+        return Some(private("loopback"))
+    }
+    if a == 10 {
+        return Some(private("private"))
+    }
+    if a == 172 && b >= 16 && b <= 31 {
+        return Some(private("private"))
+    }
+    if a == 192 && b == 168 {
+        return Some(private("private"))
+    }
+    if a == 169 && b == 254 {
+        if c == 169 && d == 254 {
+            return Some(private("cloud metadata"))
+        }
+        return Some(private("link-local"))
+    }
+    if a == 100 && b >= 64 && b <= 127 {
+        return Some(private("carrier-grade NAT"))
+    }
+    if a == 192 && b == 0 && c == 0 {
+        return Some(private("private"))
+    }
+    if a == 192 && b == 0 && c == 2 {
+        return Some(never("documentation"))
+    }
+    if a == 198 && b == 51 && c == 100 {
+        return Some(never("documentation"))
+    }
+    if a == 203 && b == 0 && c == 113 {
+        return Some(never("documentation"))
+    }
+    if a == 198 && (b == 18 || b == 19) {
+        return Some(private("benchmarking"))
+    }
+    if a == 192 && b == 88 && c == 99 {
+        return Some(never("reserved"))
+    }
+    if a >= 224 && a <= 239 {
+        return Some(never("multicast"))
+    }
+    if a >= 240 {
+        return Some(never("reserved / broadcast"))
+    }
+    None
+}
+
+fn v6_class(ip: &Ipv6Addr) -> Option<Class> {
+    let segments = ip.segments()
+    let first = segments[0] as i64
+    let second = segments[1] as i64
+    let mut zero = true
+    for segment in segments {
+        if segment != 0 {
+            zero = false
+        }
+    }
+    if zero {
+        return Some(never("unspecified"))
+    }
+    let mut loopback = true
+    if segments[0] != 0 || segments[1] != 0 || segments[2] != 0 || segments[3] != 0 {
+        loopback = false
+    }
+    if segments[4] != 0 || segments[5] != 0 || segments[6] != 0 {
+        loopback = false
+    }
+    if loopback && segments[7] == 1 {
+        return Some(private("loopback"))
+    }
+    if let Some(four) = ip.to_ipv4_mapped() {
+        return v4_class(&four)
+    }
+    // `::a.b.c.d`, the IPv4-compatible form, which no modern host uses and
+    // which is how `::127.0.0.1` sneaks past a v4-only table.
+    if let Some(_four) = ip.to_ipv4_compatible() {
+        return Some(never("IPv4-compatible"))
+    }
+    // NAT64's well-known prefix wraps a v4 address; the local-use prefix is a
+    // private network of its own.
+    if first == 0x64 && second == 0xFF9B {
+        if segments[2] == 1 {
+            return Some(private("NAT64 local-use"))
+        }
+        if segments[2] == 0 && segments[3] == 0 && segments[4] == 0 && segments[5] == 0 {
+            let four = Ipv4Addr::new(
+                (segments[6] >> 8) as u8,
+                (segments[6] & 255) as u8,
+                (segments[7] >> 8) as u8,
+                (segments[7] & 255) as u8,
+            )
+            return v4_class(&four)
+        }
+    }
+    if first == 0x100 && second == 0 && segments[2] == 0 && segments[3] == 0 {
+        return Some(never("discard"))
+    }
+    if first == 0x2001 && second == 0x0DB8 {
+        return Some(never("documentation"))
+    }
+    // 6to4 wraps a v4 address in the first two segments after the prefix.
+    if first == 0x2002 {
+        let four = Ipv4Addr::new(
+            (segments[1] >> 8) as u8,
+            (segments[1] & 255) as u8,
+            (segments[2] >> 8) as u8,
+            (segments[2] & 255) as u8,
+        )
+        return v4_class(&four)
+    }
+    if first == 0x2001 && second < 0x200 {
+        return Some(private("Teredo"))
+    }
+    if (first & 0xFE00) == 0xFC00 {
+        return Some(private("unique local"))
+    }
+    if (first & 0xFFC0) == 0xFE80 {
+        return Some(private("link-local"))
+    }
+    if (first & 0xFFC0) == 0xFEC0 {
+        return Some(private("site-local"))
+    }
+    if (first & 0xFF00) == 0xFF00 {
+        return Some(never("multicast"))
+    }
+    None
+}
+
+/// The production address check: `Err(reason)` when `ip` may not be fetched.
+///
+/// `allow_private` lifts [`PRIVATE`], never [`NEVER`].
+pub fn check_ip(ip: &IpAddr, allow_private: bool) -> Result<(), String> {
+    let Some(class) = classify(ip) else {
+        return Ok(())
+    }
+    if class.kind == PRIVATE && allow_private {
+        return Ok(())
+    }
+    let mut why = class.why.to_string()
+    if let IpAddr::V6(_) = ip {
+        // PaferaFileServer names the v6 loopback address in its reason, which
+        // is how `::1` reads differently from `::ffff:127.0.0.1`.
+        if class.why == "loopback" {
+            why = format("loopback ({ip})")
+        }
+    }
+    Err(format("{ip} is a {why} address, which this server will not fetch from"))
+}
+
+/// Whether `host` is allowed by `allow`.
+///
+/// Empty allows every host; `example.com` matches exactly, `.example.com` also
+/// its subdomains. The comparison is case-insensitive and a trailing dot (the
+/// root's own spelling) is dropped from both sides.
+pub fn host_allowed(host: &str, allow: &[String]) -> bool {
+    if allow.len() == 0 {
+        return true
+    }
+    let bare = host.trim_end_matches('.').to_lowercase()
+    for entry in allow {
+        let trimmed = entry.trim().trim_end_matches('.').to_lowercase()
+        match trimmed.strip_prefix('.') {
+            Some(suffix) => {
+                if bare == suffix || bare.ends_with(&format(".{suffix}")) {
+                    return true
+                }
+            }
+            None => {
+                if bare == trimmed {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// What one fetch may do.
+pub struct Policy {
+    /// Lift the private-address refusal (`urldownloadallowprivate`).
+    pub allow_private: bool
+    /// The egress host allowlist (`urldownloadallowhosts`); empty means any.
+    pub allow_hosts: Vec<String>
+    /// Redirect hops followed before giving up.
+    pub max_redirects: usize
+}
+
+/// Parses and vets one hop's URL: scheme, credentials, host allowlist.
+pub fn vet_url(raw: &str, policy: &Policy) -> Result<Target, Refusal> {
+    let target = client::parse_url(raw).map_err(fn(why) { Refusal::refused(why) })?
+    if target.scheme != "http" && target.scheme != "https" {
+        return Err(
+            Refusal::refused(
+                format("only http and https URLs can be downloaded, not {}:", target.scheme),
+            ),
+        )
+    }
+    if target.host.is_empty() {
+        return Err(Refusal::refused("the URL names no host"))
+    }
+    if !host_allowed(&target.host, &policy.allow_hosts) {
+        return Err(
+            Refusal::refused(format("{} is not in this server's download allowlist", target.host)),
+        )
+    }
+    Ok(target)
+}
+
+/// Resolves `target`'s host and checks every address.
+///
+/// Every answer is checked, not just the one that will be used: a name that
+/// answers one public and one loopback address is how a rebinding attempt
+/// looks, so a mixed answer refuses the whole host.
+pub fn resolve_checked(target: &Target, policy: &Policy) -> Result<SocketAddr, Refusal> {
+    let Ok(addrs) = client::resolve(&target.host, target.port) else {
+        return Err(Refusal::failed(format("could not resolve {}", target.host)))
+    }
+    if addrs.len() == 0 {
+        return Err(Refusal::failed("the host resolved to no address"))
+    }
+    for addr in &addrs {
+        if let Err(why) = check_ip(&addr.ip_addr(), policy.allow_private) {
+            return Err(Refusal::refused(why))
+        }
+    }
+    Ok(addrs[0].clone())
+}
+
+/// Opens `raw` under `policy`: a `2xx` response whose body is still unread,
+/// and the final target after redirects.
+///
+/// A redirect is followed by re-vetting and re-resolving the next hop, and the
+/// hop itself is a plain GET — which is what PaferaFileServer does when it
+/// re-issues the request.
+pub fn open(
+    raw: &str,
+    policy: &Policy,
+    extra: &[(String, String)],
+    body: &[u8],
+    max_body: u64,
+) -> Result<(Incoming, Target), Refusal> {
+    let mut target = vet_url(raw, policy)?
+    let mut hop: usize = 0
+    loop {
+        let addr = resolve_checked(&target, policy)?
+        let host = client::host_header(&target)
+        // An `https` URL names no peer to pin, so the chain is checked against
+        // the system trust store and the name is matched.
+        let transport = match target.scheme {
+            "https" => client::Transport::Verified
+            _ => client::Transport::Plain
+        }
+        let mut incoming = client::send_on(
+            &addr,
+            &host,
+            "GET",
+            &target.path,
+            extra,
+            body,
+            max_body,
+            &transport,
+        ).map_err(fn(why) { Refusal::failed(why) })?
+        let status = incoming.head.status
+        if status >= 300 && status < 400 {
+            let Some(found) = incoming.header("Location") else {
+                return Err(Refusal::failed(format("{status} with no Location")))
+            }
+            let location = found.to_string()
+            if hop >= policy.max_redirects {
+                return Err(Refusal::refused(format("more than {} redirects", policy.max_redirects)))
+            }
+            hop += 1
+            let next = join(&target, &location)?
+            target = vet_url(&next, policy)?
+            continue
+        }
+        if status < 200 || status >= 300 {
+            return Err(Refusal::failed(format("the server answered {status}")))
+        }
+        return Ok((incoming, target))
+    }
+}
+
+/// The absolute URL `location` names, resolved against `base`.
+fn join(base: &Target, location: &str) -> Result<String, Refusal> {
+    let text = location.trim()
+    if text.starts_with("http://") || text.starts_with("https://") {
+        return Ok(text.to_string())
+    }
+    if text.starts_with("//") {
+        return Ok(format("{}:{text}", base.scheme))
+    }
+    let host = client::host_header(base)
+    if text.starts_with('/') {
+        return Ok(format("{}://{host}{text}", base.scheme))
+    }
+    let directory = match base.path.rfind('/') {
+        Some(at) => &base.path[..at + 1]
+        None => "/"
+    }
+    Ok(format("{}://{host}{directory}{text}", base.scheme))
+}
+
+#[test]
+fn internal_ipv4_ranges_are_blocked() {
+    let addresses: [&'static str; 18] = [
+        "0.0.0.0",
+        "127.0.0.1",
+        "127.255.1.2",
+        "10.1.2.3",
+        "172.16.0.1",
+        "172.31.255.255",
+        "192.168.1.1",
+        "169.254.1.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "100.100.100.200",
+        "192.0.0.192",
+        "224.0.0.1",
+        "239.255.255.250",
+        "255.255.255.255",
+        "240.0.0.1",
+        "198.18.0.1",
+        "192.0.2.1",
+    ]
+    for text in addresses {
+        let Some(ip) = IpAddr::parse(text) else {
+            panic(text)
+        }
+        assert(check_ip(&ip, false).is_err(), &format("{text} should be blocked"))
+    }
+}
+
+#[test]
+fn public_ipv4_is_allowed() {
+    let addresses: [&'static str; 7] = [
+        "1.1.1.1",
+        "8.8.8.8",
+        "172.15.255.255",
+        "172.32.0.1",
+        "100.63.255.255",
+        "100.128.0.1",
+        "193.0.0.1",
+    ]
+    for text in addresses {
+        let Some(ip) = IpAddr::parse(text) else {
+            panic(text)
+        }
+        assert(check_ip(&ip, false).is_ok(), &format("{text} should be allowed"))
+    }
+}
+
+#[test]
+fn internal_ipv6_ranges_and_v4_wrappers_are_blocked() {
+    let addresses: [&'static str; 19] = [
+        "::",
+        "::1",
+        "fe80::1",
+        "fec0::1",
+        "fc00::1",
+        "fd00:ec2::254",
+        "ff02::1",
+        "::ffff:127.0.0.1",
+        "::ffff:10.0.0.1",
+        "::ffff:169.254.169.254",
+        "::127.0.0.1",
+        "64:ff9b::a9fe:a9fe",
+        "64:ff9b:1::1",
+        "2002:7f00:1::1",
+        "2002:c0a8:101::1",
+        "2001::1",
+        "2001:db8::1",
+        "100::1",
+        "::ffff:224.0.0.1",
+    ]
+    for text in addresses {
+        let Some(ip) = IpAddr::parse(text) else {
+            panic(text)
+        }
+        assert(check_ip(&ip, false).is_err(), &format("{text} should be blocked"))
+    }
+}
+
+#[test]
+fn public_ipv6_and_wrapped_public_v4_are_allowed() {
+    let addresses: [&'static str; 4] = [
+        "2606:4700:4700::1111",
+        "::ffff:8.8.8.8",
+        "64:ff9b::808:808",
+        "2002:808:808::1",
+    ]
+    for text in addresses {
+        let Some(ip) = IpAddr::parse(text) else {
+            panic(text)
+        }
+        assert(check_ip(&ip, false).is_ok(), &format("{text} should be allowed"))
+    }
+}
+
+#[test]
+fn allow_private_lifts_private_but_never_never() {
+    let allowed: [&'static str; 4] = ["127.0.0.1", "10.0.0.1", "fd00::1", "169.254.169.254"]
+    for text in allowed {
+        let Some(ip) = IpAddr::parse(text) else {
+            panic(text)
+        }
+        assert(check_ip(&ip, true).is_ok(), &format("{text} should be allowed"))
+    }
+    let refused: [&'static str; 4] = ["0.0.0.0", "224.0.0.1", "::", "ff02::1"]
+    for text in refused {
+        let Some(ip) = IpAddr::parse(text) else {
+            panic(text)
+        }
+        assert(check_ip(&ip, true).is_err(), &format("{text} should be refused"))
+    }
+}
+
+#[test]
+fn the_allowlist_matches_exact_and_dot_prefixed_suffixes() {
+    let mut allow: Vec<String> = Vec::new()
+    allow.push("example.com")
+    allow.push(".files.org")
+    assert(
+        host_allowed("example.com", &allow),
+        "assertion failed: host_allowed(\\\"example.com\\\", &allow)",
+    )
+    assert(
+        host_allowed("EXAMPLE.com.", &allow),
+        "assertion failed: host_allowed(\\\"EXAMPLE.com.\\\", &allow)",
+    )
+    assert(
+        !host_allowed("www.example.com", &allow),
+        "assertion failed: !host_allowed(\\\"www.example.com\\\", &allow)",
+    )
+    assert(
+        host_allowed("files.org", &allow),
+        "assertion failed: host_allowed(\\\"files.org\\\", &allow)",
+    )
+    assert(
+        host_allowed("cdn.files.org", &allow),
+        "assertion failed: host_allowed(\\\"cdn.files.org\\\", &allow)",
+    )
+    assert(
+        !host_allowed("evilfiles.org", &allow),
+        "assertion failed: !host_allowed(\\\"evilfiles.org\\\", &allow)",
+    )
+    let empty: Vec<String> = Vec::new()
+    assert(
+        host_allowed("anything", &empty),
+        "assertion failed: host_allowed(\\\"anything\\\", &empty)",
+    )
+}
+
+#[test]
+fn only_http_without_credentials_is_accepted() {
+    let policy = Policy {
+        allow_private: false,
+        allow_hosts: Vec::new(),
+        max_redirects: 3,
+    }
+    assert(
+        vet_url("https://example.com/a.zip", &policy).is_ok(),
+        "assertion failed: vet_url(\\\"https://example.com/a.zip\\\", &policy).is_ok()",
+    )
+    let bad: [&'static str; 5] = [
+        "file:///etc/passwd",
+        "ftp://x/y",
+        "http://u:p@example.com/",
+        "http://u@example.com/",
+        "nonsense",
+    ]
+    for text in bad {
+        assert(vet_url(text, &policy).is_err(), &format("{text} should be refused"))
+    }
+    let mut allow = Policy {
+        allow_private: false,
+        allow_hosts: Vec::new(),
+        max_redirects: 3,
+    }
+    allow.allow_hosts.push("example.com")
+    assert(
+        vet_url("https://example.net/", &allow).is_err(),
+        "assertion failed: vet_url(\\\"https://example.net/\\\", &allow).is_err()",
+    )
+}
+
+#[test]
+fn a_relative_redirect_keeps_the_scheme_and_host() {
+    let base = Target {
+        scheme: "http",
+        host: "example.com",
+        port: 80,
+        path: "/a/b/start",
+    }
+    let Ok(text) = join(&base, "next") else {
+        panic("a relative redirect should resolve")
+    }
+    assert_eq(text.as_str(), "http://example.com/a/b/next")
+    let Ok(text) = join(&base, "/root") else {
+        panic("an absolute path should resolve")
+    }
+    assert_eq(text.as_str(), "http://example.com/root")
+    let Ok(text) = join(&base, "//other.org/x") else {
+        panic("a scheme-relative redirect should resolve")
+    }
+    assert_eq(text.as_str(), "http://other.org/x")
+}

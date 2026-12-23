@@ -1,0 +1,36 @@
+//! Base64, RFC 4648 §4 and §5, from `std::encoding`.
+pub use std::encoding::base64::Engine
+
+/// `bytes` with the standard alphabet and `=` padding.
+pub fn encode_standard(bytes: &[u8]) -> String {
+    Engine::Standard.encode(bytes)
+}
+
+/// `bytes` with the URL-safe alphabet and no padding: what a cookie, a token
+/// and a download link use.
+pub fn encode_url_safe(bytes: &[u8]) -> String {
+    Engine::UrlSafeNoPad.encode(bytes)
+}
+
+/// Decode standard base64; padding is optional.
+pub fn decode_standard(text: &str) -> Result<Vec<u8>, std::encoding::DecodeError> {
+    Engine::Standard.decode(text)
+}
+
+/// Decode URL-safe base64; padding is optional.
+pub fn decode_url_safe(text: &str) -> Result<Vec<u8>, std::encoding::DecodeError> {
+    Engine::UrlSafeNoPad.decode(text)
+}
+
+/// Decode either alphabet, which is what a value that may have been through
+/// a URL needs.
+pub fn decode_either(text: &str) -> Result<Vec<u8>, std::encoding::DecodeError> {
+    match Engine::StandardNoPad.decode(text) {
+        Ok(bytes) => {
+            Ok(bytes)
+        }
+        Err(_) => {
+            Engine::UrlSafeNoPad.decode(text)
+        }
+    }
+}

@@ -1,0 +1,5 @@
+[
+  {"json": {"canadmin": true, "canmanage": true, "canread": true, "canshell": false, "canwrite": true}, "status": 200},
+  {"json": {"passwordepoch": 1, "revoked": true}, "status": 200},
+  {"status": 403}
+]

@@ -1,0 +1,239 @@
+//! The "Open with" backend: which applications this machine has, and how to
+//! start one.
+//!
+//! The platform is `env::consts::OS`, and the three implementations live in
+//! sibling modules with the same four entry points.
+//!
+//! Nothing here is reachable from a remote caller: the handler gate refuses
+//! anything but an unscoped SHELL login from loopback, because this module
+//! executes programs on the host with the server's privileges.
+use std::env
+use std::json
+
+use pkg::openers::android
+use pkg::openers::linux
+use pkg::openers::macos
+
+/// One application entry returned to the client.
+#[derive(Clone, Serialize)]
+pub struct AppEntry {
+    /// Display name shown in the menu.
+    pub title: String
+    /// Opaque identifier — interpreted by `launch_app`.
+    pub id: String
+    /// Opaque icon reference, passed back to `resolve_icon` to find the actual
+    /// icon file on disk. `None` when the platform surfaced none.
+    #[json(skip_if_none)]
+    pub icon: Option<String>
+}
+
+/// The entry every list starts with.
+pub fn default_entry() -> AppEntry {
+    AppEntry {
+        title: "Open with default",
+        id: "default",
+        icon: None,
+    }
+}
+
+/// An entry as the wire object. `icon` is omitted rather than null.
+pub fn to_json(entry: &AppEntry) -> json::Value {
+    entry.to_json()
+}
+
+/// Whether this is Android's Termux, where the launcher is `termux-open`.
+fn is_termux() -> bool {
+    match std::env::var("HOME") {
+        Ok(home) => home.contains("termux")
+        Err(_) => false
+    }
+}
+
+/// Applications that can open `file`, then every other installed application,
+/// as two disjoint lists.
+///
+/// The synthetic "Open with default" entry is always first in the matched list:
+/// a file the scan has no answer for must still be openable.
+pub fn discover_matched_and_others(file: &str) -> (Vec<AppEntry>, Vec<AppEntry>) {
+    let mut matched: Vec<AppEntry> = Vec::new()
+    matched.push(default_entry())
+    let found = matched_apps(file)
+    for entry in found {
+        if !has_id(&matched, &entry.id) {
+            matched.push(entry)
+        }
+    }
+    let mut others: Vec<AppEntry> = Vec::new()
+    for entry in all_apps() {
+        if !has_id(&matched, &entry.id) && !has_id(&others, &entry.id) {
+            others.push(entry)
+        }
+    }
+    (matched, others)
+}
+
+/// Whether `entries` already names `id`.
+fn has_id(entries: &[AppEntry], id: &str) -> bool {
+    for entry in entries {
+        if entry.id == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `id` names one of the entries a scan returned, in either list.
+///
+/// `launch_app` is only ever called with an id that passed this, so an
+/// arbitrary path can never reach the launcher.
+pub fn scan_contains_id(id: &str, matched: &[AppEntry], others: &[AppEntry]) -> bool {
+    if id == "default" {
+        return true
+    }
+    if has_id(matched, id) {
+        return true
+    }
+    has_id(others, id)
+}
+
+/// Launches `id` with `files`.
+pub fn launch_app(id: &str, files: &[String]) -> Result<(), String> {
+    if is_termux() {
+        return android::launch_app_impl(id, files)
+    }
+    if env::consts::OS == "macos" {
+        return macos::launch_app_impl(id, files)
+    }
+    linux::launch_app_impl(id, files)
+}
+
+/// Launches the platform's default handler with `files`.
+pub fn launch_default(files: &[String]) -> Result<(), String> {
+    if is_termux() {
+        return android::launch_default(files)
+    }
+    if env::consts::OS == "macos" {
+        return macos::launch_default(files)
+    }
+    linux::launch_default(files)
+}
+
+/// Resolves an opaque icon reference to a file this server can serve.
+pub fn resolve_icon(iconref: &str) -> Option<String> {
+    if is_termux() {
+        return android::resolve_icon_impl(iconref)
+    }
+    if env::consts::OS == "macos" {
+        return macos::resolve_icon_impl(iconref)
+    }
+    linux::resolve_icon_impl(iconref)
+}
+
+/// Apps that claim to handle `file`.
+fn matched_apps(file: &str) -> Vec<AppEntry> {
+    if is_termux() {
+        return android::matched_apps_impl(file)
+    }
+    if env::consts::OS == "macos" {
+        return macos::matched_apps_impl(file)
+    }
+    linux::matched_apps_impl(file)
+}
+
+/// Every installed app.
+fn all_apps() -> Vec<AppEntry> {
+    if is_termux() {
+        return android::all_apps_impl()
+    }
+    if env::consts::OS == "macos" {
+        return macos::all_apps_impl()
+    }
+    linux::all_apps_impl()
+}
+
+/// True when the canonicalized `path` sits under one of the canonicalized
+/// `roots`.
+///
+/// Canonicalizing both sides is what makes this safe: `..` or a symlink in
+/// `path` cannot walk the check past the root it was meant to be confined to.
+pub fn canonical_under_roots(path: &str, roots: &[String]) -> bool {
+    let Ok(target) = std::fs::canonicalize(path) else {
+        return false
+    }
+    for root in roots {
+        if let Ok(found) = std::fs::canonicalize(root.as_str()) {
+            if target.starts_with(found.as_str()) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Spawns `program` with `files` as arguments and returns immediately.
+pub fn spawn_silent(program: &str, files: &[String]) -> Result<(), String> {
+    let mut command = std::process::Command::new(program)
+    for file in files {
+        command.arg(file)
+    }
+    match command.spawn() {
+        Ok(_) => Ok(())
+        Err(why) => {
+            Err(format("Could not start {program}: {why}"))
+        }
+    }
+}
+
+/// A cheap fingerprint of a set of directories: each one's mtime in seconds, or
+/// `-1` when it cannot be read.
+///
+/// Missing and unreadable are themselves changes worth noticing, and the order
+/// follows the input so an added or removed search directory registers too.
+pub fn directory_stamp(dirs: &[String]) -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::new()
+    for dir in dirs {
+        let stamp = match std::fs::metadata(dir.as_str()) {
+            Ok(meta) => pkg::sys::fs::mtime_secs(&meta)
+            Err(_) => -1
+        }
+        out.push(stamp)
+    }
+    out
+}
+
+/// Sorts entries by their lowercased title.
+pub fn sort_by_title(entries: &mut Vec<AppEntry>) {
+    entries.sort_by(fn(left, right) { left.title.to_lowercase().cmp(&right.title.to_lowercase()) })
+}
+
+#[test]
+fn the_default_entry_is_always_offered() {
+    let entry = default_entry()
+    assert(entry.id == "default", "the synthetic entry has a fixed id")
+    assert(entry.icon.is_none(), "and no icon to resolve")
+}
+
+#[test]
+fn an_icon_is_omitted_rather_than_null() {
+    let mut entry = default_entry()
+    let without = json::to_string(&to_json(&entry))
+    assert(!without.contains("icon"), "no icon key when there is none")
+    entry.icon = Some("/Applications/X.app")
+    let with = json::to_string(&to_json(&entry))
+    assert(with.contains("/Applications/X.app"), "and the reference when there is one")
+}
+
+#[test]
+fn an_arbitrary_path_is_not_a_scan_id() {
+    let matched: Vec<AppEntry> = Vec::new()
+    let others: Vec<AppEntry> = Vec::new()
+    assert(!scan_contains_id("/tmp/evil.desktop", &matched, &others), "a path is not an id")
+    assert(scan_contains_id("default", &matched, &others), "but the default always is")
+}
+
+#[test]
+fn a_missing_directory_stamps_as_minus_one() {
+    let stamp = directory_stamp(&["/definitely/not/a/real/directory"])
+    assert(stamp.len() == 1, "one entry per directory")
+    assert(stamp[0] == -1, "and a missing one is a change")
+}

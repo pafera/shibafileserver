@@ -1,0 +1,321 @@
+//! The access log, and the request id that ties a line to a response header.
+//!
+//! The text format is: `%a "%{METHOD} %{TARGET} %{VERSION}" %s %b "%{Referer}"
+//! "%{User-Agent}" %T %{RID}`. `%r` — the raw request line — is deliberately
+//! not used, because `/s/{token}` is an unauthenticated capability and this log
+//! is the file people paste into bug reports.
+use std::io
+use std::sync::Mutex
+use std::sync::OnceLock
+use std::sync::atomic::AtomicBool
+use std::sync::atomic::AtomicI32
+use std::sync::atomic::AtomicU64
+
+use pkg::sys::rand
+use pkg::util::time_fmt
+
+/// The longest client-supplied `X-Request-Id` echoed back.
+pub const MAX_SUPPLIED_REQUEST_ID: usize = 64
+
+/// How much of a redacted token stays visible, so two log lines about the same
+/// link still correlate while neither of them can be used.
+const TOKEN_PREFIX_KEPT: usize = 6
+
+/// The query parameter names that carry a credential and are always blanked.
+const CREDENTIAL_PARAMS: [&str; 1] = ["token"]
+
+static COUNTER: AtomicU64 = AtomicU64::new(0)
+
+static NONCE: OnceLock<String> = OnceLock::new()
+
+static SINK: AtomicI32 = AtomicI32::new(-1)
+
+/// Where operator lines go once `config::logging` has opened the log file. A
+/// named function rather than a fd: rotation reopens the file, and a stored fd
+/// would keep writing into the rotated copy.
+static WRITER: Mutex<Option<fn(&str)>> = Mutex::new(None)
+
+/// Whether the access log is written as JSON lines.
+static JSON_FORMAT: AtomicBool = AtomicBool::new(false)
+
+/// The process nonce that prefixes every generated request id, made on first
+/// use so a restart is visible in the log.
+fn nonce() -> String {
+    let cached = NONCE.get_or_init(fn() { rand::hex_text(3) })
+    cached.clone()
+}
+
+/// A fresh request id: `{nonce}-{counter}`.
+pub fn next_request_id() -> String {
+    let count = COUNTER.fetch_add(1)
+    format("{}-{count:x}", nonce())
+}
+
+/// Reduces a client-supplied `X-Request-Id` to something safe to write into a
+/// log line and reflect in a response header.
+///
+/// A correlation id from an upstream proxy is genuinely useful, and it is also
+/// attacker-controlled text heading straight for a log file: a newline in it
+/// forges a log record and a control character in a response header is a
+/// header-splitting primitive. So anything outside `[A-Za-z0-9._-]` is dropped
+/// and the result is truncated. An id with nothing left in it is replaced.
+pub fn sanitize_request_id(supplied: &str) -> String {
+    let mut out = String::new()
+    for ch in supplied.chars() {
+        if out.len() >= MAX_SUPPLIED_REQUEST_ID {
+            break
+        }
+        let keep = ch.is_ascii_alphanumeric() || ch == '.' || ch == '_' || ch == '-'
+        if keep {
+            out.push(ch)
+        }
+    }
+    if out.is_empty() {
+        return next_request_id()
+    }
+    out
+}
+
+/// Blanks the value of any query parameter that carries a credential.
+///
+/// Two ways in, because the name alone was not enough: the **hint** list
+/// catches `access_token`, `apikey` and friends, and the **named** list catches
+/// the parameters this server defines itself.
+fn redacted_query(query: &str) -> String {
+    const PASSWORD_HINTS: [&str; 1] = ["password"]
+    const TOKEN_HINTS: [&str; 3] = ["token", "secret", "key"]
+    let mut out = String::new()
+    for pair in query.split('&') {
+        if !out.is_empty() {
+            out.push('&')
+        }
+        let key = match pair.find('=') {
+            Some(at) => &pair[..at]
+            None => pair
+        }
+        let name = key.to_lowercase()
+        if contains_hint(&name, &PASSWORD_HINTS) {
+            out.push_str(key)
+            out.push_str("=<redacted>")
+            continue
+        }
+        let token_like = contains_hint(&name, &TOKEN_HINTS) || named_credential(&name)
+        if !token_like {
+            out.push_str(pair)
+            continue
+        }
+        let value = match pair.find('=') {
+            Some(at) => &pair[at + 1..]
+            None => ""
+        }
+        let kept: String = value.chars().take(TOKEN_PREFIX_KEPT).collect()
+        out.push_str(key)
+        out.push('=')
+        if value.chars().count() > TOKEN_PREFIX_KEPT {
+            out.push_str(&kept)
+            out.push('…')
+            out.push_str("redacted")
+        } else {
+            out.push_str("<redacted>")
+        }
+    }
+    out
+}
+
+fn contains_hint(name: &str, hints: &[&str]) -> bool {
+    for hint in hints {
+        if name.contains(*hint) {
+            return true
+        }
+    }
+    false
+}
+
+fn named_credential(name: &str) -> bool {
+    for param in CREDENTIAL_PARAMS {
+        if name == param {
+            return true
+        }
+    }
+    false
+}
+
+/// The request-target as it may be logged: the basepath kept verbatim, the
+/// share token truncated, credential query values blanked.
+pub fn redacted_target(base: &str, path: &str, query: &str) -> String {
+    let mut out = String::new()
+    // The prefix is kept as written; what follows is judged as at the root.
+    let mut rest = path
+    if !base.is_empty() {
+        if path != base {
+            if let Some(after) = path.strip_prefix(base) {
+                out.push_str(base)
+                rest = after
+            }
+        }
+    }
+    match rest.strip_prefix("/s/") {
+        Some(after) => {
+            out.push_str("/s/")
+            let (token, tail) = match after.find('/') {
+                Some(at) => (&after[..at], &after[at..])
+                None => (after, "")
+            }
+            let kept: String = token.chars().take(TOKEN_PREFIX_KEPT).collect()
+            out.push_str(&kept)
+            if token.chars().count() > TOKEN_PREFIX_KEPT {
+                out.push('…')
+                out.push_str("redacted")
+            }
+            out.push_str(tail)
+        }
+        _ => {
+            out.push_str(rest)
+        }
+    }
+    if !query.is_empty() {
+        out.push('?')
+        out.push_str(&redacted_query(query))
+    }
+    out
+}
+
+/// One request, ready to be written as a log line.
+pub struct AccessRecord {
+    pub peer: String
+    pub method: String
+    pub target: String
+    pub version: String
+    pub status: u16
+    pub bytes: usize
+    pub referer: String
+    pub user_agent: String
+    /// Seconds spent on the request.
+    pub secs: f64
+    pub request_id: String
+}
+
+impl AccessRecord {
+    /// The record as one JSON object, the `logformat=json` shape.
+    pub fn json_line(&self) -> String {
+        format(
+            "{{\"t\":\"access\",\"rid\":\"{}\",\"ip\":\"{}\",\"method\":\"{}\",\"target\":\"{}\",\"proto\":\"{}\",\"status\":{},\"bytes\":\"{}\",\"referer\":\"{}\",\"ua\":\"{}\",\"secs\":\"{:.3}\"}}",
+            json_escape(&self.request_id),
+            json_escape(&self.peer),
+            json_escape(&self.method),
+            json_escape(&self.target),
+            json_escape(&self.version),
+            self.status,
+            self.bytes,
+            json_escape(&self.referer),
+            json_escape(&self.user_agent),
+            self.secs,
+        )
+    }
+    /// The line in the text format.
+    pub fn line(&self) -> String {
+        format(
+            "{} \"{} {} {}\" {} {} \"{}\" \"{}\" {:.3} {}",
+            self.peer,
+            self.method,
+            self.target,
+            self.version,
+            self.status,
+            self.bytes,
+            self.referer,
+            self.user_agent,
+            self.secs,
+            self.request_id,
+        )
+    }
+}
+
+/// Points the access log at `fd`, which starts as stderr so a running server
+/// shows its requests.
+pub fn set_sink(fd: i32) {
+    SINK.store(fd)
+}
+
+/// Chooses whether the access log is written as JSON lines.
+pub fn set_json_format(on: bool) {
+    JSON_FORMAT.store(on)
+}
+
+/// Whether the access log is written as JSON lines.
+pub fn json_format() -> bool {
+    JSON_FORMAT.load()
+}
+
+/// Points operator lines at `write`. `config::logging` installs its file
+/// writer here; before that, lines go to stdout.
+pub fn set_writer(write: fn(&str)) {
+    let mut guard = WRITER.lock()
+    *guard = Some(write)
+}
+
+/// One line for the operator: through the writer when there is one, else
+/// straight to stdout.
+pub fn write_line(line: &str) {
+    let writer = {
+        let guard = WRITER.lock()
+        guard.clone()
+    }
+    match writer {
+        Some(write) => write(line)
+        None => println("{line}")
+    }
+}
+
+/// Escapes a string for a JSON log record.
+pub fn json_escape(value: &str) -> String {
+    let mut out = String::new()
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            _ => {
+                if (ch as u32) < 0x20 {
+                    out.push_str(&format("\\u{:04x}", ch as u32))
+                } else {
+                    out.push(ch)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Writes one record to the sink, ignoring a sink that cannot take it: a log
+/// write must never be the reason a response fails.
+pub fn write_record(record: &AccessRecord) {
+    let writer = {
+        let guard = WRITER.lock()
+        guard.clone()
+    }
+    if let Some(write) = writer {
+        let line = if JSON_FORMAT.load() {
+            record.json_line()
+        } else {
+            record.line()
+        }
+        // The writer stamps and terminates the line; a trailing newline
+        // here would leave a blank line between every record.
+        write(&line)
+        return
+    }
+    let fd = SINK.load()
+    if fd < 0 {
+        return
+    }
+    let line = format("{}\n", record.line())
+    io::write(fd, &line)
+}
+
+/// The `Date` header's spelling of now, which the access log also carries when
+/// the log is rotated.
+pub fn stamp() -> String {
+    time_fmt::log_stamp(pkg::sys::time::now())
+}

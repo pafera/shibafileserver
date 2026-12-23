@@ -1,0 +1,289 @@
+//! `backup` and `restore`: every state file in one archive, and back again.
+//!
+//! Everything that makes an install *this* install lives in the config
+//! directory and none of it is derivable from anywhere else: the
+//! session-signing key, the password hashes, the named accounts and tokens,
+//! every live share token, the auto-sync tasks with their rsync credentials,
+//! the undo log, and the TLS keypair whose fingerprint clients have already
+//! pinned. Losing that directory is not "reconfigure the server" — it is a new
+//! server that happens to serve the same files.
+//!
+//! Three decisions, each load-bearing:
+//!
+//! - **The archive holds `STATE_FILES`, not the directory.** That directory is
+//!   very often the operator's CWD or `~/.config`, and a backup that swept
+//!   whatever else was in it would be a surprising thing for a file server to
+//!   write.
+//! - **Restore never overwrites in place.** Each existing file is moved to
+//!   `<name>.pre-restore` first, with a fixed suffix so a second attempt
+//!   overwrites the same safety copy rather than accumulating one per try.
+//! - **Every entry name is checked against `STATE_FILES` before a byte is
+//!   written.** An archive is attacker-controllable input, and an entry named
+//!   `../../.ssh/authorized_keys` extracted into `~/.config` is a write outside
+//!   the tree. No member of `STATE_FILES` contains a separator, so the allowlist
+//!   rejects traversal, absolute paths and subdirectories at once.
+use std::fs
+use std::io
+use std::json
+
+use pkg::api
+use pkg::compress::archive
+use pkg::compress::zipwrite
+use pkg::config::paths
+use pkg::sys::fs as sysfs
+use pkg::sys::time
+use pkg::util::time_fmt
+
+/// The file recording where the last archive went, for `doctor`.
+pub const LAST_BACKUP_MARKER: &str = "shibafileserverbackup.json"
+
+/// The suffix an existing file is moved aside to.
+const PRE_RESTORE: &str = ".pre-restore"
+
+/// State files are secrets; so is the archive, which holds all of them.
+const ARCHIVE_MODE: u32 = 0o600
+
+/// Writes the archive's bytes to a file as they are produced.
+struct FileSink { file: fs::File }
+
+impl zipwrite::ChunkSink for FileSink {
+    fn push(&mut self, bytes: &[u8]) -> bool {
+        self.file.write_all(bytes).is_ok()
+    }
+}
+
+/// The default archive name: dated, in the config directory.
+pub fn default_path() -> String {
+    let stamp = time_fmt::iso_date(std::time::SystemTime::now())
+    paths::state_path(&format("shibafileserver-backup-{stamp}.zip"))
+}
+
+/// `backup [path]`: archive every state file that exists.
+pub fn run_backup(args: &[String]) -> i32 {
+    let destination = archive_argument(args).unwrap_or_else(default_path)
+    println("ShibaFileServer {} — backup", api::VERSION)
+    println(
+        "  Backs up server STATE only (config, shares, tokens, index, …) — NOT the served files. Use rsync/etc for those.",
+    )
+    println("  Config directory: {}", paths::config_dir())
+    let mut sources: Vec<zipwrite::Source> = Vec::new()
+    let mut total: u64 = 0
+    for &name in &paths::STATE_FILES {
+        let disk = paths::state_path(name)
+        let Ok(meta) = fs::metadata(disk.as_str()) else {
+            continue
+        }
+        if meta.is_dir() {
+            continue
+        }
+        println("  + {name} ({} bytes)", meta.len())
+        total += meta.len()
+        sources.push(
+            zipwrite::Source {
+                disk,
+                entry: name.to_string(),
+            },
+        )
+    }
+    if sources.is_empty() {
+        println("  ! nothing to back up — no state file exists in that directory")
+        return 1
+    }
+    let file = match sysfs::create_new(&destination, ARCHIVE_MODE) {
+        Ok(found) => found
+        Err(why) => {
+            println("  ! could not create {destination}: {why}")
+            return 1
+        }
+    }
+    let mut sink = FileSink { file }
+    if !zipwrite::write_archive(&sources, &mut sink) {
+        println("  ! the archive could not be written")
+        return 1
+    }
+    println("  Wrote {destination} ({} files, {total} bytes)", sources.len())
+    record_last_backup(&destination)
+    0
+}
+
+/// Remembers where the archive went, for `doctor`'s staleness check.
+fn record_last_backup(destination: &str) {
+    let object = json!({"path": destination, "time": time::now_unix()})
+    let payload = format("{}\n", json::to_string(&object))
+    let marker = paths::state_path(LAST_BACKUP_MARKER)
+    let _written = sysfs::write_atomic(&marker, payload.as_bytes(), ARCHIVE_MODE)
+}
+
+/// `restore <path>`: put the archived state files back.
+pub fn run_restore(args: &[String]) -> i32 {
+    let Some(source) = archive_argument(args) else {
+        // No sensible default for "which archive", and guessing one would be
+        // guessing at a destructive operation.
+        println("Usage: shibafileserver restore <path>")
+        return 1
+    }
+    println("ShibaFileServer {} — restore", api::VERSION)
+    println("  Archive:          {source}")
+    println("  Config directory: {}", paths::config_dir())
+    let bytes = match sysfs::read_file(&source) {
+        Ok(found) => found
+        Err(why) => {
+            println("  ! could not read {source}: {why}")
+            return 1
+        }
+    }
+    let Some(format) = archive::format_of(&source) else {
+        println("  ! {source} is not an archive this build can read")
+        return 1
+    }
+    let reader = match archive::Reader::open(&format, &bytes) {
+        Ok(found) => found
+        Err(why) => {
+            println("  ! {source}: {}", why.message)
+            return 1
+        }
+    }
+    let mut restored = 0
+    let mut index = 0
+    while index < reader.len() {
+        let entry = reader.entry(index)
+        index += 1
+        if entry.dir {
+            continue
+        }
+        // Fails closed on anything the server does not own: no member of
+        // `STATE_FILES` contains a separator, so this rejects traversal,
+        // absolute paths and subdirectories in one test.
+        if !is_state_file(&entry.name) {
+            println("  - skipping {}: not a state file this server owns", entry.name)
+            continue
+        }
+        let body = match reader.read(index - 1, archive::MAX_ARCHIVE_BYTES as usize) {
+            Ok(found) => found
+            Err(why) => {
+                println("  ! {}: {why}", entry.name)
+                continue
+            }
+        }
+        match swap_in(&entry.name, &body) {
+            Ok(clobbered) => {
+                if clobbered {
+                    println("  ~ existing {} kept as {}{PRE_RESTORE}", entry.name, entry.name)
+                }
+                println("  + {} ({} bytes)", entry.name, body.len())
+                restored += 1
+            }
+            Err(why) => {
+                println("  ! {}: {why}", entry.name)
+            }
+        }
+    }
+    if restored == 0 {
+        println("  ! the archive held no state file this server recognizes")
+        return 1
+    }
+    println("  Restored {restored} file(s). Restart the server to load them.")
+    0
+}
+
+/// Whether `name` is one of the files this server owns.
+fn is_state_file(name: &str) -> bool {
+    for &state_file in &paths::STATE_FILES {
+        if state_file == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Stages `body` at a unique sibling, moves any existing file aside, then
+/// renames the staged file into place.
+///
+/// The order is what makes a failed restore recoverable: a write failure before
+/// the move leaves the old file untouched, and a failed final rename puts the
+/// `.pre-restore` copy back. An earlier version moved first and wrote second,
+/// leaving no config at all — which reads as a first run and exposes the tree
+/// read-only to anonymous callers.
+fn swap_in(name: &str, body: &[u8]) -> Result<bool, String> {
+    let target = paths::state_path(name)
+    let staged = paths::stage_state_file(&target, body).map_err(
+        fn(why) -> String { String::from(why.to_string()) },
+    )?
+    let aside = format("{target}{PRE_RESTORE}")
+    let mut clobbered = false
+    if fs::exists(target.as_str()) {
+        // A leftover `.pre-restore` from an earlier attempt is replaced, not
+        // accumulated: a second restore should overwrite the same safety copy.
+        if fs::exists(aside.as_str()) {
+            let _removed = fs::remove_file(aside.as_str())
+        }
+        match fs::rename(target.as_str(), aside.as_str()) {
+            Ok(_) => clobbered = true
+            Err(why) => {
+                let _removed = fs::remove_file(staged.as_str())
+                return Err(format("could not move the existing file aside: {why}"))
+            }
+        }
+    }
+    match fs::rename(staged.as_str(), target.as_str()) {
+        Ok(_) => Ok(clobbered)
+        Err(why) => {
+            let _removed = fs::remove_file(staged.as_str())
+            if clobbered {
+                let _restored = fs::rename(aside.as_str(), target.as_str())
+            }
+            Err(format("could not install the file: {why}"))
+        }
+    }
+}
+
+/// The first argument after `backup`/`restore` that is not a `key=value` pair
+/// or a bare flag name.
+fn archive_argument(args: &[String]) -> Option<String> {
+    let mut index = 0
+    let mut seen_keyword = false
+    while index < args.len() {
+        let arg = args[index].as_str()
+        index += 1
+        if !seen_keyword {
+            if arg == "backup" || arg == "--backup" || arg == "restore" || arg == "--restore" {
+                seen_keyword = true
+            }
+            continue
+        }
+        if arg.contains('=') {
+            continue
+        }
+        if arg.starts_with('-') {
+            continue
+        }
+        // A bare flag name is not a path either: `backup noopen` means the
+        // default destination, not a file called `noopen`.
+        if pkg::config::flags::bit_of(arg).is_some() {
+            continue
+        }
+        return Some(arg.to_string())
+    }
+    None
+}
+
+#[test]
+fn only_a_state_file_name_is_restored() {
+    assert(is_state_file("shibafileserver.cfg"), "the config is one")
+    assert(is_state_file("shibafileserverpeerpins.cfg"), "and the pin store")
+    assert(!is_state_file("../../.ssh/authorized_keys"), "traversal is not")
+    assert(!is_state_file("/etc/passwd"), "an absolute path is not")
+    assert(!is_state_file("sub/shibafileserver.cfg"), "a subdirectory is not")
+    assert(!is_state_file(""), "and neither is an empty name")
+}
+
+#[test]
+fn the_archive_argument_is_the_first_plain_word() {
+    let args: Vec<String> = vec!["backup", "port=1"]
+    assert(archive_argument(&args).is_none(), "a key=value pair is not a path")
+    let args: Vec<String> = vec!["restore", "noopen", "/tmp/a.zip"]
+    let Some(found) = archive_argument(&args) else {
+        panic("a plain word after the keyword is the path")
+    }
+    assert(found == "/tmp/a.zip", "the plain word is the path")
+}

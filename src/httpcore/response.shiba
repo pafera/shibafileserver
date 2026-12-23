@@ -1,0 +1,449 @@
+//! Responses, and the writer that puts them on the wire.
+//!
+//! A response is a status, a header map and a body that is either empty, a
+//! known set of bytes, or a stream of unknown length. The stream case is what
+//! forces chunked encoding, so the writer chooses the framing from the body
+//! rather than the handler choosing it.
+use std::json
+use std::ops::{Coded, FromResidual}
+use std::sync::Arc
+use std::sync::Receiver
+use std::sync::atomic::AtomicBool
+
+use pkg::httpcore::conn::Conn
+use pkg::httpcore::headers::{Headers, is_legal_value}
+use pkg::util::error::SfsError
+use pkg::util::time_fmt
+
+/// The largest buffered body written in one piece with its head.
+const JOINED_BODY_MAX: usize = 16384
+
+/// A body of unknown length, produced a chunk at a time.
+///
+/// `next_chunk` returns false once there is nothing left to send, which is the
+/// signal to write the terminating chunk. An error mid-stream cannot change
+/// the status line, so the writer aborts the chunked framing and drops the
+/// connection instead of pretending the body was complete.
+pub trait BodyStream {
+    fn next_chunk(&mut self, out: &mut Vec<u8>) -> Result<bool, SfsError>
+}
+
+pub enum ResponseBody {
+    Empty
+    Bytes(Vec<u8>)
+    /// A body of unknown length, framed with chunked transfer encoding.
+    Stream(Box<dyn BodyStream + Send>)
+    /// A body whose length is known up front, so `Content-Length` can be
+    /// announced and the bytes written unframed. A file body needs this: a
+    /// download manager's progress bar reads the length.
+    SizedStream(Box<dyn BodyStream + Send>, u64)
+}
+
+pub struct Response {
+    pub status: u16
+    pub headers: Headers
+    pub body: ResponseBody
+}
+
+impl Response {
+    /// An empty response with status `status`.
+    pub fn new(status: u16) -> Response {
+        Response {
+            status,
+            headers: Headers::new(),
+            body: ResponseBody::Empty,
+        }
+    }
+    /// `status` carrying `bytes`.
+    pub fn bytes(status: u16, bytes: Vec<u8>) -> Response {
+        Response {
+            status,
+            headers: Headers::new(),
+            body: ResponseBody::Bytes(bytes),
+        }
+    }
+    /// `status` carrying `text` as UTF-8.
+    pub fn text(status: u16, text: &str) -> Response {
+        Response::bytes(status, text.as_bytes().to_vec())
+    }
+    /// `status` carrying `text` as HTML.
+    pub fn html(status: u16, text: &str) -> Response {
+        let mut response = Response::text(status, text)
+        response.headers.set("Content-Type", "text/html; charset=utf-8")
+        response
+    }
+    /// `status` carrying `value` as compact JSON.
+    pub fn json(status: u16, value: &json::Value) -> Response {
+        let mut response = Response::bytes(status, json::to_string(value).as_bytes().to_vec())
+        response.headers.set("Content-Type", "application/json")
+        response
+    }
+    /// 200 carrying `{}`, which is the answer of every route that only has to
+    /// say it worked.
+    pub fn ok_empty() -> Response {
+        let mut response = Response::bytes(200, b"{}".to_vec())
+        response.set_header("Content-Type", "application/json")
+        response
+    }
+    /// A refusal: the status for `code`, and the one body shape of every
+    /// buffered error.
+    pub fn error(code: &'static str, message: &str) -> Response {
+        Response::error_with_status(pkg::util::error::status_for(code), code, message)
+    }
+    /// A refusal whose status is not the one the code alone implies, which is
+    /// what a 431 or a 400 raised by the parser itself needs.
+    pub fn error_with_status(status: u16, code: &'static str, message: &str) -> Response {
+        let mut body = "{\"code\":".to_string()
+        body.push_str(&json::to_string(&code.to_json()))
+        body.push_str(",\"errors\":[")
+        body.push_str(&json::to_string(&message.to_json()))
+        body.push_str("]}")
+        let mut response = Response::bytes(status, body.as_bytes().to_vec())
+        response.headers.set("Content-Type", "application/json")
+        response
+    }
+    /// A body streamed in chunks of unknown total length.
+    pub fn stream(status: u16, stream: Box<dyn BodyStream + Send>) -> Response {
+        Response {
+            status,
+            headers: Headers::new(),
+            body: ResponseBody::Stream(stream),
+        }
+    }
+    /// A body streamed in chunks whose total length is known.
+    pub fn sized_stream(status: u16, length: u64, stream: Box<dyn BodyStream + Send>) -> Response {
+        Response {
+            status,
+            headers: Headers::new(),
+            body: ResponseBody::SizedStream(stream, length),
+        }
+    }
+    /// Sets a header, replacing any existing values.
+    pub fn set_header(&mut self, name: &str, value: &str) {
+        self.headers.set(name, value)
+    }
+    /// Adds a header, keeping existing values.
+    pub fn add_header(&mut self, name: &str, value: &str) {
+        self.headers.add(name, value)
+    }
+    /// Whether the body is produced as it is sent, however long that takes.
+    pub fn is_streamed(&self) -> bool {
+        match &self.body {
+            ResponseBody::Stream(_) => true
+            ResponseBody::SizedStream(_, _) => true
+            _ => false
+        }
+    }
+    /// Whether the body has a length the writer can announce up front.
+    pub fn has_sized_body(&self) -> bool {
+        match self.body {
+            ResponseBody::Stream(_) => false
+            _ => true
+        }
+    }
+    pub fn body_length(&self) -> usize {
+        match &self.body {
+            ResponseBody::Empty => 0
+            ResponseBody::Bytes(bytes) => bytes.len()
+            ResponseBody::Stream(_) => 0
+            ResponseBody::SizedStream(_, length) => usize::saturating_from(*length)
+        }
+    }
+}
+
+/// `?` on an `SfsError` in a handler answers `Response::error`.
+impl FromResidual<SfsError> for Response {
+    fn from_residual(error: SfsError) -> Response {
+        Response::error(error.code, &error.message)
+    }
+}
+
+/// `.or_code("slug")?` on a `String` error answers `Response::error`.
+impl FromResidual<Coded<String>> for Response {
+    fn from_residual(c: Coded<String>) -> Response {
+        Response::error(c.code, &c.error)
+    }
+}
+
+/// `.or_code("slug")?` on an `SfsError` answers its message under `slug`.
+impl FromResidual<Coded<SfsError>> for Response {
+    fn from_residual(c: Coded<SfsError>) -> Response {
+        Response::error(c.code, &c.error.message)
+    }
+}
+
+/// The reason phrase for `status`.
+///
+/// The phrase is not part of the contract — a client reads the number — but a
+/// status line with an empty reason reads as a truncation in a packet capture.
+pub fn reason(status: u16) -> &'static str {
+    match status {
+        100 => "Continue"
+        200 => "OK"
+        201 => "Created"
+        204 => "No Content"
+        206 => "Partial Content"
+        207 => "Multi-Status"
+        301 => "Moved Permanently"
+        302 => "Found"
+        304 => "Not Modified"
+        307 => "Temporary Redirect"
+        308 => "Permanent Redirect"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        409 => "Conflict"
+        411 => "Length Required"
+        412 => "Precondition Failed"
+        413 => "Payload Too Large"
+        415 => "Unsupported Media Type"
+        416 => "Range Not Satisfiable"
+        422 => "Unprocessable Entity"
+        423 => "Locked"
+        429 => "Too Many Requests"
+        431 => "Request Header Fields Too Large"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        507 => "Insufficient Storage"
+        _ => "Unknown"
+    }
+}
+
+/// Writes `response` to `stream`, framing the body as the request allows.
+///
+/// `head_only` writes the header section and no body, which is what `HEAD`
+/// requires; the headers are otherwise identical to the `GET`, `Content-Length`
+/// included. `keep_alive` false adds `Connection: close`.
+pub fn write_response(
+    conn: &mut Conn,
+    response: &mut Response,
+    head_only: bool,
+    keep_alive: bool,
+) -> Result<(), SfsError> {
+    let chunked = match &response.body {
+        ResponseBody::Stream(_) => true
+        _ => false
+    }
+    if response.headers.get("Date").is_none() {
+        response.headers.set("Date", &time_fmt::http_date(pkg::sys::time::now()))
+    }
+    if chunked {
+        response.headers.set("Transfer-Encoding", "chunked")
+        let _ = response.headers.remove("Content-Length")
+    } else if response.status == 204 {
+        let _ = response.headers.remove("Content-Length")
+    } else if response.status == 304 {
+        let _ = response.headers.remove("Content-Length")
+    } else {
+        let length = response.body_length()
+        response.headers.set("Content-Length", &format("{length}"))
+    }
+    if !keep_alive {
+        response.headers.set("Connection", "close")
+    }
+    let mut head = String::with_capacity(256)
+    head.push_str(&format("HTTP/1.1 {} {}\r\n", response.status, reason(response.status)))
+    for (name, value) in response.headers.entries() {
+        // A handler that echoes a client-supplied value into a header must not
+        // be able to split the response; the field is dropped rather than
+        // sanitised, so the omission is visible.
+        if !is_legal_value(&value) {
+            continue
+        }
+        head.push_str(&name)
+        head.push_str(": ")
+        head.push_str(&value)
+        head.push_str("\r\n")
+    }
+    head.push_str("\r\n")
+    let mut out: Vec<u8> = Vec::with_capacity(head.len() + 64)
+    out.extend_from_slice(head.as_bytes())
+    // A large body goes out after the head, from where it is: copying it
+    // beside the head is a large allocation per response.
+    let mut apart = false
+    if !head_only {
+        match &response.body {
+            ResponseBody::Empty => {}
+            ResponseBody::Bytes(bytes) => {
+                if bytes.len() > JOINED_BODY_MAX {
+                    apart = true
+                } else {
+                    out.extend_from_slice(bytes)
+                }
+            }
+            ResponseBody::Stream(_) => {}
+            ResponseBody::SizedStream(_, _) => {}
+        }
+    }
+    // The header section and a small buffered body go out in one write, so a
+    // small response is one syscall rather than one per field.
+    if let Err(why) = conn.write_all(&out) {
+        return Err(SfsError::new("io-failed", why.to_string()))
+    }
+    if apart {
+        if let ResponseBody::Bytes(bytes) = &response.body {
+            if let Err(why) = conn.write_all(bytes) {
+                return Err(SfsError::new("io-failed", why.to_string()))
+            }
+        }
+    }
+    match &mut response.body {
+        ResponseBody::Stream(source) => {
+            if head_only {
+                // A `HEAD` never asks a stream to produce its bytes; the stream is
+                // dropped unconsumed, and its producer must tolerate that.
+                return flush_or_fail(conn)
+            }
+            let mut chunk: Vec<u8> = Vec::with_capacity(16384)
+            loop {
+                chunk.clear()
+                let more = match source.next_chunk(&mut chunk) {
+                    Ok(more) => more
+                    Err(why) => {
+                        // The status line has gone out already, so the only honest
+                        // signal left is a framing the client will reject.
+                        let _ = conn.flush()
+                        return Err(why)
+                    }
+                }
+                if !more {
+                    break
+                }
+                if chunk.is_empty() {
+                    continue
+                }
+                let header = format("{:x}\r\n", chunk.len())
+                if conn.write_all(header.as_bytes()).is_err() {
+                    return Err(SfsError::new("io-failed", "client went away"))
+                }
+                if conn.write_all(&chunk).is_err() {
+                    return Err(SfsError::new("io-failed", "client went away"))
+                }
+                if conn.write_all(b"\r\n").is_err() {
+                    return Err(SfsError::new("io-failed", "client went away"))
+                }
+            }
+            if conn.write_all(b"0\r\n\r\n").is_err() {
+                return Err(SfsError::new("io-failed", "client went away"))
+            }
+        }
+        ResponseBody::SizedStream(source, _length) => {
+            if head_only {
+                return flush_or_fail(conn)
+            }
+            let mut chunk: Vec<u8> = Vec::with_capacity(16384)
+            loop {
+                chunk.clear()
+                let more = match source.next_chunk(&mut chunk) {
+                    Ok(more) => more
+                    Err(why) => {
+                        let _ = conn.flush()
+                        return Err(why)
+                    }
+                }
+                if !more {
+                    break
+                }
+                if chunk.is_empty() {
+                    continue
+                }
+                if conn.write_all(&chunk).is_err() {
+                    return Err(SfsError::new("io-failed", "client went away"))
+                }
+            }
+        }
+        _ => {}
+    }
+    flush_or_fail(conn)
+}
+
+/// Flushes `conn`, turning an I/O failure into the slug the wire uses.
+fn flush_or_fail(conn: &mut Conn) -> Result<(), SfsError> {
+    match conn.flush() {
+        Ok(_) => Ok(())
+        Err(why) => Err(SfsError::new("io-failed", why.to_string()))
+    }
+}
+
+/// A body fed by a worker thread over a bounded channel.
+///
+/// The producer holds the sender; this holds the only receiver, so a client
+/// that goes away unblocks the worker with a send error — which is what makes
+/// cancelling a download actually stop the work. `closed` is raised when the
+/// response is dropped, for a producer that polls rather than sends.
+pub struct ChannelStream {
+    rx: Receiver<Vec<u8>>
+    closed: Arc<AtomicBool>
+}
+
+impl ChannelStream {
+    pub fn new(rx: Receiver<Vec<u8>>, closed: Arc<AtomicBool>) -> ChannelStream {
+        ChannelStream {
+            rx,
+            closed,
+        }
+    }
+}
+
+impl BodyStream for ChannelStream {
+    /// Hands over every chunk already queued, then waits for one more, so a
+    /// fast producer costs one chunk per batch rather than one per write.
+    fn next_chunk(&mut self, out: &mut Vec<u8>) -> Result<bool, SfsError> {
+        let mut got_any = false
+        loop {
+            let Ok(chunk) = self.rx.try_recv() else {
+                if got_any {
+                    return Ok(true)
+                }
+                break
+            }
+            out.extend_from_slice(&chunk)
+            got_any = true
+        }
+        match self.rx.recv() {
+            Ok(chunk) => {
+                out.extend_from_slice(&chunk)
+                Ok(true)
+            }
+            // Every producer is gone: the body is complete.
+            Err(_) => Ok(false)
+        }
+    }
+}
+
+impl Drop for ChannelStream {
+    fn drop(&mut self) {
+        self.closed.store(true)
+    }
+}
+
+/// A body that sends a fixed set of bytes once, which is how a buffered
+/// response becomes a stream.
+pub struct BytesStream {
+    data: Vec<u8>
+    sent: bool
+}
+
+impl BytesStream {
+    pub fn new(data: Vec<u8>) -> BytesStream {
+        BytesStream {
+            data,
+            sent: false,
+        }
+    }
+}
+
+impl BodyStream for BytesStream {
+    fn next_chunk(&mut self, out: &mut Vec<u8>) -> Result<bool, SfsError> {
+        if self.sent {
+            return Ok(false)
+        }
+        self.sent = true
+        out.extend_from_slice(&self.data)
+        Ok(!self.data.is_empty())
+    }
+}

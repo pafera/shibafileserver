@@ -1,0 +1,118 @@
+//! `POST /_fileapi/nearbyservers`.
+//!
+//! The request is a CSRF-gated POST even though it changes nothing on disk,
+//! because it makes the server originate a `/24` sweep: a third-party page that
+//! could post here could conscript the server into scanning the victim's LAN.
+//!
+//! `{"deep": 1}` is a 400 rather than a silent `false` — the same coercion
+//! PaferaFileServer fixed for share links, and the reason `deep` is read as a
+//! bool.
+use std::json
+
+use pkg::features::page
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::peers::discovery
+
+/// The only key the body may carry.
+const KNOWN_KEYS: [&'static str; 1] = ["deep"]
+
+/// The body, after refusing an unknown key and a wrong type.
+fn parse_request(body: &json::Value) -> Result<bool, String> {
+    let Some(object) = body.as_object() else {
+        return Err("the request body was empty, too large, or unreadable")
+    }
+    let mut known = 0
+    for &known_key in &KNOWN_KEYS {
+        if object.contains_key(known_key) {
+            known += 1
+        }
+    }
+    if object.len() > known {
+        return Err("the request body names a field this endpoint does not take")
+    }
+    match object.get("deep") {
+        Some(value) => {
+            match value.as_bool() {
+                Some(found) => Ok(found)
+                None => Err("invalid type for `deep`: expected a boolean")
+            }
+        }
+        None => Ok(false)
+    }
+}
+
+/// The answer: every server the sweep found, plus what the sweep did.
+fn answer(peers: &[discovery::Peer], deep: bool) -> json::Value {
+    let discovery_object = json!({
+        "mdns_active": false,
+        "mdns_count": 0,
+        "sweep_count": peers.len() as i64,
+        "deep": deep,
+    })
+    json!({"servers": discovery::peers_json(peers), "discovery": discovery_object})
+}
+
+/// `POST /_fileapi/nearbyservers`.
+pub fn nearbyservers(context: &Context, request: &mut Request) -> Response {
+    if !page::may_read(context, request) {
+        return Response::error(
+            "permission-denied",
+            "Nearby servers require login. Please log in first.",
+        )
+    }
+    let body = request.read_json_default()?
+    let deep = parse_request(&body).or_code("invalid-request")?
+    let port = context.port()
+    // The sweep waits on the network: leave the worker pool.
+    let _ = std::net::detach()
+    let peers = discovery::scan(port).or_code("io-failed")?
+    Response::json(200, &answer(&peers, deep))
+}
+
+#[test]
+fn only_a_boolean_deep_is_accepted() {
+    let Ok(empty) = json::parse("{}") else {
+        panic("the fixture should parse")
+    }
+    let Ok(deep) = parse_request(&empty) else {
+        panic("an empty body should default")
+    }
+    assert(!deep, "assertion failed: !deep")
+    let Ok(numeric) = json::parse("{\"deep\":1}") else {
+        panic("the fixture should parse")
+    }
+    assert(parse_request(&numeric).is_err(), "assertion failed: parse_request(&numeric).is_err()")
+    let Ok(unknown) = json::parse("{\"deep\":true,\"other\":1}") else {
+        panic("the fixture should parse")
+    }
+    assert(parse_request(&unknown).is_err(), "assertion failed: parse_request(&unknown).is_err()")
+    let Ok(deep) = json::parse("{\"deep\":true}") else {
+        panic("the fixture should parse")
+    }
+    let Ok(found) = parse_request(&deep) else {
+        panic("a boolean should be accepted")
+    }
+    assert(found, "assertion failed: found")
+}
+
+#[test]
+fn the_answer_carries_the_discovery_block() {
+    let peers: Vec<discovery::Peer> = Vec::new()
+    let value = answer(&peers, true)
+    let Some(object) = value.as_object() else {
+        panic("the answer is an object")
+    }
+    let Some(block) = object.get("discovery") else {
+        panic("the answer carries discovery")
+    }
+    assert_eq(pkg::peers::client::int_of(block, "sweep_count"), 0)
+    let Some(fields) = block.as_object() else {
+        panic("discovery is an object")
+    }
+    let Some(found) = fields.get("deep") else {
+        panic("deep is reported")
+    }
+    assert_eq(found.as_bool(), Some(true))
+}

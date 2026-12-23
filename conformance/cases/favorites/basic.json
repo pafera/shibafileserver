@@ -1,0 +1,34 @@
+{
+  "fixture": "basic",
+  "config": {"writepassword": "w"},
+  "normalize": [
+    ["(https?)://[0-9.]+:[0-9]+", "\\1://HOST:PORT"],
+    ["[0-9a-f]{32}", "ID"]
+  ],
+  "steps": [
+    {"login": "w", "compare": ["status", "json"]},
+    {"method": "POST", "path": "/_fileapi/favoritefolders", "json": {"command": "list"}, "compare": ["status", "body"]},
+    {"method": "POST", "path": "/_fileapi/favoritefolders", "json": {"command": "add", "path": "/b"}, "compare": ["status", "body"]},
+    {"method": "POST", "path": "/_fileapi/favoritefolders", "json": {"command": "list"}, "compare": ["status", "body"]},
+    {"method": "POST", "path": "/_fileapi/favoritefolders", "json": {"command": "remove", "path": "/b"}, "compare": ["status", "body"]},
+    {"method": "POST", "path": "/_fileapi/favoritefolders", "json": {"command": "add", "path": "/nope"}, "compare": ["status", "body"]},
+    {"method": "POST", "path": "/_fileapi/favoritefolders", "json": {"command": "bogus"}, "compare": ["status", "body"]},
+    {
+      "method": "POST",
+      "path": "/_fileapi/savedsearches",
+      "json": {"command": "save", "name": "big texts", "folder": "/", "searchterm": "hello"},
+      "capture": {"name": "searchid", "pattern": "\"id\":\"([0-9a-f]{32})\""},
+      "compare": ["status", "body"]
+    },
+    {"method": "POST", "path": "/_fileapi/savedsearches", "json": {"command": "list"}, "compare": ["status", "body"]},
+    {"method": "POST", "path": "/_fileapi/savedsearches", "json": {"command": "save", "name": "", "searchterm": "x"}, "compare": ["status", "body"]},
+    {"method": "POST", "path": "/_fileapi/savedsearches", "json": {"command": "save", "name": "nothing", "folder": "/"}, "compare": ["status", "body"]},
+    {"method": "POST", "path": "/_fileapi/savedsearches", "json": {"command": "delete", "id": "{{searchid}}"}, "compare": ["status", "body"]},
+    {"method": "POST", "path": "/_fileapi/addfavoritefile", "json": {"files": ["/a.txt"]}, "compare": ["status", "body"]},
+    {"method": "POST", "path": "/_fileapi/addfavoritefile", "json": {"files": ["/a.txt"]}, "compare": ["status", "body"]},
+    {"fs": "/Favorites/a.txt", "compare": ["exists", "content"]},
+    {"fs": "/Favorites/a-1.txt", "compare": ["exists", "content"]},
+    {"method": "POST", "path": "/_fileapi/addfavoritefile", "json": {"files": ["/nope.txt"]}, "compare": ["status", "body"]},
+    {"method": "POST", "path": "/_fileapi/publicurl", "compare": ["status", "body"], "ignore": ["/fingerprint"]}
+  ]
+}
