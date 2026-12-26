@@ -55,3 +55,5 @@ W0008 json_derive src/index/contentindex.shiba 1
 W0008 as_truncating src/jobs/mod.shiba 1
 # The mutex guards a compound update.
 W0008 mutex_atomic src/jobs/scheduler.shiba 1
+# A broadcast `send` never waits, and the lock keeps log and live in step.
+W0011 lock_guard_across_wait src/jobs/mod.shiba 1

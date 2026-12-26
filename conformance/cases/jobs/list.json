@@ -23,6 +23,12 @@
     },
     {
       "method": "POST",
+      "path": "/_fileapi/jobwatch",
+      "json": {"id": "{{jobid}}"},
+      "compare": ["status"]
+    },
+    {
+      "method": "POST",
       "path": "/_fileapi/jobs",
       "json": {"action": "list"},
       "compare": ["status", "json"]

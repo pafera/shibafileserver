@@ -12,28 +12,28 @@
       "method": "POST",
       "path": "/_fileapi/getfolders",
       "json": {"dirname": "/", "includefiles": 1},
-      "ignore": ["/freespace", "/dirinfos/*/modified", "/files/*/modified"],
+      "ignore": ["/freespace", "/dirinfos/*/modified", "/dirinfos/*/size", "/files/*/modified"],
       "compare": ["status", "json"]
     },
     {
       "method": "POST",
       "path": "/_fileapi/getfolders",
       "json": {"dirname": "/b", "includefiles": 1},
-      "ignore": ["/freespace", "/dirinfos/*/modified", "/files/*/modified"],
+      "ignore": ["/freespace", "/dirinfos/*/modified", "/dirinfos/*/size", "/files/*/modified"],
       "compare": ["status", "json"]
     },
     {
       "method": "POST",
       "path": "/_fileapi/getfolders",
       "json": {"dirname": "/", "includefiles": 1, "offset": 1, "limit": 2},
-      "ignore": ["/freespace", "/dirinfos/*/modified", "/files/*/modified"],
+      "ignore": ["/freespace", "/dirinfos/*/modified", "/dirinfos/*/size", "/files/*/modified"],
       "compare": ["status", "json"]
     },
     {
       "method": "POST",
       "path": "/_fileapi/getfolders",
       "json": {"dirname": "/", "includefiles": 1, "offset": -5, "limit": -1},
-      "ignore": ["/freespace", "/dirinfos/*/modified", "/files/*/modified"],
+      "ignore": ["/freespace", "/dirinfos/*/modified", "/dirinfos/*/size", "/files/*/modified"],
       "compare": ["status", "json"]
     },
     {

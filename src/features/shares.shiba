@@ -521,7 +521,7 @@ fn parse_request(value: &json::Value) -> Result<SharesRequest, String> {
 /// it was copied.
 fn base_url(context: &Context) -> String {
     let config = context.config()
-    let ip = pkg::sys::host::preferred_ip()
+    let ip = pkg::sys::host::advertised_ip(&config.ip)
     share_base(pkg::tls_setup::scheme(&config), &ip, config.port, &config.basepath)
 }
 

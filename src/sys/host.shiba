@@ -69,6 +69,22 @@ pub fn preferred_ip() -> String {
     best_address(&addresses)
 }
 
+/// Whether a server that listens on `ip` listens on every interface.
+pub fn is_every_interface(ip: &str) -> bool {
+    ip == "0.0.0.0" || ip == "::" || ip == "[::]"
+}
+
+/// The address to put in a link to a server that listens on `ip`.
+///
+/// A server on one address answers there and nowhere else, so only one that
+/// listens on every interface is reached at [`preferred_ip`].
+pub fn advertised_ip(ip: &str) -> String {
+    if is_every_interface(ip) {
+        return preferred_ip()
+    }
+    ip.to_string()
+}
+
 /// The most useful address of `addresses`, preferring a private range.
 pub fn best_address(addresses: &[String]) -> String {
     let prefixes: [&'static str; 3] = ["192.168", "172.16", "10."]
@@ -83,6 +99,16 @@ pub fn best_address(addresses: &[String]) -> String {
         return addresses[0].clone()
     }
     "127.0.0.1"
+}
+
+#[test]
+fn a_server_on_one_address_is_advertised_there() {
+    assert(advertised_ip("127.0.0.1") == "127.0.0.1", "loopback only")
+    assert(advertised_ip("192.0.2.7") == "192.0.2.7", "one interface")
+    assert(advertised_ip("[::1]") == "[::1]", "ipv6 keeps its brackets")
+    for every in ["0.0.0.0", "::", "[::]"] {
+        assert(advertised_ip(every) == preferred_ip(), "every interface")
+    }
 }
 
 #[test]

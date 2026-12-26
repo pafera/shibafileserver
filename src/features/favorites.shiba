@@ -675,7 +675,7 @@ pub fn public_url(context: &Context, _request: &mut Request) -> Response {
     let scheme = pkg::tls_setup::scheme(&config)
     let url = format(
         "{scheme}://{}:{}{}",
-        pkg::sys::host::preferred_ip(),
+        pkg::sys::host::advertised_ip(&config.ip),
         config.port,
         config.basepath,
     )

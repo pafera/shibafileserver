@@ -130,7 +130,7 @@ fn main() {
 ///   Folder all answer "requires login" while the login dialog rejects every
 ///   input. It was one line among thirty that never mentioned it.
 fn announce(config: &pkg::config::load::StaticConfig) {
-    let systemip = pkg::sys::host::preferred_ip()
+    let systemip = pkg::sys::host::advertised_ip(&config.ip)
     let mount = if config.basepath.is_empty() {
         String::new()
     } else {
@@ -169,7 +169,11 @@ fn announce(config: &pkg::config::load::StaticConfig) {
     if noopen || !pkg::sys::host::isatty(0) {
         return
     }
-    let local = format("{}://127.0.0.1:{}{mount}", pkg::tls_setup::scheme(config), config.port)
+    let local = if pkg::sys::host::is_every_interface(&config.ip) {
+        format("{}://127.0.0.1:{}{mount}", pkg::tls_setup::scheme(config), config.port)
+    } else {
+        url
+    }
     let mut command = match std::env::consts::OS {
         "macos" => process::Command::new("open")
         // `start` is a `cmd` builtin, not a program. The empty argument is its
