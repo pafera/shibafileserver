@@ -5099,6 +5099,44 @@ body.DropTarget::before
     justify-content:  center;
   }
 
+  /* The dense rows. 16a_viewmodes.js makes them 46px high under this same
+     query; here the last column gets the width of three controls. */
+  .Viewledger :is(.AltHeader, .AltRow),
+  .AltStripRow
+  {
+    grid-template-columns: 3px 1.5em minmax(0, 1fr) 5.5em 9em 132px;
+  }
+
+  .Viewweight :is(.AltHeader, .AltRow)
+  {
+    grid-template-columns: 3px 1.5em minmax(0, 1fr) 8em 9em 132px;
+  }
+
+  .Viewbands .AltRow
+  {
+    grid-template-columns: 3px minmax(0, 1fr) 5.5em 9em 132px;
+  }
+
+  .Viewchron .AltRow
+  {
+    grid-template-columns: 3.6em 3px 1.5em minmax(0, 1fr) 5.5em 132px;
+  }
+
+  .Viewsignal .AltRow
+  {
+    grid-template-columns: 4px 1.7em minmax(0, 1fr) auto 132px;
+  }
+
+  .AltRow .FileMenu
+  {
+    gap:              0;
+  }
+
+  .AltStrip
+  {
+    --vm-row:         46px;
+  }
+
   .ButtonBar a,
   .ButtonBar select,
   .ButtonBar input,
@@ -5121,6 +5159,44 @@ body.DropTarget::before
   .SlideshowStar
   {
     width:            44px;
+  }
+}
+
+/* A phone has no room for the date beside the name and the controls. */
+@media (max-width: 640px)
+{
+  .Viewledger :is(.AltHeader, .AltRow),
+  .AltStripRow
+  {
+    grid-template-columns: 3px 1.5em minmax(0, 1fr) 4.5em 132px;
+  }
+
+  .Viewweight :is(.AltHeader, .AltRow)
+  {
+    grid-template-columns: 3px 1.5em minmax(0, 1fr) 5em 132px;
+  }
+
+  .Viewbands .AltRow
+  {
+    grid-template-columns: 3px minmax(0, 1fr) 4.5em 132px;
+  }
+
+  .Viewchron .AltRow
+  {
+    grid-template-columns: 3.6em 3px 1.5em minmax(0, 1fr) 132px;
+  }
+
+  .Viewsignal .AltRow
+  {
+    grid-template-columns: 4px 1.7em minmax(0, 1fr) 132px;
+  }
+
+  .AltRow .Modified,
+  .AltRow .AltLate,
+  .AltHeader [data-action="sort.togglemodified"],
+  .Viewchron .AltRow .FileSize
+  {
+    display:          none;
   }
 }
 

@@ -28,7 +28,7 @@ import {
   DisableDualPane, EnableDualPane, LoadActivePane, LoadInactivePane,
   LoadInitialListing, RenderUploadForm, SwapPanes,
 } from './16_panes.js';
-import { ViewModeById } from './16a_viewmodes.js';
+import { ViewModeById, WatchViewRowHeight } from './16a_viewmodes.js';
 import { InitFolderWatch } from './17a_livewatch.js';
 import { state } from './state.js';
 
@@ -100,6 +100,8 @@ function InitPageChrome()
   // back to the documented default and the picker's "active" ring is
   // accurate on first visit.
   ApplyTheme(LoadUIState('theme', null) || OSThemeId(), false);
+
+  WatchViewRowHeight();
 
   // No chosen theme: keep following the OS light/dark setting.
   if (window.matchMedia && LoadUIState('theme', null) === null)

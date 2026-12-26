@@ -196,6 +196,37 @@ export function ViewModeById(id)
 }
 
 // --------------------------------------------------------------------
+// The height of one row of `def`, in pixels.
+//
+// index.css gives the row controls a 44px floor under this same media
+// query. A row of 25-30px would clip them and stack each row's controls
+// over the next one's, so there every mode gets a row that holds them.
+var TOUCH_ROWS_QUERY = '(pointer: coarse), (max-width: 480px)';
+var TOUCH_ROW_HEIGHT = 46;
+
+export function ViewRowHeight(def)
+{
+  let touch = window.matchMedia && window.matchMedia(TOUCH_ROWS_QUERY).matches;
+
+  return touch ? TOUCH_ROW_HEIGHT : (def.rowheight || 26);
+}
+
+// The height is written into the markup, so a window that crosses the
+// query needs a new paint.
+export function WatchViewRowHeight()
+{
+  let mq = window.matchMedia && window.matchMedia(TOUCH_ROWS_QUERY);
+
+  if (mq && mq.addEventListener)
+  {
+    mq.addEventListener('change', function()
+    {
+      if (IsAlternateViewMode(state.filedisplaymode)) { RenderFiles(); }
+    });
+  }
+}
+
+// --------------------------------------------------------------------
 // True for a mode this file renders, i.e. anything but `list`.
 // An unknown id answers false so a stale URL or localStorage value falls
 // back to the original renderer rather than to a blank pane.

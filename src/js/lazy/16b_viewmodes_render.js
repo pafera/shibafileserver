@@ -9,7 +9,7 @@ import {
   VisibleEntryCount,
 } from '../16_panes.js';
 import { SlideshowOpensInCurrentTab } from '../09_slideshow.js';
-import { IsAlternateViewMode, ViewModeById } from '../16a_viewmodes.js';
+import { IsAlternateViewMode, ViewModeById, ViewRowHeight } from '../16a_viewmodes.js';
 import { state } from '../state.js';
 
 // ====================================================================
@@ -229,7 +229,7 @@ function AlternateViewItems(rows, mode, def)
 
       for (let r of group)
       {
-        items.push({ type: 'row', row: r, h: def.rowheight });
+        items.push({ type: 'row', row: r, h: ViewRowHeight(def) });
       }
     }
 
@@ -273,7 +273,7 @@ function AlternateViewItems(rows, mode, def)
         last = label;
       }
 
-      items.push({ type: 'row', row: r, h: def.rowheight });
+      items.push({ type: 'row', row: r, h: ViewRowHeight(def) });
     }
 
     return items;
@@ -281,7 +281,7 @@ function AlternateViewItems(rows, mode, def)
 
   for (let r of rows)
   {
-    items.push({ type: 'row', row: r, h: def.rowheight });
+    items.push({ type: 'row', row: r, h: ViewRowHeight(def) });
   }
 
   return items;
@@ -607,7 +607,7 @@ export function BuildAlternateViewHTML(dirs, files, basepath, mode, scrollTop, s
 
   // The row and header heights reach CSS as custom properties so index.css
   // never restates a number this file already owns.
-  let vars = '--vm-row:' + (def.rowheight || 26) + 'px;'
+  let vars = '--vm-row:' + ViewRowHeight(def) + 'px;'
     + '--vm-head:' + (def.headheight || 28) + 'px';
 
   return HTMLString(html`${AlternateHeaderHTML(mode)}
