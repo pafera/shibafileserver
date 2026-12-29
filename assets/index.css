@@ -5433,51 +5433,148 @@ body.DropTarget::before
 }
 
 /* ================================================================
-   Settings shell (design E): search bar, rail, rows, docked diff.
+   Settings dialog: header with search, rail, one scrolling pane,
+   pending changes and a save bar that is always in view.
 
-   Three panes, one document. Every row is rendered once and hidden
-   with [hidden] rather than removed, because the diff is computed by
-   reading every [data-key] in the page — a row that is not in the DOM
-   would silently revert when Save wrote the document back.
+   One document. Every row is rendered once and hidden with [hidden]
+   rather than removed, because the diff is computed by reading every
+   [data-key] in the page — a row that is not in the DOM would silently
+   revert when Save wrote the document back.
+
+   Sizes answer to the dialog's own width (@container), not to the
+   window's: the dialog is what has to fit, at any zoom.
    ================================================================ */
+
+.SettingsEditorPopup
+{
+  container-type:     inline-size;
+  border-radius:      0.9em;
+}
 
 .SettingsShell
 {
+  --ok:               #15803d;
+  --attention:        #b45309;
+
   display:            flex;
   flex-direction:     column;
-  gap:                0.6em;
-  width:              min(96vw, 76em);
+  height:             100%;
+  line-height:        1.4;
 }
 
-.SettingsShell [hidden]
+.SettingsShell h2,
+.SettingsShell h3,
+.SettingsShell p,
+.SettingsShell ol
 {
-  display:            none !important;
+  margin:             0;
+  padding:            0;
+}
+
+.SettingsShell h2 { font-size: 1.3em; }
+.SettingsShell h3 { font-size: 1.25em; }
+
+.SettingsIcon
+{
+  flex:               0 0 auto;
+  width:              1.25em;
+  height:             1.25em;
+  fill:               none;
+  stroke:             currentColor;
+  stroke-width:       1.9;
+  stroke-linecap:     round;
+  stroke-linejoin:    round;
+}
+
+.SettingsShell :is(button, a, input):focus-visible
+{
+  outline:            0.14em solid var(--accent-2);
+  outline-offset:     0.1em;
+}
+
+.SettingsButton
+{
+  min-height:         2.6em;
+  padding:            0.4em 1.1em;
+  border:             0.08em solid var(--border-strong);
+  border-radius:      var(--radius);
+  background:         var(--surface);
+  color:              var(--text);
+  font-size:          0.95em;
+  font-weight:        600;
+  white-space:        nowrap;
+  cursor:             pointer;
+}
+
+.SettingsButton.primary
+{
+  border-color:       var(--accent);
+  background:         var(--accent);
+  color:              var(--accent-fg);
+}
+
+.SettingsButton:hover,
+.SettingsClose:hover
+{
+  border-color:       var(--clk-hover-bg);
+  background:         var(--clk-hover-bg);
+  color:              var(--clk-hover-fg);
+}
+
+/* ---- header ---- */
+
+.SettingsHeader
+{
+  display:            flex;
+  align-items:        center;
+  gap:                1.2em;
+  padding:            0.8em 1.2em;
+  border-bottom:      0.08em solid var(--border);
 }
 
 .SettingsSearchBar
 {
-  display:            flex;
+  position:           relative;
+  flex:               0 1 26em;
+  min-width:          0;
+}
+
+.SettingsSearchBar .SettingsIcon
+{
+  position:           absolute;
+  left:               0.7em;
+  top:                50%;
+  transform:          translateY(-50%);
+  color:              var(--text-muted);
 }
 
 .SettingsSearchInput
 {
-  flex:               1;
-  padding:            0.45em 0.7em;
-  font-size:          0.95em;
-  border:             0.08em solid var(--border);
-  border-radius:      0.4em;
-  background:         var(--bg-input, transparent);
-  color:              inherit;
+  width:              100%;
+  min-height:         2.5em;
+  padding-left:       2.4em;
+  border-color:       var(--border-strong);
+  border-radius:      var(--radius);
+  background:         var(--surface);
+}
+
+.SettingsClose
+{
+  display:            flex;
+  margin-left:        auto;
+  padding:            0.5em;
+  border-color:       transparent;
+  background:         none;
+  color:              var(--text-muted);
+  cursor:             pointer;
 }
 
 .SettingsShellBody
 {
+  flex:               1;
+  min-height:         0;
   display:            grid;
-  grid-template-columns: 11em minmax(0, 1fr) 19em;
-  height:             min(58vh, 32em);
-  border:             0.08em solid var(--border);
-  border-radius:      0.4em;
-  overflow:           hidden;
+  grid-template-columns: 13.5em minmax(0, 1fr);
 }
 
 /* ---- rail ---- */
@@ -5486,106 +5583,159 @@ body.DropTarget::before
 {
   display:            flex;
   flex-direction:     column;
+  gap:                0.2em;
   overflow-y:         auto;
-  padding:            0.4em;
-  gap:                0.1em;
+  padding:            0.8em 0.7em;
   border-right:       0.08em solid var(--border);
-  background:         rgba(128, 128, 128, 0.06);
+  background:         var(--bg);
 }
 
 .SettingsRail a
 {
   display:            flex;
-  justify-content:    space-between;
-  gap:                0.4em;
-  padding:            0.35em 0.55em;
-  border-radius:      0.3em;
-  font-size:          0.88em;
+  align-items:        center;
+  gap:                0.65em;
+  min-height:         2.6em;
+  padding:            0.3em 0.75em;
+  border-radius:      var(--radius);
+  color:              var(--text);
+  white-space:        nowrap;
   cursor:             pointer;
-  color:              inherit;
-  text-decoration:    none;
 }
+
+.SettingsRail a b { font-weight: 400; }
 
 .SettingsRail a:hover
 {
-  background:         rgba(128, 128, 128, 0.16);
+  background:         var(--accent-soft);
 }
 
 .SettingsRail a.sel
 {
-  background:         rgba(110, 160, 255, 0.22);
-  font-weight:        bold;
+  background:         var(--accent);
+  color:              var(--accent-fg);
 }
 
-.SettingsRail a.health
-{
-  color:              var(--color-warning, #d90);
-}
-
-.SettingsRail a.health.sel
-{
-  background:         rgba(221, 153, 0, 0.22);
-}
+.SettingsRail a.sel b { font-weight: 600; }
 
 .SettingsRail a span
 {
-  font-size:          0.85em;
-  opacity:            0.6;
+  margin-left:        auto;
+  font-size:          0.86em;
+  font-variant-numeric: tabular-nums;
+  color:              var(--text-muted);
 }
 
-/* ---- rows ---- */
+.SettingsRail a.sel span { color: inherit; }
+
+.SettingsRail a[data-group="health"] span
+{
+  min-width:          1.6em;
+  border-radius:      1em;
+  background:         var(--attention);
+  color:              #ffffff;
+  font-weight:        700;
+  line-height:        1.6;
+  text-align:         center;
+}
+
+/* ---- pane ---- */
 
 .SettingsPane
 {
   overflow-y:         auto;
-  padding:            0.5em 0.9em;
+  overscroll-behavior: contain;
+  padding:            1.2em 1.5em;
+}
+
+.SettingsPaneTitle { margin-bottom: 0.4em !important; }
+
+.SettingsSetupBanner
+{
+  display:            block;
+  width:              100%;
+  margin-bottom:      1.1em;
+  padding:            0.75em 1em;
+  border:             0;
+  border-radius:      var(--radius);
+  background:         var(--accent-soft);
+  color:              var(--text);
+  text-align:         left;
+  cursor:             pointer;
+}
+
+.SettingsSetupBanner b,
+.SettingsSetupBanner span { display: block; }
+.SettingsSetupBanner b { color: var(--accent-2); }
+.SettingsSetupBanner span { font-size: 0.92em; }
+.SettingsSetupBanner:hover b { text-decoration: underline; }
+
+.SettingsCommandLine
+{
+  margin-bottom:      0.8em;
+  font-size:          0.88em;
+  color:              var(--text-muted);
+  overflow-wrap:      anywhere;
 }
 
 .SettingsRow
 {
-  display:            flex;
-  align-items:        flex-start;
-  gap:                1em;
-  padding:            0.55em 0.4em;
-  border-bottom:      0.06em solid var(--border);
+  display:            grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 19em);
+  align-items:        center;
+  gap:                0.4em 1em;
+  padding:            0.95em 0;
+  border-bottom:      0.08em solid var(--border);
 }
 
 .SettingsRow.flash
 {
-  background:         rgba(110, 160, 255, 0.18);
+  background:         var(--accent-soft);
 }
 
 .SettingsRowText
 {
-  flex:               1;
   min-width:          0;
   display:            flex;
   flex-wrap:          wrap;
   align-items:        baseline;
-  gap:                0.5em;
+  gap:                0.15em 0.6em;
 }
 
-.SettingsRowName
-{
-  font-size:          0.95em;
-  font-weight:        bold;
-}
+.SettingsRowName { font-weight: 600; }
 
 .SettingsRowKey
 {
-  display:            block;
-  width:              100%;
-  font-family:        monospace;
-  font-size:          0.72em;
-  opacity:            0.65;
+  font-family:        ui-monospace, monospace;
+  font-size:          0.78em;
+  color:              var(--text-muted);
+  overflow-wrap:      anywhere;
 }
 
 .SettingsRowDesc
 {
-  display:            block;
   width:              100%;
-  font-size:          0.8em;
-  color:              var(--text-muted, #888);
+  font-size:          0.9em;
+  color:              var(--text-muted);
+}
+
+.SettingsTag
+{
+  padding:            0.15em 0.6em;
+  border-radius:      0.35em;
+  background:         var(--surface-2);
+  color:              var(--text-muted);
+  font-size:          0.82em;
+  font-weight:        600;
+  white-space:        nowrap;
+}
+
+.SettingsTag:empty { padding: 0; }
+
+.SettingsTag.changed
+{
+  background:         var(--accent);
+  color:              var(--accent-fg);
 }
 
 .SettingsRowControl
@@ -5593,52 +5743,219 @@ body.DropTarget::before
   display:            flex;
   flex-direction:     column;
   align-items:        flex-end;
-  gap:                0.2em;
-  flex:               0 0 16em;
+  gap:                0.25em;
 }
 
-.SettingsRowControl input[type=text],
-.SettingsRowControl input[type=number],
-.SettingsRowControl input[type=password]
+.SettingsRowControl input:not([type=checkbox]),
+.SettingsStepBody input
 {
   width:              100%;
-  padding:            0.25em 0.4em;
-  font-size:          0.85em;
+  min-height:         2.6em;
+  padding:            0.4em 0.8em;
+  border-color:       var(--border-strong);
+  border-radius:      var(--radius);
+  background:         var(--surface);
 }
+
+.SettingsShell input:not([type=checkbox]):focus
+{
+  outline:            none;
+  border-color:       var(--input-focus);
+  box-shadow:         0 0 0 0.2em var(--accent-soft);
+}
+
+.SettingsShell input::placeholder { color: var(--text-muted); opacity: 0.85; }
+
+.SettingsRowControl .SettingsHint { margin: 0; }
+
+.SettingsSecret
+{
+  position:           relative;
+  display:            block;
+  width:              100%;
+}
+
+.SettingsSecret input { padding-right: 2.8em !important; }
+
+.SettingsReveal
+{
+  position:           absolute;
+  right:              0.25em;
+  top:                50%;
+  transform:          translateY(-50%);
+  display:            flex;
+  padding:            0.45em;
+  border:             0;
+  background:         none;
+  color:              var(--text-muted);
+  cursor:             pointer;
+}
+
+.SettingsReveal:hover,
+.SettingsReveal[aria-pressed=true] { color: var(--accent-2); }
 
 .SettingsRowReadOnly
 {
-  font-family:        monospace;
-  font-size:          0.8em;
-  opacity:            0.7;
+  font-family:        ui-monospace, monospace;
+  font-size:          0.86em;
+  color:              var(--text-muted);
+  overflow-wrap:      anywhere;
 }
 
+/* A switch, drawn on the checkbox itself so it stays a checkbox to the
+   keyboard and to a screen reader. */
 .SettingsSwitch input[type=checkbox]
 {
-  width:              1.1em;
-  height:             1.1em;
+  -webkit-appearance: none;
+  appearance:         none;
+  display:            block;
+  width:              2.7em;
+  height:             1.55em;
+  margin:             0;
+  padding:            0;
+  border:             0.08em solid var(--text-muted);
+  border-radius:      1em;
+  background:         radial-gradient(circle at 0.72em 50%, var(--text-muted) 0.48em, transparent 0.52em) var(--surface);
   cursor:             pointer;
+}
+
+.SettingsSwitch input[type=checkbox]:checked
+{
+  border-color:       var(--accent);
+  background:         radial-gradient(circle at calc(100% - 0.72em) 50%, var(--accent-fg) 0.48em, transparent 0.52em) var(--accent);
 }
 
 .SettingsRisk
 {
-  font-size:          0.7em;
-  text-transform:     uppercase;
-  letter-spacing:     0.06em;
-  padding:            0.05em 0.4em;
-  border-radius:      0.8em;
-  border:             0.06em solid currentColor;
+  padding:            0.1em 0.5em;
+  border-radius:      0.35em;
+  background:         var(--attention);
+  color:              #ffffff;
+  font-size:          0.76em;
+  font-weight:        600;
 }
 
-.SettingsRisk.careful { color: var(--color-warning, #d90); }
-.SettingsRisk.danger  { color: var(--color-error, #f00); }
+.SettingsRisk.danger { background: var(--danger-bg); }
+.SettingsRisk::first-letter { text-transform: uppercase; }
 
 .SettingsEmptyNotice
 {
-  padding:            1em 0.4em;
-  font-size:          0.88em;
-  color:              var(--text-muted, #888);
+  padding:            1em 0;
+  color:              var(--text-muted);
 }
+
+/* ---- first setup ---- */
+
+.SettingsSetup { max-width: 42em; }
+
+.SettingsSetupSummary
+{
+  margin-top:         0.3em !important;
+  color:              var(--text-muted);
+}
+
+.SettingsProgress
+{
+  display:            flex;
+  gap:                0.4em;
+  margin:             0.9em 0 0.6em;
+}
+
+.SettingsProgress i,
+.SettingsStrength i
+{
+  flex:               1;
+  height:             0.4em;
+  border-radius:      0.2em;
+  background:         var(--border);
+}
+
+.SettingsProgress i.on { background: var(--accent); }
+
+.SettingsStep
+{
+  list-style:         none;
+  border-bottom:      0.08em solid var(--border);
+}
+
+.SettingsStep.open
+{
+  border-radius:      var(--radius);
+  background:         var(--accent-soft);
+}
+
+.SettingsStepHead
+{
+  display:            flex;
+  align-items:        center;
+  gap:                0.8em;
+  width:              100%;
+  min-height:         3.4em;
+  padding:            0.5em 0.8em;
+  border:             0;
+  background:         none;
+  color:              var(--text);
+  text-align:         left;
+}
+
+button.SettingsStepHead { cursor: pointer; }
+button.SettingsStepHead:hover .SettingsStepTitle { text-decoration: underline; }
+
+.SettingsStepMark
+{
+  flex:               0 0 auto;
+  display:            flex;
+  align-items:        center;
+  justify-content:    center;
+  width:              1.5em;
+  height:             1.5em;
+  border:             0.12em solid var(--border-strong);
+  border-radius:      50%;
+}
+
+.SettingsStepMark .SettingsIcon { width: 1em; height: 1em; stroke-width: 3; visibility: hidden; }
+
+.SettingsStep.open .SettingsStepMark { border-color: var(--accent-2); box-shadow: inset 0 0 0 0.25em var(--surface-elev), inset 0 0 0 1em var(--accent-2); }
+
+.SettingsStep.done .SettingsStepMark
+{
+  border-color:       var(--ok);
+  background:         var(--ok);
+  box-shadow:         none;
+  color:              #ffffff;
+}
+
+.SettingsStep.done .SettingsStepMark .SettingsIcon { visibility: visible; }
+
+.SettingsStepTitle { flex: 1; min-width: 0; font-weight: 600; }
+
+.SettingsStepState
+{
+  font-size:          0.88em;
+  color:              var(--text-muted);
+}
+
+.SettingsStep.open .SettingsStepState { color: var(--text); }
+
+.SettingsStepHead > .SettingsIcon { transition: transform var(--transition); }
+.SettingsStep.open .SettingsStepHead > .SettingsIcon { transform: rotate(180deg); }
+
+/* The body lines up under the title: the mark, its gap and the inset. */
+.SettingsStepBody { padding: 0 0.8em 1em 3.1em; }
+.SettingsStepBody p { margin-bottom: 0.7em; font-size: 0.94em; }
+.SettingsStepBody .SettingsButton { margin-top: 0.8em; }
+
+.SettingsStrength
+{
+  display:            flex;
+  gap:                0.35em;
+  margin:             0.6em 0 0.3em;
+}
+
+.SettingsStrength i { height: 0.3em; }
+.SettingsStrength i.on { background: var(--ok); }
+.SettingsStrength.weak i.on { background: var(--attention); }
+.SettingsStrengthText { min-height: 1.4em; font-size: 0.86em; }
 
 /* ---- health ---- */
 
@@ -5646,161 +5963,125 @@ body.DropTarget::before
 {
   display:            flex;
   flex-direction:     column;
-  gap:                0.5em;
-  padding:            0.2em 0;
+  gap:                0.6em;
 }
 
 .SettingsHealthRow
 {
   display:            flex;
+  flex-wrap:          wrap;
   align-items:        center;
-  gap:                0.7em;
-  padding:            0.6em 0.7em;
+  gap:                0.5em 0.9em;
+  padding:            0.85em 1em;
   border:             0.08em solid var(--border);
-  border-radius:      0.4em;
-  font-size:          0.88em;
-}
-
-.SettingsHealthRow.problem
-{
-  border-color:       var(--color-error, #f00);
-  background:         rgba(255, 0, 0, 0.07);
-}
-
-.SettingsHealthRow.check
-{
-  border-color:       var(--color-warning, #d90);
-  background:         rgba(221, 153, 0, 0.07);
+  border-radius:      var(--radius);
+  background:         var(--surface);
 }
 
 .SettingsHealthLevel
 {
   flex:               0 0 auto;
-  font-size:          0.72em;
-  text-transform:     uppercase;
-  letter-spacing:     0.06em;
-  padding:            0.1em 0.5em;
-  border-radius:      0.8em;
-  border:             0.06em solid currentColor;
+  padding:            0.15em 0.6em;
+  border-radius:      0.35em;
+  background:         var(--attention);
+  color:              #ffffff;
+  font-size:          0.8em;
+  font-weight:        600;
 }
 
-.SettingsHealthLevel.problem { color: var(--color-error, #f00); }
-.SettingsHealthLevel.check   { color: var(--color-warning, #d90); }
-.SettingsHealthLevel.ok      { color: var(--color-success, #090); }
+.SettingsHealthLevel::first-letter { text-transform: uppercase; }
+.SettingsHealthLevel { display: inline-block; }
+.SettingsRisk { display: inline-block; }
+.SettingsHealthLevel.problem { background: var(--danger-bg); }
+.SettingsHealthLevel.ok      { background: var(--ok); }
 
 .SettingsHealthText
 {
-  flex:               1;
+  flex:               1 1 14em;
   min-width:          0;
 }
+
+.SettingsHealthText .SettingsRowKey { display: block; }
 
 .SettingsHealthFix
 {
   flex:               0 0 auto;
-  font-size:          0.85em;
-  font-weight:        bold;
-  cursor:             pointer;
+  color:              var(--accent-2);
+  font-weight:        600;
   white-space:        nowrap;
+  cursor:             pointer;
 }
 
-/* ---- diff ---- */
+/* ---- pending changes ---- */
 
 .SettingsDiffPane
 {
-  display:            flex;
-  flex-direction:     column;
-  gap:                0.4em;
+  flex:               0 1 auto;
+  max-height:         40%;
   overflow-y:         auto;
-  padding:            0.6em;
-  border-left:        0.08em solid var(--border);
-  background:         rgba(128, 128, 128, 0.06);
-}
-
-.SettingsDiffTitle
-{
-  font-size:          0.72em;
-  text-transform:     uppercase;
-  letter-spacing:     0.08em;
-  opacity:            0.7;
-}
-
-.SettingsDiffEmpty
-{
-  font-size:          0.82em;
-  color:              var(--text-muted, #888);
+  padding:            0.6em 1.5em;
+  border-top:         0.08em solid var(--border);
+  background:         var(--bg);
 }
 
 .SettingsDiffRow
 {
-  padding:            0.35em 0;
-  border-bottom:      0.06em solid var(--border);
-  font-size:          0.78em;
+  display:            flex;
+  flex-wrap:          wrap;
+  align-items:        baseline;
+  gap:                0.1em 1em;
+  padding:            0.4em 0;
 }
 
-.SettingsDiffHead
-{
-  display:            flex;
-  justify-content:    space-between;
-  align-items:        baseline;
-  gap:                0.4em;
-}
+.SettingsDiffHead { display: contents; }
+
+.SettingsDiffKey { font-weight: 600; }
 
 .SettingsDiffValues
 {
   display:            flex;
   flex-wrap:          wrap;
-  align-items:        baseline;
-  gap:                0.4em;
-  margin-top:         0.15em;
-}
-
-.SettingsDiffKey
-{
-  font-family:        monospace;
-  font-size:          0.95em;
+  gap:                0.6em;
   overflow-wrap:      anywhere;
 }
 
 .SettingsDiffFrom
 {
+  color:              var(--text-muted);
   text-decoration:    line-through;
-  opacity:            0.6;
 }
 
-.SettingsDiffTo
-{
-  color:              var(--color-success, #090);
-  font-weight:        bold;
-}
+.SettingsDiffRestart { color: var(--text-muted); }
 
-.SettingsDiffRestart
+.SettingsDiffRevert,
+.SettingsReview
 {
-  font-size:          0.85em;
-  color:              var(--color-warning, #d90);
-}
-
-.SettingsDiffRevert
-{
-  font-size:          0.85em;
-  background:         none;
+  padding:            0.2em 0.3em;
   border:             0;
-  color:              inherit;
-  opacity:            0.65;
+  background:         none;
+  color:              var(--accent-2);
+  font-weight:        600;
   cursor:             pointer;
-  text-decoration:    underline;
-  white-space:        nowrap;
 }
 
-.SettingsDiffRevert:hover
-{
-  opacity:            1;
-}
+.SettingsDiffRevert { order: 1; margin-left: auto; }
+
+.SettingsDiffRevert:hover,
+.SettingsReview:hover { text-decoration: underline; }
 
 .SettingsDiffNote
 {
-  margin-top:         auto;
-  font-size:          0.76em;
-  color:              var(--text-muted, #888);
+  font-size:          0.86em;
+  color:              var(--text-muted);
+}
+
+.SettingsEditorError
+{
+  padding:            0.6em 1.5em;
+  background:         var(--danger-bg);
+  color:              var(--danger-fg);
+  font-weight:        600;
+  white-space:        pre-line;
 }
 
 /* ---- save bar ---- */
@@ -5808,49 +6089,57 @@ body.DropTarget::before
 .SettingsSaveBar
 {
   display:            flex;
-  align-items:        baseline;
-  gap:                0.8em;
-  font-size:          0.85em;
+  flex-wrap:          wrap;
+  align-items:        center;
+  gap:                0.5em 0.7em;
+  padding:            0.8em 1.2em;
+  border-top:         0.08em solid var(--border);
 }
 
-.SettingsSaveCount.changed
-{
-  font-weight:        bold;
-}
+.SettingsSaveCount { color: var(--text-muted); }
+.SettingsSaveCount.changed { color: var(--text); font-weight: 600; }
 
 .SettingsSaveRestart
 {
-  color:              var(--color-warning, #d90);
+  flex:               1;
+  font-size:          0.88em;
+  color:              var(--text-muted);
 }
 
-.SettingsSaveRoundTrip
-{
-  margin-left:        auto;
-}
-
-@media (max-width: 60em)
+@container (max-width: 46em)
 {
   .SettingsShellBody
   {
-    grid-template-columns: 1fr;
-    height:             min(66vh, 34em);
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
   }
 
   .SettingsRail
   {
     flex-direction:     row;
-    flex-wrap:          wrap;
-    overflow-x:         auto;
+    overflow:           auto hidden;
+    padding:            0.5em 0.7em;
     border-right:       0;
     border-bottom:      0.08em solid var(--border);
   }
 
-  .SettingsDiffPane
-  {
-    border-left:        0;
-    border-top:         0.08em solid var(--border);
-    max-height:         11em;
-  }
+  .SettingsRail a { flex: 0 0 auto; }
+
+  .SettingsPane { padding: 1em; }
+
+  .SettingsRow { grid-template-columns: minmax(0, 1fr) auto; }
+
+  .SettingsRowControl:not(:has(.SettingsSwitch)) { grid-column: 1 / -1; align-items: stretch; }
+}
+
+@container (max-width: 30em)
+{
+  .SettingsHeader { gap: 0.6em; padding: 0.6em 0.8em; }
+  .SettingsStepBody { padding-left: 0.8em; }
+  .SettingsSaveRestart { flex-basis: 100%; }
+  .SettingsSaveRestart:empty { display: none; }
+  .SettingsSaveCount { flex: 1 1 auto; }
+  .SettingsSaveBar .SettingsButton { flex: 1; }
 }
 
 /* ================================================================

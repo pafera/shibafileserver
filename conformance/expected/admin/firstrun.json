@@ -1,4 +1,4 @@
 [
-  {"json": {"commandline": "<masked>", "configtext": "<masked>", "health": "<masked>"}, "status": 200},
+  {"json": {"commandline": "<masked>", "configtext": "<masked>", "health": "<masked>", "secretsset": [], "servedroot": "<masked>"}, "status": 200},
   {"status": 403}
 ]

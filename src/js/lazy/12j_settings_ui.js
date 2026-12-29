@@ -11,10 +11,11 @@
 //   * a CATALOGUE: one row per key with the words a person needs — a
 //     group to file it under, a sentence saying what turning it on does,
 //     a risk level, and whether changing it needs a restart;
-//   * a RAIL of categories, Health first, so a misconfiguration is
-//     stated before anyone has to know which key controls it;
-//   * a DIFF pane that is always mounted, so Save is never a leap of
-//     faith — every pending key, old → new, revertible one at a time.
+//   * a RAIL of categories: First Setup, a checklist for a new server,
+//     then Health, so a misconfiguration is stated before anyone has to
+//     know which key controls it;
+//   * a DIFF pane one click from Save, so Save is never a leap of faith —
+//     every pending key, old → new, revertible one at a time.
 //
 // Every row is rendered ONCE and hidden with `hidden`, never removed.
 // That is what keeps the diff honest: `SettingsToSave` reads every
@@ -24,6 +25,11 @@
 
 import { AddHandler, EncodeEntities } from '../04_dom.js';
 import { Q } from '../03_utils.js';
+import { T } from '../00b_i18n.js';
+import
+{
+  NextSetupStep, OpenSetupStep, RefreshSettingsSetup, SettingsIcon, SettingsSecretHTML, SettingsSetupHTML
+} from './12w_settings_setup.js';
 
 // ====================================================================
 // Reading a default-on switch the way the server does: absent is on; false, 0, "false", "off" and
@@ -88,12 +94,13 @@ export function SettingsToSave(config, inputs)
 }
 
 // ====================================================================
-// The categories, in the order the rail shows them. `health` is first on
-// purpose: what the configuration DOES is the first question, and the
-// controls that change it are the answer to the second.
+// The categories, in the order the rail shows them. After the checklist
+// comes `health` on purpose: what the configuration DOES is the first
+// question, and the controls that change it are the answer to the second.
 export const SETTINGS_GROUPS = [
-  { id: 'health',       label: '⚠ Health' },
-  { id: 'all',          label: 'All' },
+  { id: 'setup',        label: 'First Setup' },
+  { id: 'health',       label: 'Health' },
+  { id: 'all',          label: 'All settings' },
   { id: 'server',       label: 'Server' },
   { id: 'passwords',    label: 'Passwords' },
   { id: 'capabilities', label: 'Capabilities' },
@@ -104,7 +111,7 @@ export const SETTINGS_GROUPS = [
 ];
 
 // Categories that are not a list of catalogue rows.
-const SPECIAL_GROUPS = ['health', 'accounts', 'tokens'];
+const SPECIAL_GROUPS = ['setup', 'health', 'accounts', 'tokens'];
 
 // --------------------------------------------------------------------
 // The table. `key, group, label, sentence, opts`, where opts may carry:
@@ -145,14 +152,14 @@ const ROWS = [
   ['updatecheck', 'server', 'Daily Update Check', '1 = on. Asks the project site once a day whether a newer build exists.', { type: 'number', ph: '0' }],
 
   // ---- passwords ----------------------------------------------------
-  ['readpassword', 'passwords', 'Read Password',
-    'Argon2 hash. Blank means "keep the current one". Without it nobody can see a file.', { type: 'password', risk: 'careful' }],
   ['writepassword', 'passwords', 'Write Password',
-    'Argon2 hash. Blank means "keep the current one". Without it nobody can upload, rename or delete.', { type: 'password', risk: 'careful' }],
+    'See, upload, rename and delete files.', { type: 'password' }],
   ['shellpassword', 'passwords', 'Shell Password',
-    'Guards this dialog and every shell-capable route. Blank means "keep the current one".', { type: 'password', risk: 'danger' }],
+    'Open these settings and use shell features.', { type: 'password' }],
+  ['readpassword', 'passwords', 'Read Password',
+    'See and download files, but not change them.', { type: 'password' }],
   ['totpsecret', 'passwords', 'Shell 2FA Secret',
-    'Base32 secret an authenticator app holds a copy of. Blank means "keep the current one".', { type: 'password', ph: 'run: shibafileserver newtotp' }],
+    'Optional second step for the shell password: the Base32 secret an authenticator app holds a copy of.', { type: 'password', ph: 'run: shibafileserver newtotp' }],
 
   // ---- capabilities -------------------------------------------------
   ['disabledelete', 'capabilities', 'Delete disabled', 'Nobody can delete a file or folder; files stay where they are.'],
@@ -336,6 +343,13 @@ export function SettingsDiffRows(saved, config, rows)
 
     if (SettingsSameValue(from, to)) { continue; }
 
+    // A new password is named, never shown.
+    if (row.type === 'password')
+    {
+      out.push({ key: row.key, label: row.label, restart: !!row.restart, from: '', to: 'new value' });
+      continue;
+    }
+
     out.push({
       key: row.key,
       label: row.label,
@@ -376,16 +390,20 @@ function SettingsControlHTML(row, value)
   {
     let on = row.defaulton ? SettingIsOn(value) : !!value;
 
-    return '<label class="SettingsSwitch"><input type="checkbox" data-key="' + key + '"'
+    return '<label class="SettingsSwitch"><input type="checkbox" data-key="' + key + '" aria-label="' + EncodeEntities(row.label) + '"'
       + (row.numeric ? ' data-number="1"' : '') + (on ? ' checked' : '') + '></label>';
   }
 
   let type = (row.type === 'number') ? 'number' : (row.type === 'password' ? 'password' : 'text');
+  let name = ' aria-label="' + EncodeEntities(row.label) + '"';
   let shown = (row.type === 'password') ? '' : String(value === undefined || value === null ? '' : value);
   let ph    = row.ph ? ' placeholder="' + EncodeEntities(row.ph) + '"' : '';
 
-  return '<input type="' + type + '" data-key="' + key + '" value="'
-    + EncodeEntities(shown) + '"' + ph + '>';
+  let input = '<input type="' + type + '" data-key="' + key + '" value="'
+    + EncodeEntities(shown) + '"' + ph + name
+    + (type === 'password' ? ' autocomplete="new-password"' : '') + '>';
+
+  return type === 'password' ? SettingsSecretHTML(input) : input;
 }
 
 function SettingsRowHTML(row, config)
@@ -405,6 +423,7 @@ function SettingsRowHTML(row, config)
     + '<span class="SettingsRowKey">' + EncodeEntities(meta) + '</span>'
     + (row.desc ? '<span class="SettingsRowDesc">' + EncodeEntities(row.desc) + '</span>' : '')
     + '</div>'
+    + '<span class="SettingsTag" data-tag-key="' + EncodeEntities(row.key) + '"></span>'
     + '<div class="SettingsRowControl">' + SettingsControlHTML(row, config[row.key]) + hint + '</div>'
     + '</div>';
 }
@@ -444,21 +463,22 @@ function SettingsHealthHTML(health)
 }
 
 // --------------------------------------------------------------------
-function SettingsRailHTML(rows, users, tokens)
+function SettingsRailHTML(rows, health, users, tokens)
 {
-  let counts = { all: rows.length, accounts: (users || []).length, tokens: (tokens || []).length };
+  let counts = { all: rows.length, accounts: (users || []).length, tokens: (tokens || []).length, setup: '' };
 
   for (let row of rows) { counts[row.group] = (counts[row.group] || 0) + 1; }
+
+  // Health counts what needs attention, so a clean server shows no number.
+  if (health && health.length) { counts.health = health.length; }
 
   return SETTINGS_GROUPS.map(function(group)
   {
     let n = counts[group.id];
 
-    // Health carries no count of its own: the number that belongs there
-    // is how many things are wrong, and only the server knows that.
-    return '<a data-group="' + EncodeEntities(group.id) + '"'
-      + (group.id === 'health' ? ' class="health"' : '') + '>'
-      + EncodeEntities(group.label)
+    return '<a data-group="' + EncodeEntities(group.id) + '">'
+      + SettingsIcon(group.id)
+      + '<b>' + EncodeEntities(T(group.label)) + '</b>'
       + (n === undefined ? '' : '<span>' + n + '</span>')
       + '</a>';
   }).join('');
@@ -480,12 +500,12 @@ function SettingsDiffHTML(changes)
     // revert onto a line of its own.
     return '<div class="SettingsDiffRow" data-diff-key="' + EncodeEntities(change.key) + '">'
       + '<div class="SettingsDiffHead">'
-      + '<span class="SettingsDiffKey">' + EncodeEntities(change.key) + '</span>'
+      + '<span class="SettingsDiffKey">' + EncodeEntities(change.label) + '</span>'
       + '<button type="button" class="SettingsDiffRevert" data-revert-key="'
-      + EncodeEntities(change.key) + '">revert</button>'
+      + EncodeEntities(change.key) + '">Revert</button>'
       + '</div>'
       + '<div class="SettingsDiffValues">'
-      + '<span class="SettingsDiffFrom">' + EncodeEntities(change.from) + '</span>'
+      + (change.from ? '<span class="SettingsDiffFrom">' + EncodeEntities(change.from) + '</span>' : '')
       + '<span class="SettingsDiffTo">' + EncodeEntities(change.to) + '</span>'
       + (change.restart ? '<span class="SettingsDiffRestart">restart</span>' : '')
       + '</div>'
@@ -494,43 +514,62 @@ function SettingsDiffHTML(changes)
 }
 
 // ====================================================================
-/// The whole shell: search bar, rail, pane, docked diff, save bar.
+/// The whole dialog: header with the search, rail, pane, pending changes
+/// and the save bar. Only the pane scrolls, so Save is always in view.
 ///
-/// `extra.top` is pre-rendered HTML the caller owns (missing tools, the
-/// command-line note, the first-run welcome); `extra.credentials` is the
-/// two account/token sections. Neither is imported here, which is what
+/// `extra.top` and `extra.health` are pre-rendered HTML the caller owns
+/// (the command-line note, the missing tools); `extra.credentials` is the
+/// two account/token sections. None is imported here, which is what
 /// keeps this module from importing the one that imports it.
+/// `extra.closeaction` is what both ways out of the dialog run.
 export function SettingsShellHTML(config, rows, health, extra)
 {
   extra = extra || {};
 
-  let body = rows.map(function(row) { return SettingsRowHTML(row, config); }).join('');
+  let body  = rows.map(function(row) { return SettingsRowHTML(row, config); }).join('');
+  let close = EncodeEntities(extra.closeaction || 'popup.close');
 
   return '<div class="SettingsShell">'
-    + (extra.top || '')
-    + '<div class="SettingsSearchBar">'
-    + '<input type="text" class="SettingsSearchInput" autocomplete="off"'
-    + ' placeholder="' + EncodeEntities('Search ' + rows.length + ' settings — name, label or what it does…') + '">'
-    + '</div>'
+    + '<header class="SettingsHeader">'
+    + '<h2>' + EncodeEntities(T('Settings')) + '</h2>'
+    + '<label class="SettingsSearchBar">' + SettingsIcon('search')
+    + '<input type="search" class="SettingsSearchInput" autocomplete="off"'
+    + ' aria-label="Search settings" placeholder="' + EncodeEntities('Search ' + rows.length + ' settings') + '">'
+    + '</label>'
+    + '<button type="button" class="SettingsClose" data-action="' + close + '" aria-label="'
+    + EncodeEntities(T('Close')) + '">' + SettingsIcon('close') + '</button>'
+    + '</header>'
     + '<div class="SettingsShellBody">'
-    + '<nav class="SettingsRail">' + SettingsRailHTML(rows, config.users, config.tokens) + '</nav>'
+    + '<nav class="SettingsRail" aria-label="Setting categories">'
+    + SettingsRailHTML(rows, health, config.users, config.tokens) + '</nav>'
     + '<div class="SettingsPane">'
+    + SettingsSetupHTML(extra)
+    + '<button type="button" class="SettingsSetupBanner" hidden><b>'
+    + EncodeEntities(T('Finish setting up this server')) + '</b><span>'
+    + EncodeEntities(T('Save a write password so you can upload and change files.')) + '</span></button>'
+    + '<h3 class="SettingsPaneTitle"></h3>'
+    + (extra.top || '')
     + '<div class="SettingsRows">' + body + '</div>'
-    + '<div class="SettingsHealthList">' + SettingsHealthHTML(health) + '</div>'
+    + '<div class="SettingsHealthList">' + SettingsHealthHTML(health) + (extra.health || '') + '</div>'
     + '<div class="SettingsCredentialPane">' + (extra.credentials || '') + '</div>'
     + '<div class="SettingsEmptyNotice" hidden>Nothing matches that search.</div>'
     + '</div>'
-    + '<aside class="SettingsDiffPane">'
-    + '<div class="SettingsDiffTitle">Unsaved changes</div>'
+    + '</div>'
+    + '<aside class="SettingsDiffPane" id="SettingsDiffPane" aria-label="Unsaved changes" hidden>'
     + '<div class="SettingsDiffList"></div>'
-    + '<div class="SettingsDiffNote"></div>'
+    + '<div class="SettingsDiffNote">The rest of the configuration file is kept as is.</div>'
     + '</aside>'
-    + '</div>'
-    + '<div class="SettingsSaveBar">'
-    + '<span class="SettingsSaveCount">No changes</span>'
-    + '<span class="SettingsHint SettingsSaveRestart"></span>'
-    + '<span class="SettingsHint SettingsSaveRoundTrip">The rest of the file is kept as is.</span>'
-    + '</div>'
+    + '<div class="SettingsEditorError" role="alert" style="display:none;"></div>'
+    + '<footer class="SettingsSaveBar">'
+    + '<span class="SettingsSaveCount" aria-live="polite">No changes</span>'
+    + '<button type="button" class="SettingsReview" aria-expanded="false" aria-controls="SettingsDiffPane" hidden>'
+    + EncodeEntities(T('Review')) + '</button>'
+    + '<span class="SettingsSaveRestart"></span>'
+    + '<button type="button" class="SettingsButton" data-action="' + close + '">'
+    + EncodeEntities(extra.closelabel || T('Cancel')) + '</button>'
+    + '<button type="button" class="SettingsButton primary SettingsEditorSaveButton">'
+    + EncodeEntities(T('Save changes')) + '</button>'
+    + '</footer>'
     + '</div>';
 }
 
@@ -539,7 +578,7 @@ export function SettingsShellHTML(config, rows, health, extra)
 
 // --------------------------------------------------------------------
 /// Shows one category. `all` shows every catalogue row and hides the
-/// three categories that are not rows.
+/// categories that are not rows.
 function ShowSettingsGroup(group)
 {
   if (!SHELL) { return; }
@@ -548,7 +587,12 @@ function ShowSettingsGroup(group)
 
   for (let a of Q('.SettingsRail a'))
   {
-    a.classList.toggle('sel', a.getAttribute('data-group') === group);
+    let sel = a.getAttribute('data-group') === group;
+
+    a.classList.toggle('sel', sel);
+    // The rail is a sideways strip on a phone.
+    if (sel) { a.scrollIntoView({ block: 'nearest', inline: 'nearest' }); }
+    if (sel) { a.setAttribute('aria-current', 'true'); } else { a.removeAttribute('aria-current'); }
   }
 
   for (let el of Q('.SettingsPane [data-group]'))
@@ -562,7 +606,34 @@ function ShowSettingsGroup(group)
 
   if (input && input.value) { input.value = ''; }
 
+  let label = '';
+
+  for (let g of SETTINGS_GROUPS) { if (g.id === group) { label = g.label; } }
+
+  ShowSettingsPaneHead(group === 'setup' ? '' : T(label), group !== 'setup');
+  Q('.SettingsPane')[0].scrollTop = 0;
+
   SettingsEmptyNotice();
+}
+
+// --------------------------------------------------------------------
+// The pane's heading, and the pointer back to an unfinished setup.
+function ShowSettingsPaneHead(title, banner)
+{
+  let head = Q('.SettingsPaneTitle')[0];
+
+  head.textContent = title;
+  head.hidden      = !title;
+
+  // Any of these three can change files, and so may a named account.
+  let canchange = ['writepassword', 'adminpassword', 'shellpassword'].some(function(key)
+  {
+    return SHELL.secretsset.indexOf(key) !== -1;
+  }) || (SHELL.config.users || []).length > 0;
+
+  Q('.SettingsSetupBanner')[0].hidden = !banner || canchange;
+
+  for (let note of Q('.SettingsCommandLine')) { note.hidden = !title; }
 }
 
 // --------------------------------------------------------------------
@@ -577,7 +648,9 @@ function ApplySettingsSearch(query)
 
   if (!words.length) { ShowSettingsGroup(SHELL.group); return; }
 
-  for (let a of Q('.SettingsRail a')) { a.classList.remove('sel'); }
+  for (let a of Q('.SettingsRail a')) { a.classList.remove('sel'); a.removeAttribute('aria-current'); }
+
+  ShowSettingsPaneHead(T('Search results'), false);
 
   for (let el of Q('.SettingsPane [data-group]'))
   {
@@ -635,26 +708,45 @@ function RefreshSettingsDiff()
   let restarts = changes.filter(function(c) { return c.restart; }).length;
   let count    = Q('.SettingsSaveCount')[0];
   let warn     = Q('.SettingsSaveRestart')[0];
-  let note     = Q('.SettingsDiffNote')[0];
+  let review   = Q('.SettingsReview')[0];
 
-  if (count)
+  count.textContent = !changes.length ? 'No changes'
+    : (changes.length === 1 ? '1 unsaved change' : changes.length + ' unsaved changes');
+  count.classList.toggle('changed', changes.length > 0);
+
+  warn.textContent = restarts ? (restarts === 1 ? '1 needs a restart' : restarts + ' need a restart') : '';
+
+  review.hidden = !changes.length;
+  if (!changes.length) { ShowSettingsReview(false); }
+
+  let changed = {};
+
+  for (let change of changes) { changed[change.key] = true; }
+
+  for (let tag of Q('.SettingsTag'))
   {
-    count.textContent = changes.length === 1 ? '1 change' : (changes.length + ' changes');
-    count.classList.toggle('changed', changes.length > 0);
+    let key    = tag.getAttribute('data-tag-key');
+    let secret = Q('[data-key="' + key + '"]')[0];
+
+    secret = secret && secret.getAttribute('autocomplete') === 'new-password';
+
+    tag.classList.toggle('changed', !!changed[key]);
+    tag.textContent = changed[key] ? T('Changed')
+      : (secret ? (SHELL.secretsset.indexOf(key) !== -1 ? T('Set') : T('Not set')) : '');
   }
 
-  if (warn)
-  {
-    warn.textContent = restarts ? (restarts === 1 ? '1 needs a restart' : restarts + ' need a restart') : '';
-  }
+  RefreshSettingsSetup(saved, SHELL.secretsset, SHELL.config);
 
-  if (note)
-  {
-    note.textContent = changes.length
-      ? 'Saving writes ' + changes.length + ' key' + (changes.length === 1 ? '' : 's')
-        + '; the rest of the configuration file is unchanged.'
-      : '';
-  }
+  // What the last Save complained about is being edited.
+  Q('.SettingsEditorError')[0].style.display = 'none';
+}
+
+// --------------------------------------------------------------------
+/// Opens or closes the list of pending changes above the save bar.
+function ShowSettingsReview(open)
+{
+  Q('.SettingsDiffPane')[0].hidden = !open;
+  Q('.SettingsReview')[0].setAttribute('aria-expanded', String(open));
 }
 
 // --------------------------------------------------------------------
@@ -691,7 +783,7 @@ function RevertSettingsKey(key)
 /// A Health row's fix link: select that key's category, scroll its row
 /// into view and mark it, so the warning and the control are one click
 /// apart rather than two screens.
-function ShowSettingsKey(key)
+export function ShowSettingsKey(key)
 {
   if (!SHELL) { return; }
 
@@ -720,9 +812,11 @@ function ShowSettingsKey(key)
 // ====================================================================
 /// Binds the shell to the document. Called once, right after the popup
 /// is mounted, with the document the fields were drawn from.
+/// `extra.secretsset` lists the secrets the server holds, and
+/// `extra.group` is the category to open on.
 export function SettingsWireShell(config, rows, extra)
 {
-  SHELL = { config: config, rows: rows, group: 'all', extra: extra || {} };
+  SHELL = { config: config, rows: rows, group: 'all', secretsset: extra.secretsset || [] };
 
   // Delegated from stable containers: the diff list is re-rendered on
   // every keystroke, so a handler bound to its rows would not survive.
@@ -755,6 +849,85 @@ export function SettingsWireShell(config, rows, extra)
     if (link) { e.preventDefault(); ShowSettingsKey(link.getAttribute('data-fix-key')); }
   });
 
-  ShowSettingsGroup('health');
+  AddHandler('.SettingsReview', 'click', function()
+  {
+    ShowSettingsReview(Q('.SettingsDiffPane')[0].hidden);
+  });
+
+  AddHandler('.SettingsSetupBanner', 'click', function() { ShowSettingsGroup('setup'); });
+
+  AddHandler('.SettingsPane', 'click', function(e)
+  {
+    let button = e.target.closest ? e.target.closest('.SettingsReveal') : null;
+
+    if (!button) { return; }
+
+    let input = button.parentNode.querySelector('input');
+    let show  = input.type === 'password';
+
+    input.type = show ? 'text' : 'password';
+    button.setAttribute('aria-pressed', String(show));
+  });
+
+  WireSettingsSetup();
+  ShowSettingsGroup(extra.group || 'health');
   RefreshSettingsDiff();
+
+  // Nothing is open on a finished setup; otherwise the first gap is.
+  let step = ['writepassword', 'shellpassword'].filter(function(key)
+  {
+    return SHELL.secretsset.indexOf(key) === -1;
+  })[0];
+
+  OpenSetupStep(step || '', false);
+
+  // After OpenModal's own deferred focus, which picks the search box.
+  if (extra.group === 'setup' && step) { setTimeout(function() { OpenSetupStep(step, true); }, 30); }
+}
+
+// --------------------------------------------------------------------
+/// The checklist's own controls: its mirror fields write to the rows'
+/// real ones, and the diff refresh copies them back.
+function WireSettingsSetup()
+{
+  AddHandler('.SettingsSetup', 'input', function(e)
+  {
+    let key = e.target.getAttribute('data-setup-key');
+
+    // Registered before the event reaches .SettingsPane, whose refresh
+    // then reads the real field with the new value in it.
+    if (key) { Q('[data-key="' + key + '"]')[0].value = e.target.value; }
+  });
+
+  AddHandler('.SettingsSetup', 'keydown', function(e)
+  {
+    if (e.key !== 'Enter' || !e.target.getAttribute('data-setup-key')) { return; }
+
+    e.preventDefault();
+    AdvanceSettingsSetup(e.target.getAttribute('data-setup-key'));
+  });
+
+  AddHandler('.SettingsSetup', 'click', function(e)
+  {
+    let next = e.target.closest('[data-setup-next]');
+    let head = e.target.closest('button.SettingsStepHead');
+
+    if (next) { AdvanceSettingsSetup(next.getAttribute('data-setup-next')); return; }
+
+    if (head)
+    {
+      let open = head.getAttribute('aria-expanded') === 'true';
+
+      OpenSetupStep(open ? '' : head.parentNode.getAttribute('data-step'), !open);
+    }
+  });
+}
+
+function AdvanceSettingsSetup(key)
+{
+  let next = NextSetupStep(key);
+
+  OpenSetupStep(next, true);
+
+  if (!next && !Q('.SettingsReview')[0].hidden) { ShowSettingsReview(true); Q('.SettingsEditorSaveButton')[0].focus(); }
 }

@@ -12,7 +12,8 @@
       "ignore": [
         "/configtext",
         "/commandline",
-        "/health"
+        "/health",
+        "/servedroot"
       ]
     },
     {

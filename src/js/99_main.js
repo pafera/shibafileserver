@@ -598,10 +598,10 @@ export function ShowFirstRunSetup()
         <div class="SettingsField">
           <label for="SetupReadPassword">Read password</label>
           <input id="SetupReadPassword" type="password" autocomplete="new-password"
-            placeholder="leave empty for a public server">
+            placeholder="optional">
         </div>
-        <div class="SettingsHint">Optional. Set one to require a login before anyone can
-          even list these files.</div>
+        <div class="SettingsHint">Optional. A view-only password: see and download, but not
+          change. Once any password is saved, everyone has to log in to see files.</div>
 
         <div class="SettingsField">
           <label for="SetupShellPassword">Shell password</label>

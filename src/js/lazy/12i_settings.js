@@ -10,7 +10,8 @@ import { RequireAuth } from '../08_sort_view.js';
 import { RenderActionToolbar, RenderSelectionBottomBar } from '../15_render.js';
 import { RefreshCurrentFolder, RenderUploadForm } from '../16_panes.js';
 import { state } from '../state.js';
-import { SettingsCatalogue, SettingsShellHTML, SettingsToSave, SettingsWireShell } from './12j_settings_ui.js';
+import { SettingsCatalogue, SettingsShellHTML, SettingsToSave, SettingsWireShell, ShowSettingsKey } from './12j_settings_ui.js';
+import { SETTINGS_MIN_PASSWORD } from './12w_settings_setup.js';
 
 // The shell module owns these now (it needs them to draw and diff the
 // rows, and importing them back from here would close a module cycle).
@@ -59,8 +60,8 @@ function MissingToolsSectionHTML()
       + '</div>';
   }).join('');
 
-  return '<div class="SettingsSection MissingToolsSection">'
-    + '<div class="SettingsSectionTitle">⚠️ Missing optional tools</div>'
+  return '<div class="SettingsSection MissingToolsSection" data-group="health">'
+    + '<div class="SettingsSectionTitle">Missing optional tools</div>'
     + rows
     + '<div class="SettingsHint">These are optional — the server runs '
     + 'without them. Install one and restart to turn its feature back on.'
@@ -247,7 +248,7 @@ function CredentialSectionHTML(kind, entries, title, hint)
     + '<div class="CredentialRows" data-kind="' + EncodeEntities(kind) + '">' + rows + '</div>'
     + '<div class="ButtonBar" style="justify-content:flex-start;">'
     + '<a class="Color3 CredentialAddButton" data-action="settings.credential.add" data-kind="'
-    + EncodeEntities(kind) + '">➕ Add</a>'
+    + EncodeEntities(kind) + '">Add</a>'
     + '</div>'
     + '<div class="SettingsHint">' + EncodeEntities(hint) + '</div>'
     + '</div>';
@@ -491,7 +492,7 @@ function SettingsCredentialPaneHTML(config)
 {
   let sessions =
     '<div class="SettingsSection">'
-    + '<div class="SettingsSectionTitle">🚪 Sessions</div>'
+    + '<div class="SettingsSectionTitle">Sessions</div>'
     + '<div class="ButtonBar" style="justify-content:flex-start;">'
     + '<a class="Color1" data-action="settings.revokesessions">Sign out everywhere</a>'
     + '</div>'
@@ -503,7 +504,7 @@ function SettingsCredentialPaneHTML(config)
     + CredentialSectionHTML(
       'user',
       config.users,
-      '👤 Named accounts',
+      'Named accounts',
       'Each account has its own password and its own root, which is relative to the '
         + 'server root — write /Shared, not /home/me/Shared. Leave the password blank to '
         + 'keep the current one. Disabled accounts keep their password and cannot log in. '
@@ -515,7 +516,7 @@ function SettingsCredentialPaneHTML(config)
     + CredentialSectionHTML(
       'token',
       config.tokens,
-      '🔑 API tokens',
+      'API tokens',
       'For scripts rather than people. Press Generate, copy the value immediately — the '
         + 'next server start replaces it with a hash and it can never be read back. '
         + 'An empty expiry means the token never expires.'
@@ -610,7 +611,7 @@ export async function EditSettings()
   // supplied that way. Name them instead.
   let cli_keys = Object.keys(resp.commandline || {});
   let cli_note = cli_keys.length
-    ? `<div class="Pad50 Small" style="opacity:0.8;">${T('From the command line')}: ` +
+    ? `<div class="SettingsCommandLine">${T('From the command line')}: ` +
       cli_keys.map(function(k)
       {
         let v = resp.commandline[k];
@@ -620,15 +621,9 @@ export async function EditSettings()
     : '';
 
   // First run on the server's own machine: nothing is configured yet,
-  // and this dialog is how it gets configured. Say so, and say what
-  // matters most — with no write password nobody can change any file.
-  let firstrun      = !!(state.firstrun && state.localsetup);
-  let firstrun_note = firstrun
-    ? `<div class="Pad50" style="max-width:40em;">
-        <p><b>${T('Welcome — this server has not been set up yet.')}</b></p>
-        <p>${T('This is a new configuration file. Set at least a Write Password so you can upload, rename and delete; set a Shell Password to keep access to these settings afterwards. These settings are open without a password only from this machine, and only until the first password is saved.')}</p>
-      </div>`
-    : '';
+  // and this dialog is how it gets configured, so it opens on the
+  // checklist.
+  let firstrun = !!(state.firstrun && state.localsetup);
 
   // ---- the shell -------------------------------------------------------
   //
@@ -638,33 +633,28 @@ export async function EditSettings()
   // DO rather than on what they are called.
   let rows   = SettingsCatalogue();
   let health = Array.isArray(resp.health) ? resp.health : [];
-  let shell  = SettingsShellHTML(config, rows, health, {
-    top: MissingToolsSectionHTML() + firstrun_note + cli_note,
-    credentials: SettingsCredentialPaneHTML(config)
-  });
-
-  let popup_html =
-    `<div class="Pad50 Raised" style="border:0.1em outset #aaa; max-width:90vw;">
-      <div class="TitleBar">⚙ Edit the configuration file</div>
-      <div class="Pad50">
-        ${shell}
-        <div class="SettingsEditorError" style="display:none; color:var(--color-error,#f00); margin-top:0.5em;"></div>
-        <div class="ButtonBar" style="margin-top:0.5em;">
-          <a class="Color3 SettingsEditorSaveButton">💾 Save</a>
-          <button type="button" data-action="${firstrun ? 'setup.dismiss' : 'popup.close'}">${firstrun ? T('Not now') : T('Cancel')}</button>
-        </div>
-      </div>
-    </div>`;
-
-  let popupclass = Popup(popup_html, {
+  let popupclass = Popup(SettingsShellHTML(config, rows, health, {
+    top:         cli_note,
+    health:      MissingToolsSectionHTML(),
+    credentials: SettingsCredentialPaneHTML(config),
+    servedroot:  resp.servedroot,
+    closeaction: firstrun ? 'setup.dismiss' : 'popup.close',
+    closelabel:  firstrun ? T('Not now') : T('Cancel')
+  }), {
     extraclasses: 'SettingsEditorPopup',
     closeonmouseout: 0,
-    width: 'auto'
+    width: 'min(calc(100vw - 1em), 68em)',
+    height: 'min(94vh, 50em)',
+    maxHeight: '94vh',
+    overflowY: 'hidden'
   });
 
   // After the popup is mounted: the rail, the search box and the diff
   // pane all read the document rather than a returned value.
-  SettingsWireShell(config, rows);
+  SettingsWireShell(config, rows, {
+    secretsset: resp.secretsset,
+    group:      firstrun ? 'setup' : 'health'
+  });
 
   // ---- save handler ----------------------------------------------------
   AddHandler('.SettingsEditorSaveButton', 'click', async function()
@@ -672,6 +662,23 @@ export async function EditSettings()
     let error_el = Q('.SettingsEditorError')[0];
 
     let new_config = SettingsToSave(config, Q('[data-key]'));
+
+    // The same floor /_fileapi/setup puts under a first password.
+    if (firstrun)
+    {
+      for (let key of ['writepassword', 'shellpassword', 'readpassword'])
+      {
+        let length = [...(new_config[key] || '')].length;
+
+        if (length && length < SETTINGS_MIN_PASSWORD)
+        {
+          ShowSettingsKey(key);
+          error_el.style.display = 'block';
+          error_el.textContent   = T('This password is too short. Use at least 8 characters.');
+          return;
+        }
+      }
+    }
 
     // The two credential tables, from their own sections. Written
     // unconditionally — including as an empty array — because removing
@@ -738,13 +745,13 @@ export async function EditSettings()
       Toast('⚠ ' + result.message + ' ' + result.ignoredkeys.join(', '), 8000);
       CloseThisPopup(popupclass);
     }
-    else if (firstrun)
+    else if (firstrun && ['writepassword', 'shellpassword', 'readpassword'].some(function(key) { return new_config[key]; }))
     {
       // A saved password bumped the epoch and closed the first-run door,
       // so everything this page was drawn for has changed. Reloading is
       // the one way to redraw it from what the server now says.
       try { localStorage.setItem('shiba.ui.setupDismissed', '1'); } catch (err) { /* private mode */ }
-      Toast('✅ Settings saved. Log in with the password you just set.', 4000);
+      Toast('✅ Settings saved. Log in with the password you just set. HTTPS turns on when the server restarts.', 6000);
       CloseThisPopup(popupclass);
       setTimeout(function() { location.reload(); }, 1500);
     }

@@ -175,15 +175,35 @@ fn health_row(level: &str, key: &str, text: &str, fix: &str) -> json::Value {
     json!({"level": level, "key": key, "text": text, "fix": fix})
 }
 
+/// Whether the file or the command line gives this secret a value, directly or
+/// through its `…file` key.
+fn secret_is_set(context: &Context, document: &json::Value, key: &str) -> bool {
+    let overlay = context.config().cli_overlay
+    let file_key = format("{key}file")
+    !text_key(document, key).is_empty() || !text_key(document, &file_key).is_empty() ||
+        overlay.get(key).is_some() ||
+        overlay.get(&file_key).is_some()
+}
+
+/// The names of the shared secrets that are set, computed before redaction: the
+/// form shows "set" or "not set" and never the value.
+fn secrets_set(context: &Context, document: &json::Value) -> Vec<json::Value> {
+    let mut names: Vec<json::Value> = Vec::new()
+    for key in SHARED_PASSWORD_KEYS {
+        if secret_is_set(context, document, key) {
+            names.push(json::Value::text(key))
+        }
+    }
+    if secret_is_set(context, document, "totpsecret") {
+        names.push(json::Value::text("totpsecret"))
+    }
+    names
+}
+
 /// The settings form's health list, computed before redaction.
 fn settings_health(context: &Context, document: &json::Value) -> Vec<json::Value> {
     let mut rows: Vec<json::Value> = Vec::new()
-    let config = context.config()
-    let write_set = !text_key(document, "writepassword").is_empty() ||
-        !text_key(document, "writepasswordfile").is_empty() ||
-        config.cli_overlay.get("writepassword").is_some() ||
-        config.cli_overlay.get("writepasswordfile").is_some()
-    if !write_set {
+    if !secret_is_set(context, document, "writepassword") {
         rows.push(
             health_row(
                 "check",
@@ -243,7 +263,8 @@ pub fn setflags(_context: &Context, request: &mut Request) -> Response {
 }
 
 /// `GET /_fileapi/getconfig`: the config file with every secret blanked, the
-/// command line this process was started with, and the health rows.
+/// command line this process was started with, the health rows, which secrets
+/// are set, and the folder being served.
 pub fn getconfig(context: &Context, request: &mut Request) -> Response {
     if !may_manage(context, request) {
         return Response::error(
@@ -280,11 +301,15 @@ pub fn getconfig(context: &Context, request: &mut Request) -> Response {
         )
     }
     let rows = settings_health(context, &document)
+    let secrets = secrets_set(context, &document)
+    let root = context.config().serverroot
     redact(&mut document)
     let object = json!({
         "configtext": &json::to_string_pretty(&document),
         "commandline": command_line_values(context),
         "health": rows,
+        "secretsset": secrets,
+        "servedroot": root,
     })
     Response::json(200, &object)
 }

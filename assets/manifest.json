@@ -1,5 +1,5 @@
 {
-  "sources": "b89f3635871ffac9",
+  "sources": "e07dbb208be6a13e",
   "index.js": [
     "src/js/00_globals.js",
     "src/js/00a_actions.js",
@@ -66,11 +66,12 @@
     "src/js/lazy/12t_versions.js",
     "src/js/lazy/12u_accounts.js",
     "src/js/lazy/12v_archivebrowse.js",
+    "src/js/lazy/12w_settings_setup.js",
     "src/js/lazy/16b_viewmodes_render.js",
     "src/js/lazy/index.js"
   ],
   "outputs": {
-    "index.js": "3c14f32c735de5fa",
-    "lazy.js": "b067a7c56d8d9e58"
+    "index.js": "90e75aa0d05517a2",
+    "lazy.js": "ee3005303e036da6"
   }
 }
