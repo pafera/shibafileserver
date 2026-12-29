@@ -20,6 +20,8 @@ use pkg::config::persist
 use pkg::crypto
 use pkg::features::audit
 use pkg::features::page
+use pkg::fsops::progress::Meter
+use pkg::fsops::progress::Tally
 use pkg::fsops::reserved::Audience
 use pkg::fsops::resolve
 use pkg::fsops::trash
@@ -367,7 +369,7 @@ const HASH_UNREADABLE: &str = "Could not read the file"
 /// Hashes `path` with its size and mtime read after the read, and checked
 /// against a `stat` taken before it, so a record never pairs a digest with
 /// another version's metadata. One retry if it changed.
-fn hash_settled(path: &str) -> Result<Hashed, &'static str> {
+fn hash_settled(path: &str, meter: &mut Meter) -> Result<Hashed, &'static str> {
     for attempt in 0..2 {
         let Ok(before) = fs::stat(path) else {
             return Err(HASH_UNREADABLE)
@@ -375,7 +377,14 @@ fn hash_settled(path: &str) -> Result<Hashed, &'static str> {
         if !before.is_file() {
             return Err(HASH_UNREADABLE)
         }
-        let digest = crypto::sha256_file(path, 0).ok_or(HASH_UNREADABLE)?
+        let digest = crypto::sha256_file_with(
+            path,
+            0,
+            &mut fn(count) {
+                meter.bytes(count)
+                !meter.gone()
+            },
+        ).ok_or(HASH_UNREADABLE)?
         let Ok(after) = fs::stat(path) else {
             return Err(HASH_UNREADABLE)
         }
@@ -541,6 +550,15 @@ fn run_action(
     let mut rows: Vec<json::Value> = Vec::new()
     let mut mismatches = 0
     let mut recorded: Vec<String> = Vec::new()
+    let mut meter = Meter::new(Some(emitter), "hash")
+    let mut expected = Tally::zero()
+    for target in targets {
+        expected.files += 1
+        if let Ok(meta) = fs::stat(&target.1) {
+            expected.bytes = expected.bytes.saturating_add(meta.len())
+        }
+    }
+    meter.expect(expected)
     let mut index = 0
     while index < total {
         if emitter.is_closed() {
@@ -560,7 +578,9 @@ fn run_action(
                 resolve::display_path(serverroot, &path),
             ),
         )
-        let hashed = match hash_settled(&path) {
+        let hashing = hash_settled(&path, &mut meter)
+        meter.file()
+        let hashed = match hashing {
             Ok(found) => found
             Err(why) => {
                 let row = json!({
@@ -629,6 +649,7 @@ fn run_action(
             )
         }
     }
+    meter.finish()
     if recording {
         flush(true)
         if !recorded.is_empty() {
@@ -726,7 +747,7 @@ fn hash_settled_pairs_the_digest_with_the_files_metadata() {
     let root = scratch("checksums-hash")
     let path = format("{root}/a.txt")
     assert(fs::write_file(&path, b"abc", 420).is_ok(), "a file")
-    let Ok(hashed) = hash_settled(&path) else {
+    let Ok(hashed) = hash_settled(&path, &mut Meter::silent()) else {
         assert(false, "a readable file hashes")
         return
     }
@@ -735,7 +756,7 @@ fn hash_settled_pairs_the_digest_with_the_files_metadata() {
         hashed.sha256 == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
         "sha256",
     )
-    assert(hash_settled(&root).is_err(), "a directory is not hashed")
+    assert(hash_settled(&root, &mut Meter::silent()).is_err(), "a directory is not hashed")
 }
 
 #[test]

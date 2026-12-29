@@ -7,6 +7,7 @@ import { CloseModal, OpenModal, Parent } from '../06_popup.js';
 import { RequireAuth } from '../08_sort_view.js';
 import { ConfirmPermanentDelete, PermanentDeleteFiles } from '../10_fileops.js';
 import { DismissBackgroundTask, OpenStreamingTask } from '../11_streamtask.js';
+import { ProgressPanel } from '../11a_progress.js';
 import { OfferBatchRetry } from '../16_panes.js';
 import { ShowConflictDialog } from '../18_conflicts.js';
 import { state } from '../state.js';
@@ -87,6 +88,7 @@ export async function ShowRecycleBin()
         <span class="RecycleBinCount"></span>
         <a class="RecycleBinExit" title="${EncodeEntities(T('Close (Esc)'))}">\u2715</a>
       </div>
+      <div class="RecycleBinProgress"></div>
       <div class="RecycleBinBody">
         <div class="RecycleBinSpinner">\u23F3 ${T('Scanning for deleted files\u2026')}</div>
       </div>
@@ -126,6 +128,10 @@ export async function ShowRecycleBin()
     RenderRecycleBin(overlay, entries.slice().sort((a, b) => b.deleted_at - a.deleted_at));
   }
 
+  let progress = ProgressPanel();
+
+  overlay.querySelector('.RecycleBinProgress').appendChild(progress.el);
+
   let exitcode = await StreamAPI(
     '/_fileapi/listtrash',
     { stream: 1 },
@@ -139,6 +145,8 @@ export async function ShowRecycleBin()
           spinner.textContent = '\u23F3 ' + text;
         }
       },
+
+      onProgress: progress.update,
 
       onResults: function(rows)
       {
@@ -177,6 +185,8 @@ export async function ShowRecycleBin()
   {
     return;
   }
+
+  progress.hide();
 
   if (anyerror && !entries.length)
   {
@@ -598,6 +608,7 @@ async function RunUndelete(files, title, successmessage)
     {
       onJob:      function(id) { task.jobid = id; },
       onInfo:     function(t) { task.info(t); },
+      onProgress: function(v) { task.progress(v); },
       onError:    function(t) { anyerror = true; task.error(t); },
       onConflict: function(obj) { conflicts = obj; },
     },

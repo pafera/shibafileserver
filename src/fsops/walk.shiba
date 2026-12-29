@@ -1,4 +1,3 @@
-use std::sync::Arc
 //! The directory walker every scanning endpoint shares.
 //!
 //! `std::walk` does the traversal (iterative, so a deep tree cannot overflow
@@ -12,12 +11,16 @@ use std::sync::Arc
 //!
 //! A symbolic link is never followed: it is neither a directory to descend into
 //! nor a file to read, but its size and mtime are the target's.
+use std::sync::Arc
 use std::sync::atomic::AtomicBool
+use std::sync::atomic::AtomicUsize
 use std::time::Duration
+use std::time::Instant
 
 use pkg::fsops::folderpolicy
 use pkg::fsops::names
 use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
 use pkg::sys::fs
 
 /// One row of a listing, as the scanning endpoints report it.
@@ -107,45 +110,9 @@ impl Walker {
     /// A walk over `root`, which must be a directory the caller has already
     /// resolved. The root itself is the first entry, as `WalkDir` yields it.
     pub fn new(root: &str, options: WalkOptions) -> Walker {
-        let mut builder = std::walk::WalkBuilder::new(root)
-        // The policy below is the only filter: no dot, ignore or git rules.
-        builder.hidden(false)
-        builder.ignore(false)
-        builder.parents(false)
-        builder.git_ignore(false)
-        builder.git_global(false)
-        builder.git_exclude(false)
-        if options.max_depth > 0 {
-            builder.max_depth(options.max_depth)
-        }
-        if options.max_entries > 0 {
-            builder.max_entries(options.max_entries)
-        }
-        if options.max_seconds > 0 {
-            builder.max_time(Duration::from_secs(options.max_seconds))
-        }
-        if let Some(flag) = &options.cancel {
-            builder.cancel(Arc::clone(flag))
-        }
-        let mut inner = builder.build()
-        let audience = options.audience
-        let include_hidden = options.include_hidden
-        let prune_soft_deleted = options.prune_soft_deleted
-        inner.filter_entry(
-            move fn(entry) {
-                let name = entry.file_name().unwrap_or("")
-                if folderpolicy::excluded(entry.path_str(), entry.is_dir(), audience) {
-                    return false
-                }
-                if prune_soft_deleted && names::is_soft_deleted(name) {
-                    return false
-                }
-                include_hidden || !name.starts_with(".")
-            },
-        )
         Walker {
             root: root.to_string(),
-            inner,
+            inner: open(root, &options),
             options,
             last_dir: false,
         }
@@ -215,6 +182,111 @@ impl Walker {
             self.inner.skip_current_dir()
         }
     }
+}
+
+/// The walk `options` describe, over `root`.
+fn open(root: &str, options: &WalkOptions) -> std::walk::Walk {
+    let mut builder = std::walk::WalkBuilder::new(root)
+    // The policy below is the only filter: no dot, ignore or git rules.
+    builder.hidden(false)
+    builder.ignore(false)
+    builder.parents(false)
+    builder.git_ignore(false)
+    builder.git_global(false)
+    builder.git_exclude(false)
+    if options.max_depth > 0 {
+        builder.max_depth(options.max_depth)
+    }
+    if options.max_entries > 0 {
+        builder.max_entries(options.max_entries)
+    }
+    if options.max_seconds > 0 {
+        builder.max_time(Duration::from_secs(options.max_seconds))
+    }
+    if let Some(flag) = &options.cancel {
+        builder.cancel(Arc::clone(flag))
+    }
+    let mut inner = builder.build()
+    let audience = options.audience
+    let include_hidden = options.include_hidden
+    let prune_soft_deleted = options.prune_soft_deleted
+    inner.filter_entry(
+        move fn(entry) {
+            let name = entry.file_name().unwrap_or("")
+            admits(
+                entry.path_str(),
+                name,
+                entry.is_dir(),
+                audience,
+                include_hidden,
+                prune_soft_deleted,
+            )
+        },
+    )
+    inner
+}
+
+/// Counts the folders a [`Walker`] with `options` would pass, `root` included,
+/// into `found` as it goes. False when it was stopped before the end.
+///
+/// Meant to run ahead of that walk, so it is not one of its own: it only lists
+/// folders and never looks at a file, and a folder counts from the moment its
+/// parent is listed.
+pub fn count_folders(root: &str, options: WalkOptions, found: &AtomicUsize) -> bool {
+    let started = Instant::now()
+    let limit = Duration::from_secs(options.max_seconds)
+    let mut pending: Vec<String> = Vec::new()
+    pending.push(root.to_string())
+    found.fetch_add(1)
+    while let Some(current) = pending.pop() {
+        if let Some(flag) = &options.cancel {
+            if flag.load() {
+                return false
+            }
+        }
+        if options.max_seconds > 0 && started.elapsed() > limit {
+            return false
+        }
+        for entry in fs::read_dir(&current).unwrap_or_default() {
+            if entry.kind != 2 {
+                continue
+            }
+            let Ok(name) = String::from_utf8(entry.name) else {
+                continue
+            }
+            let path = resolve::join(&current, &name)
+            if admits(
+                &path,
+                &name,
+                true,
+                options.audience,
+                options.include_hidden,
+                options.prune_soft_deleted,
+            ) {
+                found.fetch_add(1)
+                pending.push(path)
+            }
+        }
+    }
+    true
+}
+
+/// Whether a walk visits the entry `name` at `path`: the prune policy.
+fn admits(
+    path: &str,
+    name: &str,
+    is_dir: bool,
+    audience: Audience,
+    include_hidden: bool,
+    prune_soft_deleted: bool,
+) -> bool {
+    if folderpolicy::excluded(path, is_dir, audience) {
+        return false
+    }
+    if prune_soft_deleted && names::is_soft_deleted(name) {
+        return false
+    }
+    include_hidden || !name.starts_with(".")
 }
 
 /// `(flags, size, modified)` for `path`, from the metadata of its target.

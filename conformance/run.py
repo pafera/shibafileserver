@@ -518,6 +518,7 @@ def play(path, binary, label):
             server.last_result = result
             captured(server, step)
             result = masked(result, step.get("ignore", []))
+            result = without_progress(result)
             result = normalise(result, step.get("normalize", case_normalize))
             seen.append(observed(step, decoded(result, step.get("decode")), server))
         return seen, problems
@@ -552,6 +553,19 @@ def read_recording(path):
             return json.load(handle)
     except FileNotFoundError:
         raise HarnessFault("no recording {}; use --record".format(path))
+
+
+def without_progress(result):
+    """Drops the `p` lines of an NDJSON stream.
+
+    How many there are depends on how fast the machine is: an operation that
+    is over within a fifth of a second sends none.
+    """
+    status, headers, body = result
+    if "ndjson" not in (header_of(headers, "Content-Type") or "") or b'"t":"p"' not in body:
+        return result
+    lines = body.split(b"\n")
+    return status, headers, b"\n".join(l for l in lines if not l.startswith(b'{"t":"p"'))
 
 
 def run_case(relative, path, options, candidate):

@@ -80,6 +80,7 @@ async function RunChecksumAction(action, title)
     { action: action, files: files },
     {
       onInfo:    function(t) { task.info(t); },
+      onProgress: function(v) { task.progress(v); },
       onResults: function(list) { rows = rows.concat(list); },
       onSummary: function(v) { summary = v; },
       // Per-item errors are already carried in the rows, so they are

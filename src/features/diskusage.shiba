@@ -18,6 +18,7 @@ use pkg::features::page
 use pkg::fsops::folderpolicy
 use pkg::fsops::names
 use pkg::fsops::naming
+use pkg::fsops::progress::Meter
 use pkg::fsops::reserved::Audience
 use pkg::fsops::resolve
 use pkg::fsops::trash
@@ -144,6 +145,9 @@ fn measure(fullpath: &str, audience: Audience, emitter: Option<&Emitter>, dirpat
         return usage
     }
     let now = time::now_unix()
+    let mut meter = Meter::new(emitter, "scan")
+    meter.scan(fullpath, walk::WalkOptions::new(true, audience))
+    meter.folder()
     for child in listing {
         // Nobody is waiting for the rest; what is finished is remembered.
         if let Some(found) = emitter {
@@ -166,11 +170,13 @@ fn measure(fullpath: &str, audience: Audience, emitter: Option<&Emitter>, dirpat
             if let Some(found) = emitter {
                 found.info(&format("Measuring {name}…"))
             }
-            let found = dirsizes::measure(&childpath, audience, emitter)
+            let found = dirsizes::measure(&childpath, audience, &mut meter)
             usage.age = usage.age.max(now - found.at)
             found.size
         } else {
             entryflags |= IS_FILE
+            meter.bytes(metadata.len())
+            meter.file()
             metadata.len()
         }
         if metadata.is_symlink() {
@@ -187,6 +193,7 @@ fn measure(fullpath: &str, audience: Audience, emitter: Option<&Emitter>, dirpat
             }
         }
     }
+    meter.finish()
     sort_by_size(&mut usage.rows)
     usage
 }
@@ -364,12 +371,26 @@ fn collect_trash(
     options.prune_soft_deleted = false
     options.max_entries = TRASH_MAX_ENTRIES
     options.max_seconds = TRASH_MAX_SECONDS
+    let mut counted = walk::WalkOptions::new(true, audience)
+    counted.prune_soft_deleted = false
+    counted.max_entries = TRASH_MAX_ENTRIES
+    counted.max_seconds = TRASH_MAX_SECONDS
+    let mut meter = Meter::new(emitter, "scan")
+    meter.scan(fullpath, counted)
     let mut walker = walk::Walker::new(fullpath, options)
     loop {
         let Some(entry) = walker.next() else {
             break
         }
+        if meter.gone() {
+            break
+        }
         if !names::is_soft_deleted(&entry.name) {
+            if entry.is_dir {
+                meter.folder()
+            } else {
+                meter.file()
+            }
             continue
         }
         // A trashed directory is listed, restored and purged as ONE unit, so
@@ -379,8 +400,9 @@ fn collect_trash(
             walker.skip_current()
         }
         let size = if entry.is_dir {
-            dirsizes::measure(&entry.path, audience, emitter).size
+            dirsizes::measure(&entry.path, audience, &mut meter).size
         } else {
+            meter.file()
             entry.size
         }
         let deleted_at = match entry.is_dir {
@@ -407,6 +429,7 @@ fn collect_trash(
         }
         list.rows.push(row)
     }
+    meter.finish()
     list.truncated = walker.truncated()
     list.rows.sort_by(fn(left, right) { right.deleted_at.cmp(&left.deleted_at) })
     list

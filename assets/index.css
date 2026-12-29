@@ -4811,6 +4811,87 @@ body.DropTarget::before
 .StreamStatus.StreamOk      { background-color: rgba(40, 130, 70, 0.5); }
 .StreamStatus.StreamFailed  { background-color: rgba(150, 50, 50, 0.5); }
 
+/* How far a long operation is (11a_progress.js), on any screen that waits
+   for one. Colours come from the text around it: the streaming overlay is
+   dark in every theme, the others are not. */
+.WorkProgress
+{
+  flex:               0 0 auto;
+}
+
+.WorkProgress[hidden] { display: none; }
+
+.WorkProgressBar
+{
+  height:             0.6em;
+  border-radius:      0.3em;
+  overflow:           hidden;
+  background-color:   color-mix(in srgb, currentColor 18%, transparent);
+}
+
+.WorkProgressFill
+{
+  display:            block;
+  width:              0;
+  height:             100%;
+  border-radius:      inherit;
+  background-color:   #4caf68;
+  transition:         width 0.2s linear;
+}
+
+/* No total yet: something is happening, and that is all it says. */
+.WorkProgressUnknown .WorkProgressFill
+{
+  width:              30%;
+  transition:         none;
+  animation:          WorkProgressSlide 1.6s ease-in-out infinite alternate;
+}
+
+@keyframes WorkProgressSlide
+{
+  from  { transform: translateX(0); }
+  to    { transform: translateX(233%); }
+}
+
+@media (prefers-reduced-motion: reduce)
+{
+  .WorkProgressUnknown .WorkProgressFill
+  {
+    width:            100%;
+    opacity:          0.4;
+    animation:        none;
+  }
+}
+
+.WorkProgressLine
+{
+  display:            flex;
+  flex-wrap:          wrap;
+  gap:                0.2em 1em;
+  padding-top:        0.35em;
+  font-size:          0.95em;
+  font-variant-numeric: tabular-nums;
+}
+
+.WorkProgressText { flex: 1 1 auto; }
+
+.WorkProgressPct  { font-weight: bold; }
+
+.WorkProgressETA:empty,
+.WorkProgressPct:empty { display: none; }
+
+.DiskUsageProgress .WorkProgress,
+.DuplicatesProgress .WorkProgress,
+.RecycleBinProgress .WorkProgress,
+.WholeTreeProgressBar .WorkProgress
+{
+  padding:            0.6em 0.9em;
+}
+
+.BackgroundTaskProgress { font-variant-numeric: tabular-nums; }
+
+.BackgroundTaskProgress:empty { display: none; }
+
 /* Optional per-file checklist above the log: one row per file with a
    status mark (⏳ pending → 🔄 active → ✅ done / ❌ error). Bounded so a
    large selection scrolls here instead of pushing the log off-screen. */
@@ -9640,13 +9721,17 @@ html { scroll-padding-top: 4.5em; }
 {
   display:            flex;
   align-items:        center;
-  gap:                0.6em;
-  padding:            0 0.4em 0.8em;
+  gap:                0.4em;
+  padding:            0 0.3em 0.8em;
   font-size:          1.05em;
   font-weight:        700;
 }
 
 .SidebarBrand img { width: 1.9em; height: 1.9em; }
+
+.SidebarBrand .MenuRowName { white-space: nowrap; }
+
+.SidebarHide { margin: 0 -0.4em 0 -0.3em; font-size: 0.95em; color: var(--text-muted); }
 
 .SidebarHeading
 {
@@ -10020,9 +10105,15 @@ html { scroll-padding-top: 4.5em; }
 
 @media (min-width: 900px)
 {
-  body { padding-left: calc(var(--sidebar-width) + 0.8em); }
+  :where(html:not(.SidebarHidden)) body { padding-left: calc(var(--sidebar-width) + 0.8em); }
 
-  .SelectionBottomBar { left: var(--sidebar-width); }
+  :where(html:not(.SidebarHidden)) .SelectionBottomBar { left: var(--sidebar-width); }
+
+  /* Moved off the page rather than removed: the menus that open beside
+     one of its rows still need the row to have a place. */
+  .SidebarHidden .Sidebar { transform: translateX(-102%); visibility: hidden; }
+
+  .SidebarHidden .DrawerButton { display: inline-flex; align-items: center; justify-content: center; }
 }
 
 @media (min-width: 1100px)
@@ -10040,6 +10131,8 @@ html { scroll-padding-top: 4.5em; }
   .DrawerButton { display: inline-flex; align-items: center; justify-content: center; }
 
   .SidebarNarrowOnly { display: flex; }
+
+  .SidebarHide { display: none; }
 
   .MenuSearch kbd { display: none; }
 

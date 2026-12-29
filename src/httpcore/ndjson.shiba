@@ -99,6 +99,34 @@ impl Emitter {
             None => false
         }
     }
+    /// Whether the user cancelled the job this emitter narrates. A response has
+    /// no such signal: its client leaving can also be a lost connection.
+    pub fn is_cancelled(&self) -> bool {
+        match &self.job {
+            Some(id) => jobs::is_cancelled(id)
+            None => false
+        }
+    }
+    /// A second emitter for the same client.
+    pub fn share(&self) -> Emitter {
+        Emitter {
+            tx: self.tx.clone(),
+            closed: self.closed.clone(),
+            job: self.job.clone(),
+            code: self.code.clone(),
+        }
+    }
+    /// How far the operation is (`t: p`); see [`pkg::fsops::progress`].
+    ///
+    /// Each line replaces the one before, so a job keeps only the newest and
+    /// its log holds none of them.
+    pub fn progress(&self, fields: &json::Value) {
+        let line = json::to_string(&json!({"t": "p", "v": fields}))
+        match &self.job {
+            Some(id) => jobs::progress(id, &line)
+            None => self.push(&line)
+        }
+    }
     /// Pushes one already-serialized line.
     ///
     /// A send error means the client disconnected, which is not a failure of
@@ -610,12 +638,17 @@ fn follow_job(emitter: Emitter, id: &str, offset: usize, at_start: bool) {
     if sent_done {
         return
     }
+    if let Some(line) = &snap.progress {
+        emitter.raw(line)
+    }
     let Some(mut live) = snap.live else {
         let _ = catch_up(&emitter, id, &mut cursor)
         return
     }
     loop {
         match live.recv_timeout(WATCH_IDLE) {
+            // Not in the log, so it has no place in the count.
+            Ok(line) if line.seq == jobs::UNLOGGED => emitter.raw(&line.text)
             Ok(line) => {
                 if line.seq > cursor && catch_up(&emitter, id, &mut cursor) {
                     return
@@ -785,6 +818,26 @@ fn test_watcher(id: &str, at_start: bool) -> Receiver<Vec<u8>> {
     let first = String::from_utf8(rx.recv().unwrap()).unwrap()
     assert(first.contains("\"t\":\"j\""), "the job line comes first")
     rx
+}
+
+#[test]
+fn progress_reaches_a_watcher_but_not_the_log() {
+    jobs::reset_for_test()
+    let id = jobs::create("test", "progress")
+    let emitter = Emitter::for_job(&id, Arc::new(AtomicBool::new(false)))
+    emitter.info("before")
+    emitter.progress(&json!({"files": 1}))
+    emitter.progress(&json!({"files": 2}))
+    let rx = test_watcher(&id, false)
+    let next = fn() { String::from_utf8(rx.recv().unwrap()).unwrap() }
+    assert(next().contains("before"), "the replay")
+    assert(next().contains("\"files\":2"), "then only the newest progress")
+    emitter.progress(&json!({"files": 3}))
+    assert(next().contains("\"files\":3"), "live progress")
+    emitter.info("after")
+    assert(next().contains("after"), "and it does not disturb the lines around it")
+    assert_eq(jobs::snapshot(&id).unwrap().emitted, 2, "the log holds the two lines")
+    emitter.done(0)
 }
 
 #[test]

@@ -13,6 +13,8 @@ use pkg::config::paths
 use pkg::features::page
 use pkg::fsops::names
 use pkg::fsops::naming
+use pkg::fsops::progress::Meter
+use pkg::fsops::progress::Tally
 use pkg::fsops::reserved::Audience
 use pkg::fsops::resolve
 use pkg::fsops::upload
@@ -218,12 +220,21 @@ fn compress_one(
             }
         }
     }
+    let mut meter = Meter::new(Some(emitter), "compress")
+    for source in &sources {
+        meter.count(&source.disk, true)
+    }
     let staging = naming::temp_sibling(&target, "compress")
     let packed = if matches_zip(kind) {
-        write_zip(&sources, &staging)
+        write_zip(&sources, &staging, &mut meter)
     } else {
-        write_tar_gz(&sources, &staging)
+        write_tar_gz(&sources, &staging, &mut meter)
     }
+    if meter.stopped() {
+        let _ = fs::unlink(&staging)
+        return -2
+    }
+    meter.finish()
     let packed = match packed {
         Ok(found) => found
         Err(why) => {
@@ -311,22 +322,30 @@ impl zipwrite::ChunkSink for FileSink {
 }
 
 /// Writes `sources` as a ZIP at `path`.
-fn write_zip(sources: &[zipwrite::Source], path: &str) -> Result<usize, String> {
+fn write_zip(sources: &[zipwrite::Source], path: &str, meter: &mut Meter) -> Result<usize, String> {
     let file = fs::create_new(path, FILE_MODE).map_err(fn(why) { why.to_string() })?
     let mut sink = FileSink { file }
-    if !zipwrite::write_archive(sources, &mut sink) {
+    if !zipwrite::write_archive_with(sources, &mut sink, meter) {
         return Err("could not write the archive")
     }
     Ok(sources.len())
 }
 
 /// Writes `sources` as a tar.gz at `path`, answering how many entries landed.
-fn write_tar_gz(sources: &[zipwrite::Source], path: &str) -> Result<usize, String> {
+fn write_tar_gz(sources: &[zipwrite::Source], path: &str, meter: &mut Meter) -> Result<
+    usize,
+    String,
+> {
     let mut builder = flate::tar::Builder::new()
     let mut count = 0
     for source in sources {
-        count += append_tree(&mut builder, &source.disk, &source.entry)
+        count += append_tree(&mut builder, &source.disk, &source.entry, meter)
     }
+    if meter.stopped() {
+        return Ok(count)
+    }
+    // One step, with nothing to count inside it.
+    meter.turn_to("pack")
     let tar = builder.finish()
     let gz = flate::gzip::compress(tar.as_slice(), LEVEL)
     match fs::write_file(path, gz.as_slice(), FILE_MODE) {
@@ -336,7 +355,15 @@ fn write_tar_gz(sources: &[zipwrite::Source], path: &str) -> Result<usize, Strin
 }
 
 /// Appends `disk` under `entry`, recursing into directories.
-fn append_tree(builder: &mut flate::tar::Builder, disk: &str, entry: &str) -> usize {
+fn append_tree(
+    builder: &mut flate::tar::Builder,
+    disk: &str,
+    entry: &str,
+    meter: &mut Meter,
+) -> usize {
+    if meter.stopped() {
+        return 0
+    }
     let Ok(meta) = fs::lstat(disk) else {
         return 0
     }
@@ -351,8 +378,14 @@ fn append_tree(builder: &mut flate::tar::Builder, disk: &str, entry: &str) -> us
             let Ok(name) = String::from_utf8(item.name.clone()) else {
                 continue
             }
-            count += append_tree(builder, &format("{disk}/{name}"), &format("{entry}/{name}"))
+            count += append_tree(
+                builder,
+                &format("{disk}/{name}"),
+                &format("{entry}/{name}"),
+                meter,
+            )
         }
+        meter.folder()
         return count
     }
     if meta.is_symlink() {
@@ -368,6 +401,8 @@ fn append_tree(builder: &mut flate::tar::Builder, disk: &str, entry: &str) -> us
         return 0
     }
     builder.append_file(entry, data.as_slice(), FILE_MODE, u64::saturating_from(mtime))
+    meter.bytes(meta.len())
+    meter.file()
     1
 }
 
@@ -426,12 +461,14 @@ fn extract_one(
         stem = "extracted"
     }
     let mut declared: u64 = 0
+    let mut regular = 0
     let mut index = 0
     while index < reader.len() {
         let entry = reader.entry(index)
         index += 1
         if archive::is_regular(&entry.kind) {
             declared += entry.size
+            regular += 1
         }
     }
     if maxbytes > 0 && declared > u64::saturating_from(maxbytes) {
@@ -476,11 +513,23 @@ fn extract_one(
         emitter.err(&format("Could not create a staging folder: {}", why.message()))
         return -1
     }
-    let Ok(written) = write_entries(emitter, &reader, &staging, disallowed) else {
+    let mut meter = Meter::new(Some(emitter), "extract")
+    meter.expect(
+        Tally {
+            dirs: reader.len() - regular,
+            files: regular,
+            bytes: declared,
+        },
+    )
+    let Ok(written) = write_entries(emitter, &reader, &staging, disallowed, &mut meter) else {
         let _ = fs::remove_tree(&staging)
+        if meter.stopped() {
+            return -2
+        }
         emitter.err("Nothing was extracted: the partial output was discarded.")
         return -1
     }
+    meter.finish()
     let published = match existing {
         Ok(_) => publish_tree(emitter, &staging, &destination, serverroot)
         Err(_) => {
@@ -501,12 +550,32 @@ fn extract_one(
     0
 }
 
+/// A file being extracted, whose progress is `meter`'s.
+struct Watched<'a> {
+    file: File
+    meter: &'a mut Meter
+}
+
+impl<'a> Write for Watched<'a> {
+    fn write(&mut self, bytes: &[u8]) -> Result<usize, std::io::Error> {
+        let count = self.file.write(bytes)?
+        if !self.meter.bytes(count as u64) {
+            return Err(fs::cancelled())
+        }
+        Ok(count)
+    }
+    fn flush(&mut self) -> Result<(), std::io::Error> {
+        self.file.flush()
+    }
+}
+
 /// Writes every entry of `reader` under `staging`, answering how many landed.
 fn write_entries(
     emitter: &Emitter,
     reader: &archive::Reader,
     staging: &str,
     disallowed: &[String],
+    meter: &mut Meter,
 ) -> Result<usize, String> {
     let mut written = 0
     let mut skipped = 0
@@ -531,6 +600,7 @@ fn write_entries(
                 return Err(why.message())
             }
             written += 1
+            meter.folder()
             continue
         }
         if let Some(parent) = Path::new(&target).parent() {
@@ -538,15 +608,22 @@ fn write_entries(
         }
         // Straight from the archive to the file: an entry is never held
         // whole, and one that inflates past its declared size is refused.
-        let mut file = fs::create_truncated(&target, FILE_MODE).map_err(fn(why) { why.message() })?
+        let mut file = Watched {
+            file: fs::create_truncated(&target, FILE_MODE).map_err(fn(why) { why.message() })?,
+            meter,
+        }
         if let Err(why) = reader.extract(at, entry.size, &mut file) {
+            if file.meter.stopped() {
+                return Err(why)
+            }
             emitter.err(&format("Could not read {trimmed}: {why}"))
             return Err(why)
         }
-        if let Err(why) = file.sync_all() {
+        if let Err(why) = file.file.sync_all() {
             return Err(why.message())
         }
         written += 1
+        meter.file()
     }
     if skipped > 0 {
         let word = if skipped == 1 {

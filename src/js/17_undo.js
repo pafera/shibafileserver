@@ -86,6 +86,7 @@ export async function ShowUndoHistory()
           // Named `jobid`, not `id`: `id` is the undo entry in this scope.
           onJob:   function(jobid) { task.jobid = jobid; },
           onInfo:  function(t) { task.info(t); },
+          onProgress: function(v) { task.progress(v); },
           onError: function(t) { task.error(t); },
         },
         task.signal
@@ -153,6 +154,7 @@ async function UndoOperationById(id)
     {
       onJob:   function(jobid) { task.jobid = jobid; },
       onInfo:  function(t) { task.info(t); },
+      onProgress: function(v) { task.progress(v); },
       onError: function(t) { task.error(t); },
     },
     task.signal

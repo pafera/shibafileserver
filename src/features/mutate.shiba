@@ -19,6 +19,7 @@ use pkg::fsops::batch::BatchLabelled
 use pkg::fsops::batch::ItemOutcome
 use pkg::fsops::names
 use pkg::fsops::naming
+use pkg::fsops::progress::Meter
 use pkg::fsops::reserved::Audience
 use pkg::fsops::resolve
 use pkg::fsops::transfer
@@ -245,12 +246,20 @@ pub fn delete(context: &Context, request: &mut Request) -> Response {
     // parse. The mode is already visible in the request.
     let labels_past = "Deleted"
     let work = move fn(emitter: Emitter) {
-        let report = batch::run_batch(
+        // Into the trash is a rename, however much a folder holds.
+        let mut meter = if permanentdelete != 0 {
+            let mut found = Meter::new(Some(&emitter), "delete")
+            count_sources(&mut found, &files, None, false, &serverroot, siteflags, audience)
+            found
+        } else {
+            Meter::new(Some(&emitter), "items")
+        }
+        let report = batch::run_metered(
             files,
             labels_verb,
-            labels_past,
             &emitter,
-            fn(_index, _total, raw) {
+            &mut meter,
+            fn(_index, _total, raw, meter) {
                 delete_one(
                     &raw,
                     permanentdelete != 0,
@@ -258,6 +267,7 @@ pub fn delete(context: &Context, request: &mut Request) -> Response {
                     siteflags,
                     audience,
                     &principal.name,
+                    meter,
                 )
             },
         )
@@ -287,6 +297,39 @@ pub fn delete(context: &Context, request: &mut Request) -> Response {
     streaming_response(context, Box::new(work))
 }
 
+/// Counts what `files` hold before a batch works through them, their sizes too
+/// when `sizes`. With `leaving`, only what a move out of that folder's volume
+/// has to copy: anything else is a rename.
+///
+/// An entry that cannot be resolved is not counted; the batch says why.
+fn count_sources(
+    meter: &mut Meter,
+    files: &[String],
+    leaving: Option<&str>,
+    sizes: bool,
+    serverroot: &str,
+    siteflags: i64,
+    audience: Audience,
+) {
+    for raw in files {
+        let Ok(decoded) = decode_path(raw) else {
+            continue
+        }
+        let Ok(path) = resolve::entry_for_write(serverroot, &decoded, siteflags, audience) else {
+            continue
+        }
+        if let Some(destdir) = leaving {
+            if !transfer::crosses_volume(&path, destdir) {
+                continue
+            }
+        }
+        meter.count(&path, sizes)
+        if meter.stopped() {
+            return
+        }
+    }
+}
+
 /// Deletes one already-named entry.
 fn delete_one(
     raw: &str,
@@ -295,6 +338,7 @@ fn delete_one(
     siteflags: i64,
     audience: Audience,
     actor: &str,
+    meter: &mut Meter,
 ) -> ItemOutcome {
     let decoded = match decode_path(raw) {
         Ok(found) => found
@@ -332,17 +376,7 @@ fn delete_one(
             )
         }
         DeleteMode::Permanent => {
-            let meta = fs::lstat(&fullpath)
-            let wasdir = match meta {
-                Ok(found) => found.is_dir()
-                Err(_) => false
-            }
-            let removed = if wasdir {
-                fs::remove_tree(&fullpath)
-            } else {
-                fs::unlink(&fullpath)
-            }
-            match removed {
+            match transfer::remove_entry_with(&fullpath, meter) {
                 Ok(_) => {
                     // The manifest entry for a trashed sibling, if this was
                     // one, is now a lie about a file that is gone.
@@ -813,20 +847,30 @@ pub fn move_files(context: &Context, request: &mut Request) -> Response {
     let jobcount = files.len()
     let work = move fn(emitter: Emitter) {
         let mut conflicts: Vec<json::Value> = Vec::new()
-        let report = batch::run_batch(
+        let mut meter = Meter::new(
+            Some(&emitter),
+            if copying {
+                "copy"
+            } else {
+                "move"
+            },
+        )
+        let leaving = if copying {
+            None
+        } else {
+            Some(destdir.as_str())
+        }
+        count_sources(&mut meter, &files, leaving, true, &serverroot, siteflags, audience)
+        let report = batch::run_metered(
             files,
             if copying {
                 "Copying"
             } else {
                 "Moving"
             },
-            if copying {
-                "Copied"
-            } else {
-                "Moved"
-            },
             &emitter,
-            fn(index, total, raw) {
+            &mut meter,
+            fn(index, total, raw, meter) {
                 let (outcome, conflict) = move_one(
                     &raw,
                     &destdir,
@@ -834,6 +878,7 @@ pub fn move_files(context: &Context, request: &mut Request) -> Response {
                     &serverroot,
                     siteflags,
                     audience,
+                    meter,
                 )
                 if let Some(found) = conflict {
                     emitter.info(
@@ -893,6 +938,7 @@ fn move_one(
     serverroot: &str,
     siteflags: i64,
     audience: Audience,
+    meter: &mut Meter,
 ) -> (ItemOutcome, Option<json::Value>) {
     let decoded = match decode_path(raw) {
         Ok(found) => found
@@ -938,7 +984,7 @@ fn move_one(
         return (ItemOutcome::Skipped, Some(row))
     }
     if copying {
-        return match transfer::copy_entry(&fullpath, &target) {
+        return match transfer::copy_entry_with(&fullpath, &target, meter) {
             Ok(_) => {
                 undo::record("copy", &fullpath, &target)
                 (ItemOutcome::moved(fullpath, target), None)
@@ -955,7 +1001,7 @@ fn move_one(
             }
         }
     }
-    match transfer::move_entry(&fullpath, &target) {
+    match transfer::move_entry_with(&fullpath, &target, meter) {
         Ok(_) => {
             undo::record("move", &fullpath, &target)
             (ItemOutcome::moved(fullpath, target), None)
@@ -998,12 +1044,16 @@ pub fn duplicate(context: &Context, request: &mut Request) -> Response {
         fn(why) { stream_refusal(context, &why.message) },
     )?
     let work = move fn(emitter: Emitter) {
-        let report = batch::run_batch(
+        let mut meter = Meter::new(Some(&emitter), "copy")
+        count_sources(&mut meter, &files, None, true, &serverroot, siteflags, audience)
+        let report = batch::run_metered(
             files,
             "Duplicating",
-            "Duplicated",
             &emitter,
-            fn(_index, _total, raw) { duplicate_one(&raw, &serverroot, siteflags, audience) },
+            &mut meter,
+            fn(_index, _total, raw, meter) {
+                duplicate_one(&raw, &serverroot, siteflags, audience, meter)
+            },
         )
         report.emit(&emitter, "Duplicated")
         if !report.changed.is_empty() {
@@ -1018,7 +1068,13 @@ pub fn duplicate(context: &Context, request: &mut Request) -> Response {
 }
 
 /// Duplicates one entry beside itself.
-fn duplicate_one(raw: &str, serverroot: &str, siteflags: i64, audience: Audience) -> ItemOutcome {
+fn duplicate_one(
+    raw: &str,
+    serverroot: &str,
+    siteflags: i64,
+    audience: Audience,
+    meter: &mut Meter,
+) -> ItemOutcome {
     let decoded = match decode_path(raw) {
         Ok(found) => found
         Err(why) => return ItemOutcome::failed("invalid-request", raw, why.message)
@@ -1048,7 +1104,7 @@ fn duplicate_one(raw: &str, serverroot: &str, siteflags: i64, audience: Audience
             format("Could not duplicate {shown}: no free name beside it"),
         )
     }
-    match transfer::copy_entry(&fullpath, &target) {
+    match transfer::copy_entry_with(&fullpath, &target, meter) {
         Ok(_) => {
             undo::record("duplicate", &fullpath, &target)
             ItemOutcome::moved(fullpath, target)

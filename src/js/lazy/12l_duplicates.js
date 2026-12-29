@@ -8,6 +8,7 @@ import { CloseModal, CloseThisPopup, OpenModal, Parent } from '../06_popup.js';
 import { Toast } from '../07_search.js';
 import { RequireAuth } from '../08_sort_view.js';
 import { OpenStreamingTask } from '../11_streamtask.js';
+import { ProgressPanel } from '../11a_progress.js';
 import { OfferBatchRetry } from '../16_panes.js';
 import { PromptServerPassword, SaveServerPassword, ScanForDevices } from './11_peers.js';
 import { state } from '../state.js';
@@ -93,6 +94,7 @@ async function FindDuplicates(path, peer)
         </a>
         <a class="DuplicatesTrash">🗑️ Move selected to Trash</a>
       </div>
+      <div class="DuplicatesProgress"></div>
       <div class="DuplicatesBody">
         <div class="DuplicatesSpinner">⏳ Comparing files…</div>
       </div>
@@ -156,6 +158,10 @@ async function FindDuplicates(path, peer)
       }
     : { path: path, stream: 1, showhiddenfiles: state.showhiddenfiles ? 1 : 0 };
 
+  let progress = ProgressPanel();
+
+  overlay.querySelector('.DuplicatesProgress').appendChild(progress.el);
+
   let exitcode = await StreamAPI(
     url,
     body,
@@ -174,6 +180,8 @@ async function FindDuplicates(path, peer)
           spinner.innerText = '⏳ ' + text;
         }
       },
+
+      onProgress: progress.update,
 
       onResults: function(rows)
       {
@@ -208,6 +216,7 @@ async function FindDuplicates(path, peer)
     return;
   }
 
+  progress.hide();
   Repaint(true);
 
   if (exitcode !== 0 && exitcode !== -2)
@@ -454,6 +463,7 @@ async function DuplicatesTrash(files)
     {
       onJob:    function(id) { task.jobid = id; },
       onInfo:  function(t) { task.info(t); },
+      onProgress: function(v) { task.progress(v); },
       onError: function(t) { anyerror = true; task.error(t); },
     },
     task.signal

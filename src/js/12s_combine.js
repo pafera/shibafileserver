@@ -193,6 +193,7 @@ async function RunCombineStream(files, kind)
       {
         onJob:    function(id) { task.jobid = id; },
         onInfo:   function(t) { task.info(t); },
+        onProgress: function(v) { task.progress(v); },
         onStdout: function(t) { task.stdout(t); },
         onStderr: function(t) { track.onStderr(t); },
         onError:  function(t) { anyerror = true; task.error(t); },

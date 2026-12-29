@@ -9,7 +9,7 @@ import {
 } from './06_popup.js';
 import {
   CloseWholeTreeProgress, SetWholeTreeProgress, Toast, ToastHtml,
-  WholeTreeProgress,
+  UpdateWholeTreeProgress, WholeTreeProgress,
 } from './07_search.js';
 import { RequireAuth } from './08_sort_view.js';
 import { UpdateImageEditControls } from './09a_imageedit.js';
@@ -292,6 +292,11 @@ export async function DeepSlideShow(e)
         onInfo: function(text)
         {
           SetWholeTreeProgress('DeepSlideShowProgress', '.WholeTreeScanned', text);
+        },
+
+        onProgress: function(v)
+        {
+          UpdateWholeTreeProgress('DeepSlideShowProgress', v);
         },
 
         onResults: function(rows)

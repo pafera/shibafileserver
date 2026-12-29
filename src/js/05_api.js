@@ -526,6 +526,33 @@ export function BatchBackground(count)
   return count > 1 ? 1 : 0;
 }
 
+// What TreeBackground calls a small file: copied in a moment on any disk.
+const SMALL_FILE_BYTES = 64 * 1024 * 1024;
+
+// ====================================================================
+// BatchBackground for an operation whose cost is in what an item HOLDS:
+// a copy, a permanent delete, a move that may cross to another disk.
+//
+// There a single folder can be the whole job, and only a background job
+// can be stopped inside an item — a response that merely lost its client
+// finishes the item it is on. So one item stays in the foreground only
+// when it is a file on screen that is known to be small.
+export function TreeBackground(files)
+{
+  if (files.length !== 1)
+  {
+    return BatchBackground(files.length);
+  }
+
+  let name = files[0].split('/').pop();
+  let file = state.currentfiles.find(function(f)
+  {
+    return f.filename === name || encodeURIComponent(f.filename) === name || encodeURI(f.filename) === name;
+  });
+
+  return file && file.size < SMALL_FILE_BYTES ? 0 : 1;
+}
+
 // ====================================================================
 // Turn a raw browser fetch/network failure into a translated,
 // user-facing message, without masking a genuine first-party error.
@@ -762,6 +789,10 @@ export async function StreamAPI(url, data = {}, callbacks = {}, signal)
           // whether the walk stopped on its cap or deadline, which is
           // not a failure but does mean these are SOME results.
           if (callbacks.onSummary) callbacks.onSummary(obj.v || {});
+          break;
+        case 'p':
+          // Each replaces the one before; see 11a_progress.js.
+          if (callbacks.onProgress) callbacks.onProgress(obj.v || {});
           break;
         case 'j':
           // Background-job id. Additive: a client that does not know

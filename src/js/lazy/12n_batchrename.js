@@ -350,6 +350,7 @@ async function ApplyBatchRename(request)
     {
       onJob:   function(id) { task.jobid = id; },
       onInfo:  function(t) { task.info(t); },
+      onProgress: function(v) { task.progress(v); },
       onError: function(t) { anyerror = true; task.error(t); },
     },
     task.signal

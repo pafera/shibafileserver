@@ -10,6 +10,7 @@ use std::io::Read
 use flate::zip::Method
 use flate::zip::Writer
 
+use pkg::fsops::progress::Meter
 use pkg::fsops::reserved::Audience
 use pkg::fsops::walk::WalkOptions
 use pkg::fsops::walk::Walker
@@ -109,6 +110,11 @@ pub fn safe_entry_name(entry_name: &str) -> Option<String> {
 /// False means the sink refused a chunk (the client hung up) or a file could
 /// not be read, so the caller stops rather than packing an archive nobody wants.
 pub fn write_archive(sources: &[Source], sink: &mut dyn ChunkSink) -> bool {
+    write_archive_with(sources, sink, &mut Meter::silent())
+}
+
+/// [`write_archive`], reporting to `meter`; also false once it was cancelled.
+pub fn write_archive_with(sources: &[Source], sink: &mut dyn ChunkSink, meter: &mut Meter) -> bool {
     let mut writer = Writer::to(
         SinkWriter {
             sink,
@@ -120,10 +126,10 @@ pub fn write_archive(sources: &[Source], sink: &mut dyn ChunkSink) -> bool {
             continue
         }
         if meta.is_dir() {
-            if !add_directory(&mut writer, source) {
+            if !add_directory(&mut writer, source, meter) {
                 return false
             }
-        } else if !add_file(&mut writer, &source.disk, &source.entry) {
+        } else if !add_file(&mut writer, &source.disk, &source.entry, meter) {
             return false
         }
     }
@@ -138,7 +144,7 @@ pub fn write_archive(sources: &[Source], sink: &mut dyn ChunkSink) -> bool {
 /// Hidden subtrees are pruned by the walker's own policy check, and links are
 /// never followed: a symlink pointing outside the served tree would otherwise
 /// be dereferenced and its target copied into the archive.
-fn add_directory(writer: &mut Writer<SinkWriter>, source: &Source) -> bool {
+fn add_directory(writer: &mut Writer<SinkWriter>, source: &Source, meter: &mut Meter) -> bool {
     let mut options = WalkOptions::new(true, Audience::Served)
     options.max_depth = MAX_DEPTH
     let mut walker = Walker::new(&source.disk, options)
@@ -147,6 +153,9 @@ fn add_directory(writer: &mut Writer<SinkWriter>, source: &Source) -> bool {
             break
         }
         if !entry.is_file {
+            if entry.is_dir {
+                meter.folder()
+            }
             continue
         }
         // The walker keeps the separator after the root: a child arrives as `/name`.
@@ -155,7 +164,7 @@ fn add_directory(writer: &mut Writer<SinkWriter>, source: &Source) -> bool {
             continue
         }
         let name = format("{}/{relative}", source.entry)
-        if !add_file(writer, &entry.path, &name) {
+        if !add_file(writer, &entry.path, &name, meter) {
             return false
         }
     }
@@ -163,7 +172,12 @@ fn add_directory(writer: &mut Writer<SinkWriter>, source: &Source) -> bool {
 }
 
 /// Adds one file; an unsafe name or an unopenable file is skipped.
-fn add_file(writer: &mut Writer<SinkWriter>, disk: &str, entry_name: &str) -> bool {
+fn add_file(
+    writer: &mut Writer<SinkWriter>,
+    disk: &str,
+    entry_name: &str,
+    meter: &mut Meter,
+) -> bool {
     let Some(name) = safe_entry_name(entry_name) else {
         return true
     }
@@ -185,10 +199,11 @@ fn add_file(writer: &mut Writer<SinkWriter>, disk: &str, entry_name: &str) -> bo
         if got == 0 {
             break
         }
-        if writer.write(&chunk[..got]).is_err() {
+        if writer.write(&chunk[..got]).is_err() || !meter.bytes(got as u64) {
             return false
         }
     }
+    meter.file()
     writer.end_file().is_ok()
 }
 

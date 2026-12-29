@@ -285,6 +285,7 @@ export async function resolveConflicts(conflicts, operation, todir, choice)
     {
       onJob:   function(id) { task.jobid = id; },
       onInfo:  function(t) { task.info(t); },
+      onProgress: function(v) { task.progress(v); },
       onError: function(t) { anyerror = true; task.error(t); },
     },
     task.signal

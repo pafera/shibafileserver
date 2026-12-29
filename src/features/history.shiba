@@ -17,6 +17,7 @@ use pkg::auth::scope
 use pkg::features::audit
 use pkg::features::page
 use pkg::fsops::naming
+use pkg::fsops::progress::Meter
 use pkg::fsops::resolve
 use pkg::fsops::transfer
 use pkg::fsops::trash
@@ -214,7 +215,7 @@ fn undo_entry(entry: &UndoEntry, root: &str, emitter: &Emitter) -> Result<
                     resolve::display_path(root, &original),
                 ),
             )
-            match move_back(&entry.path1, &original, root) {
+            match move_back(&entry.path1, &original, emitter) {
                 Ok(found) => Ok(found)
                 Err(why) => Err(why)
             }
@@ -262,7 +263,7 @@ fn undo_entry(entry: &UndoEntry, root: &str, emitter: &Emitter) -> Result<
                     resolve::display_path(root, &entry.path1),
                 ),
             )
-            match move_back(&entry.path2, &entry.path1, root) {
+            match move_back(&entry.path2, &entry.path1, emitter) {
                 Ok(found) => Ok(found)
                 Err(why) => Err(why)
             }
@@ -277,7 +278,7 @@ fn undo_entry(entry: &UndoEntry, root: &str, emitter: &Emitter) -> Result<
                     resolve::display_path(root, &entry.path1),
                 ),
             )
-            match move_back(&entry.path2, &entry.path1, root) {
+            match move_back(&entry.path2, &entry.path1, emitter) {
                 Ok(found) => Ok(found)
                 Err(why) => Err(why)
             }
@@ -289,7 +290,10 @@ fn undo_entry(entry: &UndoEntry, root: &str, emitter: &Emitter) -> Result<
 }
 
 /// Renames `from` back to `to`, refusing to replace anything.
-fn move_back(from: &str, to: &str, _root: &str) -> Result<String, pkg::util::error::SfsError> {
+fn move_back(from: &str, to: &str, emitter: &Emitter) -> Result<
+    String,
+    pkg::util::error::SfsError,
+> {
     if from.is_empty() || to.is_empty() {
         return Err(pkg::util::error::SfsError::unsupported("this entry does not name both paths"))
     }
@@ -308,7 +312,10 @@ fn move_back(from: &str, to: &str, _root: &str) -> Result<String, pkg::util::err
     // `transfer::move_entry`, not a bare `rename`: an undo of a move that
     // crossed a volume boundary has to make the same fallback the forward move
     // did, or the undo fails on exactly the move that needed it.
-    match transfer::move_entry(from, to) {
+    let mut meter = Meter::new(Some(emitter), "move")
+    let moved = transfer::move_entry_with(from, to, &mut meter)
+    meter.finish()
+    match moved {
         Ok(_) => Ok(to.to_string())
         Err(why) => {
             Err(

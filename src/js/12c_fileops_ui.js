@@ -2,7 +2,7 @@ import { AppURL } from './00_globals.js';
 import { PluralWord, T } from './00b_i18n.js';
 import { E, GetExtension, Q, StrCmp } from './03_utils.js';
 import { AddHandler, EncodeEntities, HTMLToDOM } from './04_dom.js';
-import { API, BatchBackground, StreamAPI } from './05_api.js';
+import { API, BatchBackground, StreamAPI, TreeBackground } from './05_api.js';
 import { CloseThisPopup, ExitFullScreen, InputPopup, Last, Popup } from './06_popup.js';
 import { Toast, ToastHtml } from './07_search.js';
 import { RequireAuth } from './08_sort_view.js';
@@ -50,6 +50,7 @@ export async function RunShellCommand()
         {
           onJob:    function(id) { task.jobid = id; },
           onInfo:   function(t) { task.info(t); },
+          onProgress: function(v) { task.progress(v); },
           onStdout: function(t) { task.stdout(t); },
           onStderr: function(t) { task.stderr(t); },
           onError:  function(t) { anyerror = true; task.error(t); },
@@ -400,6 +401,7 @@ async function RunRename(filestorename)
     {
       onJob:    function(id) { task.jobid = id; },
       onInfo:  function(t) { task.info(t); },
+      onProgress: function(v) { task.progress(v); },
       onError: function(t) { anyerror = true; task.error(t); },
     },
     task.signal
@@ -688,11 +690,12 @@ export async function MoveFile()
             fromdir:    fromdir,
             todir:      foldername,
             files:      files,
-            background: BatchBackground(files.length)
+            background: TreeBackground(files)
           },
           {
             onJob:    function(id) { task.jobid = id; },
             onInfo:  function(t) { task.info(t); },
+            onProgress: function(v) { task.progress(v); },
             onError: function(t) { anyerror = true; task.error(t); },
             onConflict: function(obj) { conflicts = obj; },
           },
@@ -784,11 +787,12 @@ export async function CopyFile()
             todir:      foldername,
             files:      files,
             copy:       1,
-            background: BatchBackground(files.length)
+            background: TreeBackground(files)
           },
           {
             onJob:    function(id) { task.jobid = id; },
             onInfo:  function(t) { task.info(t); },
+            onProgress: function(v) { task.progress(v); },
             onError: function(t) { anyerror = true; task.error(t); },
             onConflict: function(obj) { conflicts = obj; },
           },
@@ -860,10 +864,11 @@ export async function RunDuplicate(files)
 
   let exitcode = await StreamAPI(
     '/_fileapi/duplicate',
-    { files: files, background: BatchBackground(files.length) },
+    { files: files, background: TreeBackground(files) },
     {
       onJob:    function(id) { task.jobid = id; },
       onInfo:  function(t) { task.info(t); },
+      onProgress: function(v) { task.progress(v); },
       onError: function(t) { anyerror = true; task.error(t); },
     },
     task.signal

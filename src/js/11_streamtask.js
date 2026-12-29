@@ -1,10 +1,11 @@
 import { gBackgroundTasks } from './00_globals.js';
 import { T } from './00b_i18n.js';
-import { E, ETAText, Q } from './03_utils.js';
+import { E, Q } from './03_utils.js';
 import { EncodeEntities, HTMLToDOM } from './04_dom.js';
 import { API } from './05_api.js';
 import { CloseThisPopup } from './06_popup.js';
 import { Toast } from './07_search.js';
+import { ProgressPanel, ProgressText, StreamApplyProgress } from './11a_progress.js';
 import { RenderBackgroundTasksList } from './15_render.js';
 import { RefreshCurrentFolder } from './16_panes.js';
 import { state } from './state.js';
@@ -33,19 +34,6 @@ const MAX_STREAM_LOG_ROWS = 2000;
 // the same logical line, so we surface only the most recent one in the
 // status banner and skip the persistent log entirely.
 const RSYNC_PROGRESS_RE = /^\s*[\d,]+(?:\.\d+)?[KMGTP]?\s+\d{1,3}%\s+/;
-
-// Minimum wall-clock gap between two ETA samples. The bar and the
-// percentage still repaint on every update; only the sliding window the
-// remaining-time estimate is derived from is throttled.
-//
-// The estimate is (100 - p) / rate, and rate comes from how far apart in
-// TIME two samples are — so it is only meaningful when the samples are
-// spaced by the work, not by the transport. Reattaching to a background
-// job replays its retained log at once, which without this would feed
-// hundreds of samples spanning milliseconds into that window and report
-// "~0s" for a transcode with ten minutes left. ffmpeg emits a couple of
-// progress lines a second, so this drops nothing in the live case.
-const ETA_SAMPLE_MIN_MS = 400;
 
 //=====================================================================
 // One per-file row of the streaming overlay's checklist.
@@ -143,73 +131,6 @@ function StreamTotalRow()
   row.appendChild(eta);
 
   return { row: row, fill: fill, pct: pct, eta: eta, samples: [] };
-}
-
-//=====================================================================
-// Paints a progress entry — a file row or the Total row — to `percent`.
-//
-// Sets the bar width and the percent text, then derives an ETA from a
-// sliding window of the last ten (timestamp, percent) samples:
-// remaining = (100 − p) / rate, averaged over the window to smooth the
-// per-flush jitter. Blank until two samples span real time with a
-// positive rate, and cleared at 100%.
-//
-// Top-level rather than a closure inside `OpenStreamingTask` for the
-// reason `ETAText` (03_utils.js) is: this is arithmetic over an entry
-// record, and it does not need the overlay to exist.
-function StreamApplyProgress(entry, percent)
-{
-  if (!entry || !entry.fill)
-  {
-    return;
-  }
-
-  let p = Math.max(0, Math.min(100, percent));
-
-  entry.fill.style.width = p.toFixed(1) + '%';
-
-  if (entry.pct)
-  {
-    entry.pct.textContent = Math.round(p) + '%';
-  }
-
-  if (!entry.eta)
-  {
-    return;
-  }
-
-  let now      = Date.now();
-  let previous = entry.samples[entry.samples.length - 1];
-
-  // Throttled: the bar and the percentage still repaint on every
-  // update, and only the window the estimate is derived from is
-  // sampled at a floor. Reattaching to a background job replays its
-  // retained log at once, which would otherwise feed hundreds of
-  // samples spanning milliseconds into that window and report "~0s"
-  // for a transcode with ten minutes left.
-  if (!previous || now - previous.t >= ETA_SAMPLE_MIN_MS)
-  {
-    entry.samples.push({ t: now, p: p });
-
-    if (entry.samples.length > 10)
-    {
-      entry.samples.shift();
-    }
-  }
-
-  let first = entry.samples[0];
-  let last  = entry.samples[entry.samples.length - 1];
-  let dp    = last.p - first.p;
-  let dt    = last.t - first.t;
-
-  if (p >= 100)
-  {
-    entry.eta.textContent = '';
-  } else if (entry.samples.length >= 2 && dt > 0 && dp > 0)
-  {
-    let ratePerMs = dp / dt;                 // percent per millisecond
-    entry.eta.textContent = ETAText((100 - p) / ratePerMs / 1000);
-  }
 }
 
 //=====================================================================
@@ -520,6 +441,7 @@ function StreamWireOverlayButtons(task, controller, refreshOnClose)
     }
 
     controller.abort();
+    StreamHideProgress(task);
     task.statusel.textContent      = '⛔ Cancelled';
     task.cancelel.style.display    = 'none';
     task.minimizeel.style.display  = 'none';
@@ -535,6 +457,47 @@ function StreamWireOverlayButtons(task, controller, refreshOnClose)
   {
     DismissBackgroundTask(task.id, refreshOnClose);
   });
+}
+
+//=====================================================================
+// Shows a progress event: a bar under the status line, made with the
+// first one, and the same figures in the ⚙ Tasks panel, where a
+// minimized task is all there is to see.
+function StreamShowProgress(task, v)
+{
+  if (task.finished || task.signal.aborted)
+  {
+    return;
+  }
+
+  if (!task.progresspanel)
+  {
+    task.progresspanel = ProgressPanel();
+    task.statusel.after(task.progresspanel.el);
+  }
+
+  task.progresspanel.update(v);
+  task.progresstext = ProgressText(v) + (typeof v.pct === 'number' ? ' · ' + Math.round(v.pct) + '%' : '');
+
+  // Only the text: a repaint five times a second would take the row's
+  // buttons away from under the pointer.
+  let row = E('.TasksPanel .BackgroundTaskRow[data-id="' + task.id + '"] .BackgroundTaskProgress');
+
+  if (row)
+  {
+    row.textContent = task.progresstext;
+  }
+}
+
+//=====================================================================
+function StreamHideProgress(task)
+{
+  task.progresstext = '';
+
+  if (task.progresspanel)
+  {
+    task.progresspanel.hide();
+  }
 }
 
 // How long a self-closing overlay stays up after a clean finish.
@@ -677,6 +640,9 @@ export function OpenStreamingTask(title, bgcolor, options)
       return button;
     },
 
+    // How far the operation is, from the server's progress events.
+    progress(v)   { StreamShowProgress(task, v); },
+
     info(text)    { enqueue('ℹ️ '  + text, 'StreamInfo',   text); },
     stdout(text)  { enqueue(text,             'StreamStdout', text); },
     stderr(text)  { enqueue(text,             'StreamStderr', text); },
@@ -697,6 +663,8 @@ export function OpenStreamingTask(title, bgcolor, options)
       task.summary  = summary || (ok ? '✅ Finished' : '⚠️ Finished with errors');
       this.setStatus(task.summary,
         ok ? 'StreamOk' : 'StreamFailed');
+      // Figures of something that stopped halfway would read as its result.
+      if (!ok) { StreamHideProgress(task); }
       cancelel.style.display    = 'none';
       minimizeel.style.display  = 'none';
       closeel.style.display     = '';
@@ -739,6 +707,7 @@ export function OpenStreamingTask(title, bgcolor, options)
       task.signal           = controller.signal;
       task.jobid            = null;
 
+      StreamHideProgress(task);
       logel.innerHTML            = '';
       statusel.textContent       = '⏳ Starting…';
       statusel.className         = 'StreamStatus';

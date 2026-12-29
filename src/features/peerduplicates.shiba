@@ -14,6 +14,8 @@ use std::json
 use pkg::crypto
 use pkg::features::page
 use pkg::fsops::names
+use pkg::fsops::progress::Meter
+use pkg::fsops::progress::Tally
 use pkg::fsops::reserved::Audience
 use pkg::fsops::resolve
 use pkg::fsops::walk
@@ -117,13 +119,27 @@ struct LocalFile {
 }
 
 /// Every file under `root` at least [`MIN_CANDIDATE_BYTES`] long.
-fn size_walk(root: &str, include_hidden: bool, audience: Audience) -> Vec<LocalFile> {
+fn size_walk(
+    root: &str,
+    include_hidden: bool,
+    audience: Audience,
+    meter: &mut Meter,
+) -> Vec<LocalFile> {
     let mut out: Vec<LocalFile> = Vec::new()
     let options = walk::WalkOptions::new(include_hidden, audience)
+    meter.scan(root, walk::WalkOptions::new(include_hidden, audience))
     let mut walker = walk::Walker::new(root, options)
     loop {
         let Some(entry) = walker.next() else {
             break
+        }
+        if meter.gone() {
+            break
+        }
+        if entry.is_dir {
+            meter.folder()
+        } else {
+            meter.file()
         }
         if !entry.is_file || entry.size < MIN_CANDIDATE_BYTES {
             continue
@@ -408,7 +424,8 @@ fn run(
     maxgroups: usize,
 ) {
     emitter.info("Sizing local files…")
-    let local = size_walk(&fullpath, include_hidden, audience)
+    let mut meter = Meter::new(Some(emitter), "scan")
+    let local = size_walk(&fullpath, include_hidden, audience, &mut meter)
     if local.len() == 0 {
         let summary = json!({
             "truncated": false,
@@ -441,6 +458,15 @@ fn run(
     let shared = shared_sizes(&local, &answer.rows)
     let mut groups: Vec<Group> = Vec::new()
     let mut hashed = 0
+    meter.turn_to("hash")
+    let mut total = Tally::zero()
+    for file in &local {
+        if shared.contains(&file.size) {
+            total.files += 1
+            total.bytes = total.bytes.saturating_add(file.size)
+        }
+    }
+    meter.expect(total)
     for file in &local {
         if emitter.is_closed() {
             emitter.done(-2)
@@ -449,7 +475,16 @@ fn run(
         if !shared.contains(&file.size) {
             continue
         }
-        let Some(found) = crypto::sha256_file(&file.path, 0) else {
+        let read = crypto::sha256_file_with(
+            &file.path,
+            0,
+            &mut fn(count) {
+                meter.bytes(count)
+                !meter.gone()
+            },
+        )
+        meter.file()
+        let Some(found) = read else {
             continue
         }
         let digest = crypto::to_hex(&found)
@@ -459,6 +494,7 @@ fn run(
     for row in &answer.rows {
         add_to_group(&mut groups, row.size, &row.hash, &row.path, false)
     }
+    meter.finish()
     emitter.info(&format("Hashed {hashed} of {} local files…", local.len()))
     // A group with only one side is not a duplicate: it says a file exists, not
     // that the bytes are somewhere else too.

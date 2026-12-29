@@ -14,6 +14,8 @@ use std::json
 use pkg::crypto
 use pkg::features::page
 use pkg::fsops::names
+use pkg::fsops::progress::Meter
+use pkg::fsops::progress::Tally
 use pkg::fsops::reserved::Audience
 use pkg::fsops::resolve
 use pkg::fsops::walk
@@ -153,7 +155,13 @@ struct SizeWalk {
 }
 
 /// Every candidate file under `root`, with its size.
-fn size_walk(root: &str, include_hidden: bool, audience: Audience, max_seconds: u64) -> SizeWalk {
+fn size_walk(
+    root: &str,
+    include_hidden: bool,
+    audience: Audience,
+    max_seconds: u64,
+    meter: &mut Meter,
+) -> SizeWalk {
     let mut out = SizeWalk {
         candidates: Vec::new(),
         scanned: 0,
@@ -161,11 +169,20 @@ fn size_walk(root: &str, include_hidden: bool, audience: Audience, max_seconds: 
     }
     let mut options = walk::WalkOptions::new(include_hidden, audience)
     options.max_seconds = max_seconds
+    meter.scan(root, walk::WalkOptions::new(include_hidden, audience))
     let mut walker = walk::Walker::new(root, options)
     let mut seen: Vec<(u64, u64)> = Vec::new()
     loop {
         let Some(entry) = walker.next() else {
             break
+        }
+        if meter.gone() {
+            break
+        }
+        if entry.is_dir {
+            meter.folder()
+        } else {
+            meter.file()
         }
         if !entry.is_file {
             continue
@@ -211,12 +228,28 @@ fn contains_pair(pairs: &[(u64, u64)], key: (u64, u64)) -> bool {
 }
 
 /// Groups `candidates` by the SHA-256 of their first `limit` bytes, or of the
-/// whole file when `limit` is 0.
-fn bucket(candidates: &[Candidate], limit: u64) -> Vec<(String, Vec<Candidate>)> {
+/// whole file when `limit` is 0, which is the pass `meter` hears about.
+fn bucket(candidates: &[Candidate], limit: u64, meter: &mut Meter) -> Vec<(
+    String,
+    Vec<Candidate>,
+)> {
     let mut order: Map<String, usize> = Map::new()
     let mut buckets: Vec<(String, Vec<Candidate>)> = Vec::new()
     for item in candidates {
-        let Some(found) = crypto::sha256_file(&item.path, limit) else {
+        let hashed = crypto::sha256_file_with(
+            &item.path,
+            limit,
+            &mut fn(count) {
+                if limit == 0 {
+                    meter.bytes(count)
+                }
+                !meter.gone()
+            },
+        )
+        if limit == 0 {
+            meter.file()
+        }
+        let Some(found) = hashed else {
             continue
         }
         let digest = crypto::to_hex(&found)
@@ -271,6 +304,7 @@ fn run_groups(
     maxgroups: usize,
     serverroot: &str,
     emitter: Option<&Emitter>,
+    meter: &mut Meter,
 ) -> Outcome {
     let mut out = Outcome {
         rows: Vec::new(),
@@ -314,8 +348,15 @@ fn run_groups(
         }
     }
     shared.sort_by(fn(left, right) { right.0.cmp(&left.0) })
+    meter.turn_to("hash")
+    let mut total = Tally::zero()
+    for (size, files) in &shared {
+        total.files += files.len()
+        total.bytes = total.bytes.saturating_add(*size * files.len() as u64)
+    }
+    meter.expect(total)
     index = 0
-    while index < shared.len() {
+    while index < shared.len() && !meter.gone() {
         if out.rows.len() >= maxgroups {
             out.truncated = true
             break
@@ -325,9 +366,9 @@ fn run_groups(
         index += 1
         // Under 128 KiB the prefix pass would hash the whole file anyway.
         let mut buckets = if size <= SMALL_FILE_BYTES {
-            bucket(files, 0)
+            bucket(files, 0, meter)
         } else {
-            let prefix = bucket(files, PREFIX_HASH_BYTES)
+            let prefix = bucket(files, PREFIX_HASH_BYTES, meter)
             let mut survivors: Vec<Candidate> = Vec::new()
             for item in &prefix {
                 if item.1.len() > 1 {
@@ -341,7 +382,16 @@ fn run_groups(
                     }
                 }
             }
-            bucket(&survivors, 0)
+            // The others are settled without reading them whole.
+            let settled = files.len() - survivors.len()
+            meter.add(
+                Tally {
+                    dirs: 0,
+                    files: settled,
+                    bytes: size * settled as u64,
+                },
+            )
+            bucket(&survivors, 0, meter)
         }
         for bucket in &buckets {
             if bucket.1.len() < 2 {
@@ -374,6 +424,7 @@ fn run_summary(
     scanned: usize,
     deadline_hit: bool,
     serverroot: &str,
+    meter: &mut Meter,
 ) -> Outcome {
     let mut out = Outcome {
         rows: Vec::new(),
@@ -411,8 +462,27 @@ fn run_summary(
         kept.truncate(MAX_SUMMARY_FILES)
         out.truncated = true
     }
+    meter.turn_to("hash")
+    let mut total = Tally::zero()
     for item in &kept {
-        let Some(found) = crypto::sha256_file(&item.path, 0) else {
+        total.files += 1
+        total.bytes = total.bytes.saturating_add(item.size)
+    }
+    meter.expect(total)
+    for item in &kept {
+        if meter.gone() {
+            break
+        }
+        let hashed = crypto::sha256_file_with(
+            &item.path,
+            0,
+            &mut fn(count) {
+                meter.bytes(count)
+                !meter.gone()
+            },
+        )
+        meter.file()
+        let Some(found) = hashed else {
             continue
         }
         let digest = crypto::to_hex(&found)
@@ -462,7 +532,8 @@ pub fn duplicates(context: &Context, request: &mut Request) -> Response {
     }
     let include_hidden = parsed.showhiddenfiles != 0
     if parsed.stream == 0 {
-        let walked = size_walk(&fullpath, include_hidden, audience, maxseconds)
+        let mut meter = Meter::silent()
+        let walked = size_walk(&fullpath, include_hidden, audience, maxseconds, &mut meter)
         let out = if summary_mode {
             run_summary(
                 walked.candidates,
@@ -470,9 +541,10 @@ pub fn duplicates(context: &Context, request: &mut Request) -> Response {
                 walked.scanned,
                 walked.deadline_hit,
                 &serverroot,
+                &mut meter,
             )
         } else {
-            run_groups(walked.candidates, walked.scanned, maxgroups, &serverroot, None)
+            run_groups(walked.candidates, walked.scanned, maxgroups, &serverroot, None, &mut meter)
         }
         let mut envelope = json::Object::new()
         if summary_mode {
@@ -491,7 +563,8 @@ pub fn duplicates(context: &Context, request: &mut Request) -> Response {
         Box::new(
             move fn(emitter: Emitter) {
                 emitter.info("Scanning for duplicates…")
-                let walked = size_walk(&fullpath, include_hidden, audience, maxseconds)
+                let mut meter = Meter::new(Some(&emitter), "scan")
+                let walked = size_walk(&fullpath, include_hidden, audience, maxseconds, &mut meter)
                 let scanned = walked.scanned
                 let deadline_hit = walked.deadline_hit
                 let out = if summary_mode {
@@ -501,10 +574,19 @@ pub fn duplicates(context: &Context, request: &mut Request) -> Response {
                         scanned,
                         deadline_hit,
                         &root,
+                        &mut meter,
                     )
                 } else {
-                    run_groups(walked.candidates, scanned, maxgroups, &root, Some(&emitter))
+                    run_groups(
+                        walked.candidates,
+                        scanned,
+                        maxgroups,
+                        &root,
+                        Some(&emitter),
+                        &mut meter,
+                    )
                 }
+                meter.finish()
                 let mut summary = json::Object::from([
                     ("truncated", out.truncated.to_json()),
                     ("scanned", out.scanned.to_json()),

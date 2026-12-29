@@ -404,6 +404,7 @@ export async function RunTranscodeStream(files, format, resolution, quality)
       {
         onJob:    function(id) { task.jobid = id; },
         onInfo:   function(t) { task.info(t); },
+        onProgress: function(v) { task.progress(v); },
         onStdout: function(t) { task.stdout(t); },
         onStderr: function(t) { track.onStderr(t); },
         onError:  function(t) { anyerror = true; task.error(t); },
@@ -479,6 +480,7 @@ export async function RunConvertImageStream(files, format, resolution, quality)
       {
         onJob:    function(id) { task.jobid = id; },
         onInfo:   function(t) { task.info(t); },
+        onProgress: function(v) { task.progress(v); },
         onStdout: function(t) { task.stdout(t); },
         onStderr: function(t) { task.stderr(t); },
         onError:  function(t) { anyerror = true; task.error(t); },

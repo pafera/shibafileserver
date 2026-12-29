@@ -4,6 +4,7 @@ import { Debounce, E, StrCmp } from './03_utils.js';
 import { AddHandler, CancelBubble, EncodeEntities } from './04_dom.js';
 import { API, StreamAPI } from './05_api.js';
 import { CloseThisPopup, ErrorPopup, InputPopup, Popup } from './06_popup.js';
+import { ProgressPanel } from './11a_progress.js';
 import { RenderActionToolbar, SortFiles } from './15_render.js';
 import {
   ClearSelectionModel, EntryDisplayName, EntryPath, LoadActivePane, RenderFiles,
@@ -182,6 +183,7 @@ export function WholeTreeProgress(title, extraclass, cancelaction)
       <div class="TitleBar">${EncodeEntities(title)}</div>
       <div class="Pad50 WholeTreeCount">Starting…</div>
       <div class="Pad50 WholeTreeScanned Dim"></div>
+      <div class="WholeTreeProgressBar"></div>
       <div class="Pad50 Dim">${EncodeEntities(IndexStatusNote())}</div>
       <div class="ButtonBar">
         <button type="button" data-action="${cancelaction}">${T('Cancel')}</button>
@@ -203,6 +205,26 @@ export function SetWholeTreeProgress(extraclass, selector, text)
   {
     el.innerText = text;
   }
+}
+
+// ====================================================================
+// Shows a progress event in that popup.
+export function UpdateWholeTreeProgress(extraclass, v)
+{
+  let slot = E('.' + extraclass + ' .WholeTreeProgressBar');
+
+  if (!slot)
+  {
+    return;
+  }
+
+  if (!slot.panel)
+  {
+    slot.panel = ProgressPanel();
+    slot.appendChild(slot.panel.el);
+  }
+
+  slot.panel.update(v);
 }
 
 // ====================================================================
@@ -742,6 +764,10 @@ export async function RunDeepSearch(searchterm, searchcontents, filters, semanti
       onInfo: function(text)
       {
         SetProgressText('.WholeTreeScanned', text);
+      },
+      onProgress: function(v)
+      {
+        UpdateWholeTreeProgress('DeepSearchProgress', v);
       },
 
       onResults: function(rows)

@@ -220,6 +220,15 @@ fn kind_of(kind: fs::FileType) -> u8 {
 
 /// Remove `path` and everything under it, never following a symbolic link.
 pub fn remove_tree(path: &str) -> Result<(), io::Error> {
+    remove_tree_with(path, &mut fn(_is_dir) { true })
+}
+
+/// [`remove_tree`] that reports each entry it removed, and whether that was a
+/// directory. It stops with [`cancelled`] when `on_entry` answers false.
+pub fn remove_tree_with(path: &str, on_entry: &mut dyn FnMut(bool) -> bool) -> Result<
+    (),
+    io::Error,
+> {
     let mut pending: Vec<String> = Vec::new()
     pending.push(path.to_string())
     let mut directories: Vec<String> = Vec::new()
@@ -234,18 +243,40 @@ pub fn remove_tree(path: &str) -> Result<(), io::Error> {
             }
         } else {
             fs::remove_file(current.as_str())?
+            if !on_entry(false) {
+                return Err(cancelled())
+            }
         }
     }
     while directories.len() > 0 {
         let directory = directories.pop().unwrap()
         fs::remove_dir(directory.as_str())?
+        if !on_entry(true) {
+            return Err(cancelled())
+        }
     }
     Ok(())
+}
+
+/// What an operation fails with when the user stopped it.
+pub fn cancelled() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "Cancelled")
 }
 
 /// Copy `from` to `to` in 64 KiB pieces, keeping the permission bits and the
 /// modification time. With `noreplace`, an existing `to` is `AlreadyExists`.
 pub fn copy_file(from: &str, to: &str, noreplace: bool) -> Result<u64, io::Error> {
+    copy_file_with(from, to, noreplace, &mut fn(_count) { true })
+}
+
+/// [`copy_file`] that reports the size of each piece written. It stops with
+/// [`cancelled`] when `on_bytes` answers false, leaving `to` incomplete.
+pub fn copy_file_with(
+    from: &str,
+    to: &str,
+    noreplace: bool,
+    on_bytes: &mut dyn FnMut(u64) -> bool,
+) -> Result<u64, io::Error> {
     let source = fs::metadata(from)?
     let mut reader = File::open(from)?
     let mut options = OpenOptions::new()
@@ -267,6 +298,9 @@ pub fn copy_file(from: &str, to: &str, noreplace: bool) -> Result<u64, io::Error
         }
         target.write_all(&buffer[..got])?
         copied += got as u64
+        if !on_bytes(got as u64) {
+            return Err(cancelled())
+        }
     }
     target.sync_all()?
     fs::set_permissions(to, source.permissions())?

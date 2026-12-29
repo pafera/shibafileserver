@@ -7,7 +7,7 @@ import { API, StreamAPI } from './05_api.js';
 import { ErrorPopup, InputPopup, Popup } from './06_popup.js';
 import {
   ClearNameFilter, CloseWholeTreeProgress, SetWholeTreeProgress, Toast,
-  WholeTreeProgress,
+  UpdateWholeTreeProgress, WholeTreeProgress,
 } from './07_search.js';
 import { OpenStreamingTask } from './11_streamtask.js';
 import { SortFiles } from './15_render.js';
@@ -125,6 +125,7 @@ export function DownloadFromURL()
         {
           onJob:    function(id) { task.jobid = id; },
           onInfo:   function(t) { task.info(t); },
+          onProgress: function(v) { task.progress(v); },
           onError:  function(t) { anyerror = true; task.error(t); },
         },
         task.signal
@@ -281,6 +282,11 @@ export async function ShowRecentFiles()
         onInfo: function(text)
         {
           SetWholeTreeProgress('RecentFilesProgress', '.WholeTreeScanned', text);
+        },
+
+        onProgress: function(v)
+        {
+          UpdateWholeTreeProgress('RecentFilesProgress', v);
         },
 
         onResults: function(rows)

@@ -12,6 +12,7 @@ use std::sync::Receiver
 use std::sync::atomic::AtomicBool
 use std::sync::sync_channel
 
+use pkg::fsops::progress::Meter
 use pkg::httpcore::ndjson::Emitter
 use pkg::httpcore::ndjson::NdjsonStream
 
@@ -151,12 +152,31 @@ impl BatchReport {
 /// terminal state — conflicts, exit `-3` — that must be reported INSTEAD of the
 /// summary, and a loop that emitted the summary itself left them sending both.
 pub fn run_batch<T, F>(
-    mut items: Vec<T>,
+    items: Vec<T>,
     verb: &str,
     _past: &str,
     emitter: &Emitter,
     mut op: F,
 ) -> BatchReport where T: BatchLabelled, F: FnMut(usize, usize, T) -> ItemOutcome {
+    let mut meter = Meter::new(Some(emitter), "items")
+    run_metered(
+        items,
+        verb,
+        emitter,
+        &mut meter,
+        fn(index, total, item, _meter) { op(index, total, item) },
+    )
+}
+
+/// [`run_batch`] for an `op` that has progress of its own to report, because
+/// one item can be a whole tree.
+pub fn run_metered<T, F>(
+    mut items: Vec<T>,
+    verb: &str,
+    emitter: &Emitter,
+    meter: &mut Meter,
+    mut op: F,
+) -> BatchReport where T: BatchLabelled, F: FnMut(usize, usize, T, &mut Meter) -> ItemOutcome {
     let total = items.len()
     let mut report = BatchReport::empty(total)
     if total == 0 {
@@ -185,7 +205,8 @@ pub fn run_batch<T, F>(
         if index == 0 || index == total - 1 || index % interval == interval - 1 {
             emitter.info(&format("[{}/{total}] {verb} {}…", index + 1, item.batch_label()))
         }
-        match op(index, total, item) {
+        meter.on_item(index + 1, total)
+        match op(index, total, item, meter) {
             ItemOutcome::Done => report.succeeded += 1
             ItemOutcome::Changed(path, also) => {
                 report.succeeded += 1
@@ -195,9 +216,17 @@ pub fn run_batch<T, F>(
                 }
             }
             ItemOutcome::Skipped => report.skipped += 1
-            ItemOutcome::Failed(failure) => report.failures.push(failure)
+            ItemOutcome::Failed(failure) => {
+                // Stopped inside the item, which is no failure of it.
+                if meter.stopped() {
+                    report.cancelled = true
+                    return report
+                }
+                report.failures.push(failure)
+            }
         }
     }
+    meter.finish()
     report
 }
 

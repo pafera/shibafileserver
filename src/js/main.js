@@ -34,6 +34,7 @@ import * as m09a_imageedit from './09a_imageedit.js';
 import * as m09b_bookreader from './09b_bookreader.js';
 import * as m10_fileops from './10_fileops.js';
 import * as m11_streamtask from './11_streamtask.js';
+import * as m11a_progress from './11a_progress.js';
 import * as m12c_fileops_ui from './12c_fileops_ui.js';
 import * as m12d_favorites from './12d_favorites.js';
 import * as m12e_openwith from './12e_openwith.js';
@@ -83,6 +84,7 @@ Object.assign(pf, { state },
   m09b_bookreader,
   m10_fileops,
   m11_streamtask,
+  m11a_progress,
   m12c_fileops_ui,
   m12d_favorites,
   m12e_openwith,

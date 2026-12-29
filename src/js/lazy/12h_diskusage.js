@@ -1,11 +1,12 @@
 import { alreadydeleted } from '../00_globals.js';
 import { E, HumanBytes } from '../03_utils.js';
 import { AddHandler, EncodeEntities, HTMLToDOM } from '../04_dom.js';
-import { BatchBackground, StreamAPI } from '../05_api.js';
+import { BatchBackground, StreamAPI, TreeBackground } from '../05_api.js';
 import { CloseModal, CloseThisPopup, OpenModal, Popup } from '../06_popup.js';
 import { RequireAuth } from '../08_sort_view.js';
 import { BuildDeletePreviewHTML, PermanentDeleteFiles } from '../10_fileops.js';
 import { OpenStreamingTask } from '../11_streamtask.js';
+import { ProgressPanel } from '../11a_progress.js';
 import { OfferBatchRetry, RefreshCurrentFolder } from '../16_panes.js';
 import { state } from '../state.js';
 
@@ -80,6 +81,7 @@ export async function DiskUsage(path, refresh)
         <a class="DiskUsageTrash">🗑️ Move to Trash</a>
         <a class="DiskUsagePermDelete">💀 Delete Permanently</a>
       </div>
+      <div class="DiskUsageProgress"></div>
       <div class="DiskUsageBody">
         <div class="DiskUsageSpinner">⏳ Calculating disk usage…</div>
       </div>
@@ -181,6 +183,10 @@ export async function DiskUsage(path, refresh)
     RenderDiskUsageInto(overlay, sorted, total);
   }
 
+  let progress = ProgressPanel();
+
+  overlay.querySelector('.DiskUsageProgress').appendChild(progress.el);
+
   let exitcode = await StreamAPI(
     '/_fileapi/diskusage',
     { path: path, stream: 1, refresh: refresh ? 1 : 0 },
@@ -194,6 +200,8 @@ export async function DiskUsage(path, refresh)
           spinner.innerText = '⏳ ' + text;
         }
       },
+
+      onProgress: progress.update,
 
       onResults: function(rows)
       {
@@ -233,6 +241,8 @@ export async function DiskUsage(path, refresh)
   {
     return;
   }
+
+  progress.hide();
 
   if (exitcode !== 0 && !entries.length)
   {
@@ -505,6 +515,7 @@ async function DiskUsageTrash(files)
     {
       onJob:    function(id) { task.jobid = id; },
       onInfo:  function(t) { task.info(t); },
+      onProgress: function(v) { task.progress(v); },
       onError: function(t) { anyerror = true; task.error(t); },
     },
     task.signal
@@ -605,10 +616,11 @@ async function DiskUsagePermDelete()
 
       let exitcode = await StreamAPI(
         '/_fileapi/delete',
-        { files: files, permanentdelete: 1, background: BatchBackground(files.length) },
+        { files: files, permanentdelete: 1, background: TreeBackground(files) },
         {
           onJob:    function(id) { task.jobid = id; },
           onInfo:  function(t) { task.info(t); },
+          onProgress: function(v) { task.progress(v); },
           onError: function(t) { anyerror = true; task.error(t); },
         },
         task.signal

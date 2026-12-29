@@ -481,6 +481,7 @@ async function RsyncTransfer(task, transfer)
     },
     {
       onInfo:   function(t) { task.info(t); },
+      onProgress: function(v) { task.progress(v); },
       onStdout: function(t) { task.stdout(t); },
       onStderr: function(t) { task.stderr(t); },
       onError:  function(t) { anyerror = true; task.error(t); },

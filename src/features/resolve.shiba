@@ -22,6 +22,7 @@ use pkg::fsops::batch
 use pkg::fsops::batch::BatchLabelled
 use pkg::fsops::batch::ItemOutcome
 use pkg::fsops::naming
+use pkg::fsops::progress::Meter
 use pkg::fsops::reserved::Audience
 use pkg::fsops::resolve as resolver
 use pkg::fsops::transfer
@@ -245,12 +246,20 @@ pub fn resolve_conflicts(context: &Context, request: &mut Request) -> Response {
     let siteflags = context.config().flags
     let audience = principal.audience()
     let work = move fn(emitter: Emitter) {
-        let report = batch::run_batch(
+        let mut meter = Meter::new(
+            Some(&emitter),
+            if operation.keeps_source() {
+                "copy"
+            } else {
+                "move"
+            },
+        )
+        let report = batch::run_metered(
             entries,
             "Resolving",
-            "Resolved",
             &emitter,
-            fn(_index, _total, item) {
+            &mut meter,
+            fn(_index, _total, item, meter) {
                 resolve_one(
                     &item.source,
                     item.action,
@@ -259,6 +268,7 @@ pub fn resolve_conflicts(context: &Context, request: &mut Request) -> Response {
                     &serverroot,
                     siteflags,
                     audience,
+                    meter,
                 )
             },
         )
@@ -279,6 +289,7 @@ fn resolve_one(
     serverroot: &str,
     siteflags: i64,
     audience: Audience,
+    meter: &mut Meter,
 ) -> ItemOutcome {
     let Ok(source) = percent::decode(rawsource) else {
         return ItemOutcome::failed(
@@ -332,7 +343,7 @@ fn resolve_one(
                     format("Could not replace {shown}: {}", why.message()),
                 )
             }
-            place(&from, &placement.to, rawsource, operation, serverroot, &shown)
+            place(&from, &placement.to, rawsource, operation, serverroot, &shown, meter)
         }
         ConflictAction::KeepBoth => {
             let word = operation.keep_word()
@@ -353,6 +364,7 @@ fn resolve_one(
                 operation,
                 serverroot,
                 &resolver::display_path(serverroot, &target),
+                meter,
             )
         }
     }
@@ -406,13 +418,17 @@ fn place(
     operation: ConflictOperation,
     serverroot: &str,
     shown: &str,
+    meter: &mut Meter,
 ) -> ItemOutcome {
     let result = if operation.keeps_source() {
-        transfer::copy_entry(from, to)
+        // One conflict at a time: whether there is anything to copy at all is
+        // the user's choice for each.
+        meter.count(from, true)
+        transfer::copy_entry_with(from, to, meter)
     } else {
         // A move and a restore are both moves: `transfer::move_entry` owns the
         // atomic rename and the cross-volume fallback.
-        transfer::move_entry(from, to)
+        transfer::move_entry_with(from, to, meter)
     }
     match result {
         Ok(_) => {

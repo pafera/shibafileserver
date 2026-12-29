@@ -7,8 +7,12 @@
 //! had the cross-volume fallback and two did not, so undoing a move that crossed
 //! a volume boundary failed where making the move had succeeded.
 use std::io
+use std::sync::Arc
+use std::sync::atomic::AtomicBool
 
+use pkg::fsops::progress::Meter
 use pkg::fsops::resolve
+use pkg::httpcore::ndjson::Emitter
 use pkg::sys::fs
 
 /// Copies `from` to `to`, recursively, refusing to replace anything.
@@ -18,15 +22,37 @@ use pkg::sys::fs
 /// holding `/etc/hosts`' own contents — the copy quietly escaped the tree it was
 /// copying.
 pub fn copy_entry(from: &str, to: &str) -> Result<(), io::Error> {
-    let meta = fs::lstat(from)?
-    if meta.is_symlink() {
-        let target = fs::read_link(from)?
-        fs::symlink(target.as_str(), to)?
-        return Ok(())
+    copy_entry_with(from, to, &mut Meter::silent())
+}
+
+/// [`copy_entry`], reporting to `meter`. A copy the user cancels is removed
+/// again, so that none is left that only looks complete.
+pub fn copy_entry_with(from: &str, to: &str, meter: &mut Meter) -> Result<(), io::Error> {
+    let copied = copy_tree(from, to, meter)
+    // Only a copy that had begun writing `to` can end as cancelled, so what is
+    // there is ours.
+    if let Err(why) = &copied {
+        if meter.stopped() && why.kind() == io::ErrorKind::Interrupted {
+            let _ = remove_entry(to)
+        }
     }
+    copied
+}
+
+fn copy_tree(from: &str, to: &str, meter: &mut Meter) -> Result<(), io::Error> {
+    let meta = fs::lstat(from)?
     if !meta.is_dir() {
-        let _ = fs::copy_file(from, to, true)?
-        return Ok(())
+        if meta.is_symlink() {
+            let target = fs::read_link(from)?
+            fs::symlink(target.as_str(), to)?
+        } else {
+            let _ = fs::copy_file_with(from, to, true, &mut fn(count) { meter.bytes(count) })?
+        }
+        return if meter.file() {
+            Ok(())
+        } else {
+            Err(fs::cancelled())
+        }
     }
     fs::mkdir(to, 0o755)?
     let entries = fs::read_dir(from)?
@@ -36,7 +62,10 @@ pub fn copy_entry(from: &str, to: &str) -> Result<(), io::Error> {
         }
         let child_from = resolve::join(from, &name)
         let child_to = resolve::join(to, &name)
-        copy_entry(&child_from, &child_to)?
+        copy_tree(&child_from, &child_to, meter)?
+    }
+    if !meter.folder() {
+        return Err(fs::cancelled())
     }
     Ok(())
 }
@@ -53,31 +82,75 @@ pub fn copy_entry(from: &str, to: &str) -> Result<(), io::Error> {
 /// it was, so a failed move is a move that did not happen rather than one that
 /// lost the file.
 pub fn move_entry(from: &str, to: &str) -> Result<(), io::Error> {
+    move_entry_with(from, to, &mut Meter::silent())
+}
+
+/// [`move_entry`], reporting to `meter` when it takes a copy.
+pub fn move_entry_with(from: &str, to: &str, meter: &mut Meter) -> Result<(), io::Error> {
     let Err(why) = fs::rename(from, to) else {
         return Ok(())
     }
     if !fs::is_cross_volume(&why) {
         return Err(why)
     }
-    copy_entry(from, to)?
-    // A partial copy must not be left behind for the caller to mistake for a
-    // finished one, and the source is still intact.
-    match remove_entry(from) {
-        Ok(_) => Ok(())
-        Err(why) => {
-            let _ = remove_entry(to)
-            Err(why)
-        }
+    if !meter.counted() {
+        meter.count(from, true)
     }
+    copy_entry_with(from, to, meter)?
+    finish_move(from, to)
+}
+
+/// Removes the source of a finished copy.
+///
+/// The copy stays when that fails: part of the source may be gone by then, and
+/// the copy is the only place that still has all of it. Not cancellable either,
+/// for the same reason.
+fn finish_move(from: &str, to: &str) -> Result<(), io::Error> {
+    remove_entry(from).map_err(
+        fn(why) {
+            io::Error::new(
+                why.kind(),
+                &format(
+                    "everything was copied to {to}, but the original could not be removed: {}",
+                    why.message(),
+                ),
+            )
+        },
+    )
 }
 
 /// Removes whatever is at `path`, file, link or subtree.
 pub fn remove_entry(path: &str) -> Result<(), io::Error> {
+    remove_entry_with(path, &mut Meter::silent())
+}
+
+/// [`remove_entry`], reporting to `meter`. What a cancelled one had already
+/// removed stays removed.
+pub fn remove_entry_with(path: &str, meter: &mut Meter) -> Result<(), io::Error> {
     let meta = fs::lstat(path)?
-    if meta.is_dir() {
-        return fs::remove_tree(path)
+    if !meta.is_dir() {
+        fs::unlink(path)?
+        meter.file()
+        return Ok(())
     }
-    fs::unlink(path)
+    fs::remove_tree_with(
+        path,
+        &mut fn(is_dir) {
+            if is_dir {
+                meter.folder()
+            } else {
+                meter.file()
+            }
+        },
+    )
+}
+
+/// Whether moving `from` into the folder `destdir` takes a copy.
+pub fn crosses_volume(from: &str, destdir: &str) -> bool {
+    match (fs::lstat(from), fs::stat(destdir)) {
+        (Ok(source), Ok(target)) => source.dev() != target.dev()
+        _ => false
+    }
 }
 
 #[test]
@@ -142,6 +215,39 @@ fn a_copy_recreates_a_symlink_instead_of_reading_through_it() {
     // contents, quietly turning a pointer into a duplicate.
     let meta = fs::lstat(&copied).unwrap()
     assert(meta.is_symlink(), "the copy is a link, not a file")
+}
+
+#[test]
+fn a_move_that_cannot_remove_its_source_keeps_the_copy() {
+    let base = scratch("keepcopy")
+    let from = resolve::join(&base, "gone")
+    let to = resolve::join(&base, "copy")
+    write(&to, "all of it")
+    // A source that is no longer there is the simplest one that cannot be
+    // removed.
+    let why = finish_move(&from, &to).unwrap_err()
+    assert(why.message().contains("everything was copied"), "it says where the data is")
+    assert(read(&to) == "all of it", "and the data is there")
+}
+
+#[test]
+fn a_cancelled_copy_leaves_nothing_and_a_cancelled_removal_stops() {
+    let base = scratch("cancel")
+    let from = resolve::join(&base, "dir")
+    let _ = fs::mkdir(&from, 0o755)
+    for index in 0..5 {
+        write(&resolve::join(&from, &format("{index}")), "x")
+    }
+    let id = pkg::jobs::create("test", "cancelled copy")
+    let emitter = Emitter::for_job(&id, Arc::new(AtomicBool::new(false)))
+    let mut meter = Meter::new(Some(&emitter), "copy")
+    assert(pkg::jobs::cancel(&id), "the job is running")
+    std::thread::sleep(std::time::Duration::from_millis(250))
+    let to = resolve::join(&base, "copy")
+    assert(copy_entry_with(&from, &to, &mut meter).is_err(), "the copy was stopped")
+    assert(!fs::exists(&to), "and what it had written is gone")
+    assert(remove_entry_with(&from, &mut meter).is_err(), "the removal was stopped")
+    assert(fs::read_dir(&from).unwrap().len() == 4, "after the first file")
 }
 
 /// A fresh directory under the system temp dir.

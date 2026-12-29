@@ -4,6 +4,7 @@ pub use pkg::fsops::batch
 pub use pkg::fsops::folderpolicy
 pub use pkg::fsops::names
 pub use pkg::fsops::naming
+pub use pkg::fsops::progress
 pub use pkg::fsops::reserved
 pub use pkg::fsops::resolve
 pub use pkg::fsops::tests

@@ -12,7 +12,7 @@ import {
   E, Q, RememberMenuAction, SplitFileName, SplitRecentMenu,
 } from './03_utils.js';
 import { AddHandler, CancelBubble, EncodeEntities } from './04_dom.js';
-import { BatchBackground, StreamAPI } from './05_api.js';
+import { StreamAPI, TreeBackground } from './05_api.js';
 import { CloseThisPopup, Parent, Popup } from './06_popup.js';
 import { DeepSearch, Search, Toast } from './07_search.js';
 import {
@@ -502,12 +502,13 @@ export async function RunMoveOperation(fromdir, todir, files, iscopy)
       fromdir:    fromdir,
       todir:      todir,
       files:      files,
-      background: BatchBackground(files.length),
+      background: TreeBackground(files),
       ...(iscopy ? { copy: 1 } : {})
     },
     {
       onJob:   function(id) { task.jobid = id; },
       onInfo:  function(t) { task.info(t); },
+      onProgress: function(v) { task.progress(v); },
       onError: function(t) { anyerror = true; task.error(t); },
       onConflict: function(obj) { conflicts = obj; },
     },

@@ -3,7 +3,7 @@ import { RegisterAction } from './00a_actions.js';
 import { PluralWord, T } from './00b_i18n.js';
 import { GetExtension } from './03_utils.js';
 import { AddHandler, EncodeEntities } from './04_dom.js';
-import { BatchBackground, StreamAPI } from './05_api.js';
+import { BatchBackground, StreamAPI, TreeBackground } from './05_api.js';
 import { CloseThisPopup, ExitFullScreen, Parent, Popup } from './06_popup.js';
 import { Toast } from './07_search.js';
 import { RequireAuth } from './08_sort_view.js';
@@ -241,6 +241,7 @@ export async function SoftDeleteFiles(files)
     {
       onJob:   function(id) { task.jobid = id; },
       onInfo:  function(t) { task.info(t); },
+      onProgress: function(v) { task.progress(v); },
       onError: function(t) { anyerror = true; task.error(t); },
     },
     task.signal
@@ -277,10 +278,11 @@ export async function PermanentDeleteFiles(files)
 
   let exitcode = await StreamAPI(
     '/_fileapi/delete',
-    { files: files, permanentdelete: 1, background: BatchBackground(files.length) },
+    { files: files, permanentdelete: 1, background: TreeBackground(files) },
     {
       onJob:   function(id) { task.jobid = id; },
       onInfo:  function(t) { task.info(t); },
+      onProgress: function(v) { task.progress(v); },
       onError: function(t) { anyerror = true; task.error(t); },
     },
     task.signal
@@ -557,6 +559,7 @@ export async function UnDeleteFile(explicitfiles)
     {
       onJob:   function(id) { task.jobid = id; },
       onInfo:  function(t) { task.info(t); },
+      onProgress: function(v) { task.progress(v); },
       onError: function(t) { anyerror = true; task.error(t); },
     },
     task.signal

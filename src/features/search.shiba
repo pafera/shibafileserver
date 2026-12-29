@@ -29,6 +29,7 @@ use pkg::config::paths
 use pkg::features::page
 use pkg::fsops::folderpolicy
 use pkg::fsops::names
+use pkg::fsops::progress::Meter
 use pkg::fsops::reserved::Audience
 use pkg::fsops::resolve
 use pkg::fsops::walk
@@ -1042,6 +1043,10 @@ fn run(plan: &Plan, emitter: Option<&Emitter>) -> Outcome {
     }
     let mut options = walk::WalkOptions::new(plan.include_hidden, plan.audience)
     options.max_seconds = plan.maxseconds
+    let mut counted = walk::WalkOptions::new(plan.include_hidden, plan.audience)
+    counted.max_seconds = plan.maxseconds
+    let mut meter = Meter::new(emitter, "scan")
+    meter.scan(&plan.root, counted)
     let mut walker = walk::Walker::new(&plan.root, options)
     let mut scanned_paths: Vec<String> = Vec::new()
     let mut cacheable = true
@@ -1053,6 +1058,11 @@ fn run(plan: &Plan, emitter: Option<&Emitter>) -> Outcome {
             break
         }
         visited += 1
+        if entry.is_dir {
+            meter.folder()
+        } else {
+            meter.file()
+        }
         if !collector.alive() {
             out.cancelled = true
             break
@@ -1153,6 +1163,7 @@ fn run(plan: &Plan, emitter: Option<&Emitter>) -> Outcome {
             }
         }
     }
+    meter.finish()
     // A walk that stopped at its own deadline says so through its report.
     if walker.truncated() {
         truncated = true

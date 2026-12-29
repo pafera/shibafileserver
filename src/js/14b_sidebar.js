@@ -1,10 +1,10 @@
 import { AppURL } from './00_globals.js';
 import { RegisterActions } from './00a_actions.js';
 import { T } from './00b_i18n.js';
-import { BuildPaneQueryString } from './01_state.js';
+import { BuildPaneQueryString, SaveUIState } from './01_state.js';
 import { E } from './03_utils.js';
 import { EncodeEntities } from './04_dom.js';
-import { Popup } from './06_popup.js';
+import { CloseThisPopup, Popup } from './06_popup.js';
 import { UpdateTasksToolbarBadge } from './11_streamtask.js';
 import { IsWriteAction } from './14_drag_menus.js';
 import { Icon } from './14a_icons.js';
@@ -23,6 +23,8 @@ import { state } from './state.js';
 //   words   other names people look for it under, English only
 //   on      a switch: shown with a tick while true
 //   hint    its hotkey
+const SIDEBAR_FITS = window.matchMedia('(min-width: 900px)');
+
 const MENU_GROUPS = {
   add:    'New',
   go:     'Go to',
@@ -69,6 +71,9 @@ function ViewMenuEntries()
     { group: 'view', action: 'menu.zoomout', icon: 'minus', label: T('Zoom Out'), hint: ',', words: 'smaller text font size' },
     { group: 'view', action: 'menu.toggledualpane', icon: 'columns', label: T('Dual Pane'), hint: '\\', on: !!state.gDualPane, words: 'split two side by side' },
     { group: 'view', action: 'menu.togglehiddenfiles', icon: 'eye', label: T('Show Hidden Files'), hint: 'i', on: !!state.showhiddenfiles, words: 'dotfiles invisible' },
+    // On a narrow window the sidebar is always a drawer.
+    SIDEBAR_FITS.matches
+      && { group: 'view', action: 'sidebar.pin', icon: 'sidebar', label: T('Sidebar'), on: !SidebarHidden(), words: 'show hide menu collapse full width' },
     { group: 'view', action: 'menu.normalslideshow', icon: 'play', label: T('Slide Show'), hint: 'z', words: 'photos pictures play' },
     { group: 'view', action: 'menu.deepslideshow', icon: 'play', label: T('Deep Slide Show'), hint: 'x', words: 'photos pictures subfolders play' },
   ];
@@ -219,7 +224,9 @@ export function RenderSidebar()
   bar.innerHTML = `
     <div class="SidebarBrand">
       <img src="${AppURL('/_static/icon.svg')}" alt="" width="32" height="32">
-      <span>ShibaFileServer</span>
+      <span class="MenuRowName">ShibaFileServer</span>
+      <button type="button" class="PanelClose SidebarHide" title="${EncodeEntities(T('Hide the sidebar'))}"
+        aria-label="${EncodeEntities(T('Hide the sidebar'))}" data-action="sidebar.pin">${Icon('sidebar')}</button>
     </div>
     <button type="button" class="SidebarNew" aria-haspopup="menu" data-action="sidebar.new">
       ${Icon('plus')}<span class="MenuRowName">${EncodeEntities(T('New'))}</span>${Icon('down')}
@@ -240,6 +247,41 @@ export function RenderSidebar()
     </div>`;
 
   UpdateTasksToolbarBadge();
+}
+
+// ====================================================================
+// From 900px the sidebar stands beside the page until it is hidden. The
+// class is on <html> because the script in the page's head sets it from
+// the saved choice before anything is painted (src/features/page.shiba):
+// set any later, the page would jump sideways on every folder opened.
+function SidebarHidden()
+{
+  return document.documentElement.classList.contains('SidebarHidden');
+}
+
+function SetSidebarHidden(hidden)
+{
+  document.documentElement.classList.toggle('SidebarHidden', hidden);
+  SaveUIState('sidebar.hidden', hidden);
+
+  // The button that was pressed is gone; its opposite takes the focus.
+  E(hidden ? '.DrawerButton' : '.SidebarHide').focus();
+
+  // The list is a different width now: say so to everything that
+  // measured it.
+  window.dispatchEvent(new Event('resize'));
+}
+
+// The ☰ button brings back a hidden sidebar, or opens the drawer.
+function OnDrawerButton()
+{
+  if (SIDEBAR_FITS.matches)
+  {
+    SetSidebarHidden(false);
+  } else
+  {
+    ToggleDrawer(!document.body.classList.contains('DrawerOpen'));
+  }
 }
 
 // ====================================================================
@@ -295,7 +337,8 @@ export function WireSidebar()
 const SIDEBAR_ACTIONS = SIDEBAR_PLACES.concat(SIDEBAR_TOOLS).map(pair => pair[0]);
 
 RegisterActions({
-  'sidebar.toggle':  () => ToggleDrawer(!document.body.classList.contains('DrawerOpen')),
+  'sidebar.toggle':  OnDrawerButton,
+  'sidebar.pin':     (e, el) => { CloseThisPopup(el); SetSidebarHidden(!SidebarHidden()); },
   'sidebar.home':    () => { window.location.href = AppURL('/') + BuildPaneQueryString(); },
   'sidebar.new':     (e, el) => OpenSideMenu(el, ['add'], []),
   'sidebar.view':    (e, el) => OpenSideMenu(el, ['view'], []),

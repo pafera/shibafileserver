@@ -985,6 +985,7 @@ export function RenderBackgroundTasksList()
           <div class="Pad50 Width100P">
             <div class="Bold">${statusicon} ${title}</div>
             <div class="BackgroundTaskStatus">${EncodeEntities(statustext)}</div>
+            <div class="BackgroundTaskProgress">${EncodeEntities(task.finished ? '' : task.progresstext || '')}</div>
             <div class="BackgroundTaskMeta">Elapsed: ${elapsedstr}</div>
           </div>
         </div>
@@ -1042,6 +1043,13 @@ function DismissBackgroundTaskFromPanel(id)
   if (!task.finished && !confirm('Cancel "' + task.title + '"?'))
   {
     return;
+  }
+
+  // As the overlay's own Cancel does: a background job outlives its
+  // stream, so dismissing alone would leave it running.
+  if (!task.finished && task.jobid)
+  {
+    API('/_fileapi/jobs', { action: 'cancel', id: task.jobid });
   }
 
   // refreshAfter=false here — the user is on the panel, not on the

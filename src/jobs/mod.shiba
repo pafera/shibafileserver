@@ -47,6 +47,9 @@ const FINISHED_JOB_LIMIT: usize = 50
 /// Live lines buffered per job; a viewer further behind re-reads the log.
 const LIVE_DEPTH: usize = 256
 
+/// The `seq` of a live line the log does not hold.
+pub const UNLOGGED: usize = usize::MAX
+
 /// One live line: its absolute index (counting dropped lines) and its text.
 #[derive(Clone)]
 pub struct Line {
@@ -119,6 +122,9 @@ pub struct Job {
     /// Canonical served root of the principal that started it; empty means
     /// global-only.
     pub scope: String
+    /// The newest progress line, for a client that attaches later.
+    #[json(skip)]
+    pub progress: Option<String>
     /// Live lines to watchers; taken when the job ends, which closes it.
     #[json(skip)]
     pub live: Option<broadcast::Sender<Line>>
@@ -203,6 +209,8 @@ pub struct Snapshot {
     pub dropped: usize
     /// The retained tail, oldest first.
     pub lines: Vec<String>
+    /// The newest progress line, which is not one of `lines`.
+    pub progress: Option<String>
     /// From [`subscribe`]: every line after `emitted`, until the job ends.
     pub live: Option<broadcast::Receiver<Line>>
 }
@@ -251,6 +259,7 @@ pub fn create_scoped(kind: &str, title: &str, filepaths: Vec<String>, scope: &st
         } else {
             resolve::display_root(scope)
         },
+        progress: None,
         live: Some(live),
     }
     {
@@ -295,6 +304,31 @@ pub fn append(id: &str, line: &str) {
             }
             break
         }
+    }
+}
+
+/// Passes a progress line to a job's watchers and keeps it until the next one.
+pub fn progress(id: &str, line: &str) {
+    let live = {
+        let mut jobs = JOBS.lock()
+        let mut found = None
+        for job in jobs.iter_mut() {
+            if job.id == id {
+                job.progress = Some(line.to_string())
+                job.updated = time::now_unix()
+                found = job.live.clone()
+                break
+            }
+        }
+        found
+    }
+    if let Some(live) = live {
+        let _ = live.send(
+            Line {
+                seq: UNLOGGED,
+                text: line.to_string(),
+            },
+        )
     }
 }
 
@@ -470,6 +504,7 @@ fn capture(id: &str, subscribe: bool) -> Option<Snapshot> {
                     emitted: job.emitted,
                     dropped: dropped_of(job),
                     lines,
+                    progress: job.progress.clone(),
                     live: match (subscribe, &job.live) {
                         (true, Some(tx)) => Some(tx.subscribe())
                         _ => None
@@ -822,6 +857,7 @@ fn a_job_is_written_with_or_without_its_log() {
         updated: 2,
         cancelled: Arc::new(AtomicBool::new(false)),
         scope: "/s".to_string(),
+        progress: None,
         live: None,
     }
     assert_eq(

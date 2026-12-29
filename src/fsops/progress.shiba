@@ -1,0 +1,429 @@
+//! How far a long operation has come: folders, files and bytes done, and how
+//! many there are.
+//!
+//! One [`Meter`] per operation. The work reports what it finished, and the
+//! meter sends a `p` line at most every [`BEAT`], the first one a beat after
+//! the start: an operation that is over by then has sent nothing.
+//!
+//! The totals come from one of three places:
+//! - [`Meter::count`] walks a tree before the work touches it. For a copy or a
+//!   removal, whose work per entry dwarfs reading its name.
+//! - [`Meter::scan`] names the tree that the work itself is walking. The
+//!   folders in it are counted on a second thread, started with the first line
+//!   sent, so that a short scan costs nothing extra and a long one is not held
+//!   up.
+//! - A batch knows how many items it was handed.
+use std::json
+use std::sync::Arc
+use std::sync::Receiver
+use std::sync::atomic::AtomicBool
+use std::sync::atomic::AtomicUsize
+use std::sync::sync_channel
+use std::thread
+use std::time::Duration
+use std::time::Instant
+
+use pkg::fsops::resolve
+use pkg::fsops::walk
+use pkg::httpcore::ndjson::Emitter
+use pkg::sys::fs
+
+/// The least time between two lines.
+const BEAT: Duration = Duration::from_millis(200)
+
+/// What handling one entry is worth, in bytes: a thousand empty files take
+/// far longer than their size says.
+const ENTRY_WORK: f64 = 65536.0
+
+/// An amount of work, done or in total.
+#[derive(Clone, Copy)]
+pub struct Tally {
+    pub dirs: usize
+    pub files: usize
+    pub bytes: u64
+}
+
+impl Tally {
+    pub fn zero() -> Tally {
+        Tally {
+            dirs: 0,
+            files: 0,
+            bytes: 0,
+        }
+    }
+    fn work(&self) -> f64 {
+        (self.dirs + self.files) as f64 * ENTRY_WORK + self.bytes as f64
+    }
+}
+
+/// The folders of a tree, counted while something else walks it.
+struct Folders {
+    root: String
+    /// Taken by the thread that counts.
+    options: Option<walk::WalkOptions>
+    found: Arc<AtomicUsize>
+    finished: Arc<AtomicBool>
+    stop: Arc<AtomicBool>
+}
+
+/// The progress of one operation.
+pub struct Meter {
+    client: Option<Emitter>
+    /// What is being done; the client has the words for it.
+    phase: &'static str
+    done: Tally
+    total: Option<Tally>
+    folders: Option<Folders>
+    item: usize
+    items: usize
+    next: Instant
+    sent: bool
+    over: bool
+    stopped: bool
+    gone: bool
+}
+
+impl Meter {
+    /// A meter that tells `client`, or nobody.
+    pub fn new(client: Option<&Emitter>, phase: &'static str) -> Meter {
+        Meter {
+            client: match client {
+                Some(found) => Some(found.share())
+                None => None
+            },
+            phase,
+            done: Tally::zero(),
+            total: None,
+            folders: None,
+            item: 0,
+            items: 0,
+            next: Instant::now() + BEAT,
+            sent: false,
+            over: false,
+            stopped: false,
+            gone: false,
+        }
+    }
+    /// A meter nobody reads, for a caller with no progress to show.
+    pub fn silent() -> Meter {
+        Meter::new(None, "")
+    }
+    /// The work walks `root` under `options`, reporting each folder with
+    /// [`Meter::folder`].
+    pub fn scan(&mut self, root: &str, options: walk::WalkOptions) {
+        self.folders = Some(
+            Folders {
+                root: root.to_string(),
+                options: Some(options),
+                found: Arc::new(AtomicUsize::new(0)),
+                finished: Arc::new(AtomicBool::new(false)),
+                stop: Arc::new(AtomicBool::new(false)),
+            },
+        )
+    }
+    /// Adds everything at and under `path` to the total. File sizes are read
+    /// only when `sizes`.
+    pub fn count(&mut self, path: &str, sizes: bool) {
+        if self.client.is_none() {
+            return
+        }
+        let phase = self.phase
+        let done = self.done
+        self.phase = "count"
+        let mut total = self.total.unwrap_or(Tally::zero())
+        // Unknown until it is over, so the client shows no percentage.
+        self.total = None
+        let mut pending: Vec<String> = Vec::new()
+        match fs::lstat(path) {
+            Ok(meta) if meta.is_dir() => pending.push(path.to_string())
+            Ok(meta) => {
+                total.files += 1
+                total.bytes += meta.len()
+            }
+            Err(_) => {}
+        }
+        self.done = total
+        let _ = self.tick()
+        while let Some(current) = pending.pop() {
+            total.dirs += 1
+            // What cannot be read here fails in the work, which says why.
+            let entries = fs::read_dir(&current).unwrap_or_default()
+            for entry in &entries {
+                let Ok(name) = String::from_utf8(entry.name.clone()) else {
+                    continue
+                }
+                if entry.kind == 2 {
+                    pending.push(resolve::join(&current, &name))
+                    continue
+                }
+                total.files += 1
+                if sizes && entry.kind == 1 {
+                    if let Ok(meta) = fs::lstat(&resolve::join(&current, &name)) {
+                        total.bytes += meta.len()
+                    }
+                }
+            }
+            self.done = total
+            if !self.tick() {
+                break
+            }
+        }
+        self.phase = phase
+        self.done = done
+        self.total = Some(total)
+    }
+    /// Whether [`Meter::count`] has run.
+    pub fn counted(&self) -> bool {
+        self.total.is_some()
+    }
+    /// The total, when it is known without counting.
+    pub fn expect(&mut self, total: Tally) {
+        self.total = Some(total)
+    }
+    /// The work turns to something else, counted from nothing.
+    pub fn turn_to(&mut self, phase: &'static str) {
+        self.phase = phase
+        self.done = Tally::zero()
+        self.total = None
+        self.folders = None
+        // Long enough into the operation to say so at once.
+        if self.sent {
+            self.next = Instant::now()
+        }
+        let _ = self.tick()
+    }
+    /// Item `item`, from 1, of `items` begins.
+    pub fn on_item(&mut self, item: usize, items: usize) {
+        self.item = item
+        self.items = items
+        let _ = self.tick()
+    }
+    /// One folder more. False once the operation was cancelled, as with
+    /// everything below.
+    pub fn folder(&mut self) -> bool {
+        self.done.dirs += 1
+        self.tick()
+    }
+    /// One file more, its bytes reported apart.
+    pub fn file(&mut self) -> bool {
+        self.done.files += 1
+        self.tick()
+    }
+    pub fn bytes(&mut self, count: u64) -> bool {
+        self.done.bytes = self.done.bytes.saturating_add(count)
+        self.tick()
+    }
+    /// Several at once, such as a folder whose contents were known.
+    pub fn add(&mut self, more: Tally) -> bool {
+        self.done.dirs += more.dirs
+        self.done.files += more.files
+        self.done.bytes = self.done.bytes.saturating_add(more.bytes)
+        self.tick()
+    }
+    /// Whether a user cancelled this operation. A client that merely left does
+    /// not count: an entry half copied or half removed is worse than one
+    /// nobody watched.
+    pub fn stopped(&self) -> bool {
+        self.stopped
+    }
+    /// Whether nobody is waiting any more, which ends an operation that only
+    /// reads. As of the last beat.
+    pub fn gone(&self) -> bool {
+        self.gone
+    }
+    /// Sends where the operation ended, if it ever sent anything.
+    pub fn finish(&mut self) {
+        self.halt_count()
+        self.over = true
+        if self.sent {
+            self.send()
+        }
+    }
+    fn tick(&mut self) -> bool {
+        let Some(client) = &self.client else {
+            return true
+        }
+        let now = Instant::now()
+        if now < self.next {
+            return !self.stopped
+        }
+        self.next = now + BEAT
+        self.gone = client.is_closed()
+        self.stopped = self.stopped || client.is_cancelled()
+        if !self.gone {
+            self.start_count()
+            self.send()
+        }
+        !self.stopped
+    }
+    fn send(&mut self) {
+        if let Some(client) = &self.client {
+            client.progress(&self.fields())
+            self.sent = true
+        }
+    }
+    fn start_count(&mut self) {
+        let Some(folders) = &mut self.folders else {
+            return
+        }
+        let Some(mut options) = folders.options.take() else {
+            return
+        }
+        options.cancel = Some(Arc::clone(&folders.stop))
+        let root = folders.root.clone()
+        let found = Arc::clone(&folders.found)
+        let finished = Arc::clone(&folders.finished)
+        let _ = thread::spawn(
+            move fn() -> () {
+                if walk::count_folders(&root, options, &found) {
+                    finished.store(true)
+                }
+            },
+        )
+    }
+    fn halt_count(&mut self) {
+        if let Some(folders) = &self.folders {
+            folders.stop.store(true)
+        }
+    }
+    /// The share done, in percent, when there is a total to measure it by.
+    fn percent(&self) -> Option<f64> {
+        if self.over {
+            return Some(100.0)
+        }
+        let share = if let Some(total) = &self.total {
+            self.done.work() / total.work().max(1.0)
+        } else if let Some(folders) = &self.folders {
+            if !folders.finished.load() {
+                return None
+            }
+            self.done.dirs as f64 / folders.found.load().max(1) as f64
+        } else if self.items > 0 && self.phase != "count" {
+            (self.item - 1) as f64 / self.items as f64
+        } else {
+            return None
+        }
+        Some((share.min(1.0) * 1000.0).round() / 10.0)
+    }
+    /// The `v` of a `p` line. A total that is not known is left out.
+    fn fields(&self) -> json::Value {
+        let mut fields = json::Object::from([
+            ("phase", json::Value::text(self.phase)),
+            ("dirs", self.done.dirs.to_json()),
+            ("files", self.done.files.to_json()),
+            ("bytes", self.done.bytes.to_json()),
+        ])
+        if self.items > 1 {
+            fields.insert("item", self.item.to_json())
+            fields.insert("items", self.items.to_json())
+        }
+        if let Some(total) = &self.total {
+            fields.insert("totaldirs", total.dirs.to_json())
+            fields.insert("totalfiles", total.files.to_json())
+            fields.insert("totalbytes", total.bytes.to_json())
+        } else if let Some(folders) = &self.folders {
+            // The two walks are not in step: until the count has overtaken the
+            // work, what it found so far says nothing about what is left.
+            let found = folders.found.load()
+            if folders.finished.load() || found > self.done.dirs {
+                fields.insert("totaldirs", found.max(self.done.dirs).to_json())
+            }
+            if !folders.finished.load() {
+                fields.insert("counting", true.to_json())
+            }
+        }
+        if let Some(percent) = self.percent() {
+            fields.insert("pct", json::Value::float(percent))
+        }
+        json::Value::Object(fields)
+    }
+}
+
+impl Drop for Meter {
+    fn drop(&mut self) {
+        self.halt_count()
+    }
+}
+
+#[cfg(test)]
+fn sample() -> (std::fs::TempDir, String) {
+    let temp = std::fs::TempDir::new().unwrap()
+    let root = resolve::display_root(&format("{}", temp.path()))
+    std::fs::create_dir_all(format("{root}/a/b")).unwrap()
+    std::fs::create_dir_all(format("{root}/c")).unwrap()
+    std::fs::write(format("{root}/one"), "1").unwrap()
+    std::fs::write(format("{root}/a/two"), "22").unwrap()
+    std::fs::write(format("{root}/a/b/three"), "333").unwrap()
+    (temp, root)
+}
+
+#[cfg(test)]
+fn listener() -> (Emitter, Receiver<Vec<u8>>) {
+    let (tx, rx) = sync_channel::<Vec<u8>>(64)
+    (Emitter::new(tx, Arc::new(AtomicBool::new(false))), rx)
+}
+
+#[test]
+fn a_count_finds_every_folder_file_and_byte() {
+    let (_temp, root) = sample()
+    let (emitter, _rx) = listener()
+    let mut meter = Meter::new(Some(&emitter), "copy")
+    meter.count(&root, true)
+    let total = meter.total.unwrap()
+    assert_eq(total.dirs, 4, "the root is one of them")
+    assert_eq(total.files, 3, "files")
+    assert_eq(total.bytes, 6 as u64, "bytes")
+    meter.count(&format("{root}/one"), true)
+    assert_eq(meter.total.unwrap().files, 4, "a second path adds to it")
+    assert(meter.phase == "copy", "and the operation is still the same one")
+}
+
+#[test]
+fn a_short_operation_sends_nothing() {
+    let (emitter, rx) = listener()
+    let mut meter = Meter::new(Some(&emitter), "copy")
+    meter.file()
+    meter.finish()
+    assert(rx.try_recv().is_err(), "it was over within a beat")
+}
+
+#[test]
+fn a_line_says_what_is_done_and_what_there_is() {
+    let (emitter, rx) = listener()
+    let mut meter = Meter::new(Some(&emitter), "delete")
+    meter.expect(
+        Tally {
+            dirs: 1,
+            files: 3,
+            bytes: 0,
+        },
+    )
+    meter.next = Instant::now()
+    meter.file()
+    let line = String::from_utf8(rx.recv().unwrap()).unwrap()
+    let sent: json::Value = json::from_str(&line).unwrap()
+    assert(sent.get_str("t") == Some("p"), "its own kind of line")
+    let fields = sent.get("v").unwrap()
+    assert(fields.get_i64("files") == Some(1), "one file")
+    assert(fields.get_i64("totalfiles") == Some(3), "of three")
+    assert(fields.get("pct").unwrap().as_f64() == Some(25.0), "one entry of four")
+    assert(fields.get("item").is_none(), "a single item is not counted out")
+}
+
+#[test]
+fn the_folders_of_a_scan_are_counted_beside_it() {
+    let (_temp, root) = sample()
+    let (emitter, _rx) = listener()
+    let mut meter = Meter::new(Some(&emitter), "scan")
+    meter.scan(&root, walk::WalkOptions::new(true, pkg::fsops::reserved::Audience::Served))
+    assert(meter.percent().is_none(), "nothing is known yet")
+    meter.next = Instant::now()
+    meter.folder()
+    for _wait in 0..500 {
+        if meter.percent().is_some() {
+            break
+        }
+        thread::sleep(Duration::from_millis(10))
+    }
+    assert(meter.percent() == Some(25.0), "one folder of four")
+}
