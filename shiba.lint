@@ -11,6 +11,8 @@ W0008 mutex_atomic src/features/checksums.shiba 1
 W0008 as_truncating src/features/checksums.shiba 1
 # JSON written by hand keeps the exact bytes of the wire format.
 W0008 json_derive src/features/checksums.shiba 2
+# The endpoints name the member that has the wrong type.
+W0008 json_derive src/features/diskusage.shiba 1
 # JSON written by hand keeps the exact bytes of the wire format.
 W0008 json_derive src/features/duplicates.shiba 1
 # The mutex guards a compound update.

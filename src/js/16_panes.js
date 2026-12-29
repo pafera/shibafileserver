@@ -2291,15 +2291,19 @@ export async function LoadActivePane(path, pushHistory)
     return;
   }
 
+  // New listing: the selected names no longer refer to anything here,
+  // and neither does the instant-search filter that was narrowing the
+  // folder we just left. A re-listing of the same folder keeps the
+  // filter: the live watcher causes those by itself, and the narrowed
+  // list would jump back to the whole folder under the person reading it.
+  ClearSelectionModel();
+
+  if (pushHistory || path !== state.currentpath) { ClearNameFilter(); }
+
   state.currentpath  = path;
   state.currentdirs  = resp.dirinfos || [];
   state.currentfiles = resp.files    || [];
   UpdateDocumentTitle(state.currentpath);
-  // New listing: the selected names no longer refer to anything here,
-  // and neither does the instant-search filter that was narrowing the
-  // folder we just left.
-  ClearSelectionModel();
-  ClearNameFilter();
   state.freespace = resp.freespace || 0;
   RefreshQuota(false);
   state.gFileListContext = 'folder';

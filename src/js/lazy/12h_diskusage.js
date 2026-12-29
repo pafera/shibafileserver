@@ -43,7 +43,9 @@ let gDiskUsageEntries = {};
 // or drilling elsewhere actually stops the server walking the tree.
 let gDiskUsageController = null;
 
-export async function DiskUsage(path)
+// `refresh` measures again instead of using the totals the server
+// remembers from earlier visits.
+export async function DiskUsage(path, refresh)
 {
   // currentpath tracks the active pane's folder in dual-pane mode, so
   // the menu acts on whichever pane the user last focused.
@@ -70,6 +72,7 @@ export async function DiskUsage(path)
         <a class="DiskUsageUp" title="Up one level">⬆️</a>
         <span class="DiskUsagePath"></span>
         <span class="DiskUsageTotal"></span>
+        <a class="DiskUsageRescan" title="Measure again">🔄</a>
         <a class="DiskUsageExit" title="Exit (Esc)">🔚</a>
       </div>
       <div class="DiskUsageToolbar" hidden>
@@ -105,6 +108,11 @@ export async function DiskUsage(path)
     {
       DiskUsage(parent);
     }
+  };
+
+  overlay.querySelector('.DiskUsageRescan').onclick = function()
+  {
+    DiskUsage(gDiskUsagePath, 1);
   };
 
   // Header select-all toggles every row's checkbox, then re-syncs. Reads
@@ -145,6 +153,7 @@ export async function DiskUsage(path)
 
   let entries   = [];
   let total     = 0;
+  let age       = 0;
   let painted   = 0;
   let lastpaint = 0;
 
@@ -174,7 +183,7 @@ export async function DiskUsage(path)
 
   let exitcode = await StreamAPI(
     '/_fileapi/diskusage',
-    { path: path, stream: 1 },
+    { path: path, stream: 1, refresh: refresh ? 1 : 0 },
     {
       onInfo: function(text)
       {
@@ -206,6 +215,8 @@ export async function DiskUsage(path)
         {
           total = fields.total;
         }
+
+        age = fields.age || 0;
       },
     },
     mycontroller.signal
@@ -218,7 +229,7 @@ export async function DiskUsage(path)
 
   // The user may have closed the overlay or drilled elsewhere while we
   // awaited the response; bail if our overlay is gone or superseded.
-  if (!document.body.contains(overlay) || gDiskUsagePath !== path)
+  if (!document.body.contains(overlay))
   {
     return;
   }
@@ -230,7 +241,8 @@ export async function DiskUsage(path)
     return;
   }
 
-  overlay.querySelector('.DiskUsageTotal').innerText = 'Total: ' + HumanBytes(total);
+  overlay.querySelector('.DiskUsageTotal').innerText = 'Total: ' + HumanBytes(total)
+    + (age >= 60 ? ' · measured ' + Math.floor(age / 60) + ' min ago' : '');
 
   Repaint(true);
 }

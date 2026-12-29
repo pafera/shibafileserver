@@ -20,6 +20,8 @@ import {
   CheckInterruptedUploads, OnHotkey, ProcessUploadFiles, UploadFile,
 } from './13_hotkeys_upload.js';
 import { WireFileRowDragAndDrop, WireUploadDragAndDrop } from './14_drag_menus.js';
+import { WireSidebar } from './14b_sidebar.js';
+import { WireFilePanel } from './14d_filepanel.js';
 import {
   ApplyToolbarOverflow, IsNarrowScreen, RefreshTrashCount,
   RenderActionToolbar, RenderSelectionBottomBar,
@@ -303,6 +305,8 @@ export function WireGlobalHandlers()
 
   ChangeFontSize(0);
   RenderActionToolbar();
+  WireSidebar();
+  WireFilePanel();
   RenderSelectionBottomBar();
 
   // The upload form's heading is drawn server-side in English (see

@@ -3,11 +3,9 @@ import { RegisterAction } from './00a_actions.js';
 import { T } from './00b_i18n.js';
 import {
   CompressFile, ConvertFile, DeCompressFile, LazyBundleLoaded,
-  RefreshOpenPeerTaskPanels, SendFilesToDevices, ShowNearbyServers,
-  ShowRecycleBin,
+  RefreshOpenPeerTaskPanels, SendFilesToDevices,
 } from './00c_lazy.js';
 import { BuildPaneQueryString, LoadUIState, SaveUIState } from './01_state.js';
-import { ShowThemePicker } from './02_theme.js';
 import {
   E, IsEmpty, Merge, NamePatternMatcher, SortMenuRows, SplitFileName, StrCmp, TimeDiffString,
   UTCToLocal,
@@ -19,18 +17,20 @@ import { DeepSearch, Search, Toast, ToastHtml } from './07_search.js';
 import { ChooseSort } from './08_sort_view.js';
 import { DeleteFile } from './10_fileops.js';
 import {
-  DismissBackgroundTask, RestoreBackgroundTask, UpdateTasksToolbarBadge,
+  DismissBackgroundTask, RestoreBackgroundTask,
 } from './11_streamtask.js';
 import { CopyFile, DuplicateFile, MoveFile, RenameFile } from './12c_fileops_ui.js';
-import { ShowFavoriteFoldersMenu } from './12d_favorites.js';
 import { OpenFile } from './12e_openwith.js';
-import { NewFolder, ShowQRCode, ShowRecentFiles } from './12f_newitems.js';
 import { FetchDetachedJobs } from './12m_jobs.js';
 import { CombineFiles, SelectionCanCombine } from './12s_combine.js';
-import { SelectionHasMedia, ShowHotkeys, ShowPageMenu } from './14_drag_menus.js';
+import { SelectionHasMedia } from './14_drag_menus.js';
+import { Icon } from './14a_icons.js';
+import { RenderSidebar, SetSidebarTrashCount } from './14b_sidebar.js';
+import { RenderMenuSearch } from './14c_menusearch.js';
+import { FilePanelFits, FilePanelShown, RenderFilePanel } from './14d_filepanel.js';
 import {
   ApplySelectionToDOM, InvalidateVisibleEntriesCache, RenderFiles, RowName,
-  ToggleDualPane, VisibleEntryNames,
+  VisibleEntryNames,
 } from './16_panes.js';
 import { ViewModeById } from './16a_viewmodes.js';
 import { state } from './state.js';
@@ -120,6 +120,10 @@ export function SelectToHere(e, el)
       ApplySelectionToDOM();
     }
   }
+
+  // With nothing selected before, nothing is now, and this card is not a
+  // silent target for the next action either.
+  if (!gSelection.has(targetname)) { state.currentelement = 0; }
 
   UpdateSelectionCount();
 }
@@ -276,6 +280,10 @@ export function OnSelect(e, el)
   // so the next shift-click ranges from this row.
   state.gLastSelectionAnchor  = name;
 
+  // The boxes say what the next action is about from here on. A card
+  // whose menu was opened earlier must not still be part of it.
+  state.currentelement  = 0;
+
   UpdateSelectionCount();
 }
 
@@ -326,6 +334,8 @@ export function UpdateSelectionCount()
 
     ApplyToolbarOverflow('.SelectionBottomBar');
   }
+
+  RenderFilePanel();
 }
 
 // ====================================================================
@@ -396,9 +406,9 @@ export function SortFiles(sortmethod)
 }
 
 // ====================================================================
-// Render the always-on top toolbar: nav icons (page menu, recent files,
-// QR), Home, the breadcrumb path for the current folder, and
-// the action verbs (Upload, New folder, Search, ...).
+// Render the always-on toolbar: the breadcrumb path of the current
+// folder, and what is done to the folder as a whole (Upload, Search,
+// Sort, View). Everything else is in the sidebar (14b_sidebar.js).
 //
 // Mounted once at page load into the .ActionToolbar container, which
 // is rendered server-side OUTSIDE .FileList so it survives the
@@ -424,17 +434,6 @@ export function RenderActionToolbar()
 
   let ls = [];
 
-  ls.push('<button type="button" aria-label="' + EncodeEntities(T('Page menu'))
-    + '" title="' + EncodeEntities(T('Page menu')) + '" data-action="toolbar.pagemenu">☰</button>');
-  // On a phone Search leads the bar, so it is never pushed behind ».
-  let searchbtn = '<button type="button" class="Color4" title="' + EncodeEntities(T('Search this folder')) + ' (t)" data-action="act.search">🔍 '
-    + EncodeEntities(T('Search')) + '</button>';
-  let narrow    = IsNarrowScreen();
-
-  if (narrow)
-  {
-    ls.push(searchbtn);
-  }
   // Breadcrumb anchors do a real browser navigation (full reload), so
   // in dual-pane mode they need the current pane query string appended
   // — otherwise clicking up to a parent folder would drop dual-pane
@@ -443,7 +442,7 @@ export function RenderActionToolbar()
   // an href= attribute; lenient browsers tolerate raw & but strict
   // parsers (and validators) flag it.
   let panequery = BuildPaneQueryString().replace(/&/g, '&amp;');
-  ls.push(`<a class="Breadcrumb" href="${AppURL('/')}${panequery}">🏠 ${EncodeEntities(T('Home'))}</a>`);
+  ls.push(`<a class="Breadcrumb" href="${AppURL('/')}${panequery}">${EncodeEntities(T('Home'))}</a>`);
 
   let parts = state.currentpath.split('/');
 
@@ -459,75 +458,48 @@ export function RenderActionToolbar()
     }
   }
 
-  ls.push('<button type="button" class="RecentFilesButton" aria-label="' + EncodeEntities(T('Recently uploaded files')) + '" title="' + EncodeEntities(T('Recently uploaded files')) + '" data-action="act.recentfiles">🆕</button>');
-  ls.push('<button type="button" class="QRCodeButton" aria-label="Show this server\'s QR code" title="Show this server\'s QR code" data-action="act.qrcode">QR</button>');
+  // `label` is the text on the button, `title` its tooltip and `mark` the
+  // classes other code finds it by.
+  let button = function(action, icon, label, title, mark)
+  {
+    return `<button type="button" class="${mark || ''}" title="${EncodeEntities(title)}" data-action="${action}">`
+      + `${Icon(icon)} ${EncodeEntities(label)}</button>`;
+  };
+
+  if (state.gNameFilter)
+  {
+    ls.push(`<button type="button" class="FilterChip" title="${EncodeEntities(T('Clear'))}" data-action="search.clearfilter">`
+      + `“${EncodeEntities(state.gNameFilter)}” ${Icon('x')}</button>`);
+  }
+
+  ls.push('<span class="ToolbarGap"></span>');
 
   if (state.canwrite)
   {
-    ls.push('<button type="button" class="Color3" title="' + EncodeEntities(T('Upload files')) + '" data-action="upload.choose">📤 '
-      + EncodeEntities(T('Upload')) + '</button>');
+    ls.push(button('upload.choose', 'upload', T('Upload'), T('Upload files'), 'ToolbarPrimary'));
     ls.push('<span class="UploadBadge"></span>');
-    ls.push('<button type="button" class="Color3" title="' + EncodeEntities(T('New folder')) + ' (k)" data-action="act.newfolder">📁 '
-      + EncodeEntities(T('New folder')) + '</button>');
   } else
   {
-    ls.push(`<span class="ReadOnlyChip" title="${EncodeEntities(T('Needs write password'))}">🔒 ${EncodeEntities(T('Read-only'))}</span>`);
-    ls.push(`<button type="button" class="Color3 ToolbarLoginButton" title="${EncodeEntities(T('Log in with the write password'))} (w)" data-action="act.login">🔑 ${EncodeEntities(T('Login'))}</button>`);
+    ls.push(`<span class="ReadOnlyChip" title="${EncodeEntities(T('Needs write password'))}">${EncodeEntities(T('Read-only'))}</span>`);
+    ls.push(button('act.login', 'key', T('Login'), T('Log in with the write password') + ' (w)', 'ToolbarPrimary ToolbarLoginButton'));
   }
 
-  if (!narrow)
-  {
-    ls.push(searchbtn);
-  }
+  ls.push(button('act.search', 'search', T('Search'), T('Search this folder') + ' (t)'));
+  ls.push(button('act.deepsearch', 'folder', T('Deep search'), T('Search recursively') + ' (f)'));
+  ls.push(button('act.choosesort', 'sort', T('Sort'), T('Sort') + ': ' + state.currentsort + ' (s)', 'SortButton'));
 
-  // Trash lives in the bin, not the folder; the chip opens it.
-  if (state.canwrite && gTrashCount > 0)
-  {
-    ls.push(`<button type="button" class="Color2 RecycleBinChip" title="${EncodeEntities(T('Recycle Bin'))}" data-action="act.recyclebin">🗑 ${EncodeEntities(T('Recycle bin'))} (${gTrashCount})</button>`);
-  }
-
-  ls.push('<button type="button" class="Color4" title="' + EncodeEntities(T('Search recursively')) + ' (f)" data-action="act.deepsearch">🔎 '
-    + EncodeEntities(T('Deep search')) + '</button>');
-  // Sort for every view, not only the dual-pane table header.
-  ls.push(`<button type="button" class="Color6 SortButton" title="${EncodeEntities(T('Sort') + ': ' + state.currentsort)} (s)" data-action="act.choosesort">⇅ ${EncodeEntities(T('Sort'))}</button>`);
-  ls.push('<button type="button" class="Color2 FavoriteFoldersButton" title="' + EncodeEntities(T('Favorite folders')) + '" data-action="act.favoritesmenu">⭐ '
-    + EncodeEntities(T('Favorites')) + '</button>');
-  ls.push(`<button type="button" class="Color5${state.gDualPane ? ' Active' : ''}" title="Dual-pane explorer (\\)" data-action="act.toggledualpane">🗂️ ${EncodeEntities(T('Dual pane'))}${state.gDualPane ? ' ✅' : ''}</button>`);
-  // Gated on `canread` for the same reason Upload is gated on `canwrite`
-  // above: peer discovery is a READ-tier endpoint, so on a secured server
-  // a visitor who has not logged in gets nothing from it. Offering the
-  // button anyway advertised a feature that could only answer with a
-  // login prompt. Reaching it from the ☰ menu still works and still shows
-  // that prompt — the menu gates nothing, by its own convention.
-  if (state.canread !== false)
-  {
-    ls.push('<button type="button" class="Color5" title="' + EncodeEntities(T('Find nearby Shiba servers')) + '" data-action="act.nearbyservers">🌐 '
-      + EncodeEntities(T('Nearby')) + '</button>');
-  }
-
-  ls.push('<button type="button" class="Color5 TasksToolbarButton" title="' + EncodeEntities(T('Background & auto-sync tasks')) + '" data-action="act.taskspanel">⚙ '
-    + EncodeEntities(T('Tasks')) + '</button>');
-  // Sits beside Theme because both answer "how do I want this to look",
-  // and carries the ACTIVE mode's name in its tooltip rather than in its
-  // label: the thirteen names run from "List" to "Captioned Cards", and
-  // a label that changes width would shuffle every button after it —
-  // including the overflow chevron, whose position the toolbar-overflow
-  // spec pins. `.Active` marks any view other than the default, the same
-  // signal Dual pane uses.
+  // The ring marks any view other than the default, and the tooltip
+  // names it: the names differ too much in length for the label.
   let viewmode = ViewModeById(state.filedisplaymode) || ViewModeById('list');
-  let viewname = viewmode ? viewmode.name : 'List';
 
-  // `▦` rather than an emoji: it is already this app's own symbol for
-  // view style (the per-pane toggle uses it), and it renders identically
-  // everywhere. 🎴 — the glyph the menu item uses — draws as a red
-  // playing card on macOS, which reads as neither "view" nor "layout".
-  ls.push(`<button type="button" class="Color6 ViewModeButton${state.filedisplaymode === 'list' ? '' : ' Active'}" title="View: ${EncodeEntities(viewname)} — click to change (v)" data-action="act.chooseview">▦ ${EncodeEntities(T('View'))}</button>`);
-  ls.push('<button type="button" class="Color6" title="'
-    + EncodeEntities(T('Choose a colour theme')) + '" data-action="act.themepicker">🎨 '
-    + EncodeEntities(T('Theme')) + '</button>');
-  ls.push('<button type="button" class="Color2" title="'
-    + EncodeEntities(T('Show keyboard shortcuts (h)')) + '" data-action="act.hotkeys">❓ '
-    + EncodeEntities(T('Help')) + '</button>');
+  ls.push(button('toolbar.view', 'grid', T('View'), T('View') + ': ' + (viewmode ? viewmode.name : 'List'),
+    'ViewModeButton' + (state.filedisplaymode === 'list' ? '' : ' Active')));
+
+  if (FilePanelFits())
+  {
+    ls.push(button('panel.toggle', 'info', T('Details'), T('Show or hide the file panel'),
+      FilePanelShown() ? 'Active' : ''));
+  }
 
   bar.innerHTML = ls.join('\n');
 
@@ -538,10 +510,10 @@ export function RenderActionToolbar()
     btn.dataset.toolbarhtml  = btn.outerHTML;
   }
 
-  // The Tasks toolbar button shows a count badge of any
-  // backgrounded long-running tasks. Reapply on every re-render since
-  // the toolbar wipes its own innerHTML on folder navigation.
-  UpdateTasksToolbarBadge();
+  // The menus change with the same things the toolbar does: signing in,
+  // the language, the folder, a switch turned on.
+  RenderMenuSearch();
+  RenderSidebar();
 
   ApplyToolbarOverflow('.ActionToolbar');
 }
@@ -1562,9 +1534,7 @@ export function FormatTableSize(n)
 // The overflow chevron reuses these same buttons verbatim and gets the
 // closing behaviour from a `popup.close` on its container — see
 // ShowToolbarOverflowPopup.
-RegisterAction('act.recentfiles',    () => ShowRecentFiles());
 RegisterAction('act.choosesort',     () => ChooseSort());
-RegisterAction('act.recyclebin',     () => ShowRecycleBin());
 
 // ====================================================================
 // True on a phone-sized viewport.
@@ -1574,7 +1544,7 @@ export function IsNarrowScreen()
 }
 
 // ====================================================================
-// How many entries the trash holds, for the toolbar chip.
+// How many entries the trash holds, for the sidebar's Recycle Bin row.
 // One listtrash scan at a time; a call during a scan queues one rerun.
 var gTrashCount      = 0;
 var gTrashCountBusy  = false;
@@ -1654,7 +1624,8 @@ export async function RefreshTrashCount()
   if (!failed && n !== gTrashCount)
   {
     gTrashCount = n;
-    RenderActionToolbar();
+    SetSidebarTrashCount(n);
+    RenderSidebar();
   }
 
   if (gTrashCountAgain)
@@ -1663,15 +1634,8 @@ export async function RefreshTrashCount()
     RefreshTrashCount();
   }
 }
-RegisterAction('act.qrcode',         () => ShowQRCode());
-RegisterAction('act.newfolder',      () => NewFolder());
 RegisterAction('act.search',         () => Search());
 RegisterAction('act.deepsearch',     () => DeepSearch());
-RegisterAction('act.toggledualpane', () => ToggleDualPane());
-RegisterAction('act.nearbyservers',  () => ShowNearbyServers());
-RegisterAction('act.taskspanel',     () => ShowTasksPanel());
-RegisterAction('act.themepicker',    () => ShowThemePicker());
-RegisterAction('act.hotkeys',        () => ShowHotkeys());
 RegisterAction('act.delete',         () => DeleteFile());
 RegisterAction('act.rename',         () => RenameFile());
 RegisterAction('act.move',           () => MoveFile());
@@ -1685,8 +1649,6 @@ RegisterAction('act.send',           () => SendFilesToDevices());
 RegisterAction('act.open',           () => OpenFile());
 RegisterAction('act.selectnone',     () => SelectNone());
 
-RegisterAction('toolbar.pagemenu',   (e, el) => ShowPageMenu(el));
-RegisterAction('act.favoritesmenu',  (e, el) => ShowFavoriteFoldersMenu(e, el));
 
 // ====================================================================
 // Server-tasks panel. The task title used to be dug out of the DOM

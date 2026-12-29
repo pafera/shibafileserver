@@ -373,6 +373,7 @@ export function Popup(content, options)
       case 'bottom':
         left  =  parentrect.left;
         top    =  parentrect.bottom;
+        break;
       default:
         // Find the side with the most space and put the popup there
         let leftspace   = Math.abs(parentrect.left - viewportrect.left);

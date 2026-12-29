@@ -251,7 +251,7 @@ export async function ShowRecentFiles()
 
   if (button)
   {
-    button.innerText = '⌛';
+    button.classList.add('Busy');
   }
 
   if (recentfilescontroller)
@@ -338,7 +338,7 @@ export async function ShowRecentFiles()
     // button goes back. That is the bug this function existed to have.
     if (button)
     {
-      button.innerText = '🆕';
+      button.classList.remove('Busy');
     }
 
     CloseWholeTreeProgress('RecentFilesProgress');

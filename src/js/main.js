@@ -45,6 +45,10 @@ import * as m12s_combine from './12s_combine.js';
 import * as m12t_passkeys from './12t_passkeys.js';
 import * as m13_hotkeys_upload from './13_hotkeys_upload.js';
 import * as m14_drag_menus from './14_drag_menus.js';
+import * as m14a_icons from './14a_icons.js';
+import * as m14b_sidebar from './14b_sidebar.js';
+import * as m14c_menusearch from './14c_menusearch.js';
+import * as m14d_filepanel from './14d_filepanel.js';
 import * as m15_editfile from './15_editfile.js';
 import * as m15_render from './15_render.js';
 import * as m15a_codeviewer from './15a_codeviewer.js';
@@ -90,6 +94,10 @@ Object.assign(pf, { state },
   m12t_passkeys,
   m13_hotkeys_upload,
   m14_drag_menus,
+  m14a_icons,
+  m14b_sidebar,
+  m14c_menusearch,
+  m14d_filepanel,
   m15_editfile,
   m15_render,
   m15a_codeviewer,

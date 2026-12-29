@@ -1,7 +1,8 @@
 //! `POST /_fileapi/diskusage` and `POST /_fileapi/listtrash`.
 //!
 //! Both take the same `DirectoryRequest` — a path and a `stream` flag — so they
-//! share a file.
+//! share a file. `refresh` makes `diskusage` measure again instead of using the
+//! totals `dirsizes` remembers.
 //!
 //! `diskusage` reports the immediate children of one directory with their
 //! subtree totals, largest first: the slow ones are the big ones, so the
@@ -12,6 +13,7 @@
 use std::json
 
 use pkg::config::flags
+use pkg::features::dirsizes
 use pkg::features::page
 use pkg::fsops::folderpolicy
 use pkg::fsops::names
@@ -29,12 +31,6 @@ use pkg::sys::fs
 use pkg::sys::time
 use pkg::util::percent
 
-/// How deep a subtree total is measured.
-const DISK_USAGE_MAX_DEPTH: usize = 64
-
-/// How long one subtree total may take: 20 s.
-const DISK_USAGE_MAX_SECONDS: u64 = 20
-
 /// Rows `listtrash` reports before it says `truncated`.
 const TRASH_MAX_ENTRIES: usize = 10000
 
@@ -51,12 +47,13 @@ const IS_FILE: i64 = 2
 const IS_SYMLINK: i64 = 4
 
 /// Every key a directory body may carry.
-const KNOWN_KEYS: [&'static str; 6] = [
+const KNOWN_KEYS: [&'static str; 7] = [
     "path",
     "dirname",
     "foldername",
     "filename",
     "stream",
+    "refresh",
     "csrf_token",
 ]
 
@@ -67,6 +64,7 @@ const PATH_KEYS: [&'static str; 4] = ["path", "dirname", "foldername", "filename
 struct DirectoryRequest {
     path: String
     stream: i64
+    refresh: bool
 }
 
 /// The body, refusing an unknown key and a wrong type.
@@ -93,21 +91,28 @@ fn parse_request(body: &json::Value) -> Result<DirectoryRequest, String> {
             break
         }
     }
-    let stream = match object.get("stream") {
-        Some(value) => {
-            let Some(found) = value.as_i64() else {
-                return Err("invalid type for `stream`: expected an integer")
-            }
-            found
-        }
-        None => 0
-    }
+    let stream = switch_of(object, "stream")?
+    let refresh = switch_of(object, "refresh")? != 0
     Ok(
         DirectoryRequest {
             path,
             stream,
+            refresh,
         },
     )
+}
+
+/// The integer at `name`, or 0 without one.
+fn switch_of(object: &json::Object, name: &str) -> Result<i64, String> {
+    match object.get(name) {
+        Some(value) => {
+            let Some(found) = value.as_i64() else {
+                return Err(format("invalid type for `{name}`: expected an integer"))
+            }
+            Ok(found)
+        }
+        None => Ok(0)
+    }
 }
 
 /// One row of a disk-usage answer, in the listing's field order.
@@ -115,35 +120,15 @@ fn usage_row(name: &str, size: u64, entryflags: i64) -> json::Value {
     json!({"filename": name, "size": size, "modified": 0, "flags": entryflags})
 }
 
-/// The bytes under `path`, summing regular files and stopping at the depth and
-/// time caps.
-fn directory_size(path: &str, audience: Audience) -> u64 {
-    // Hidden names are measured: `walk_allows` never pruned a dotfile, and a
-    // folder's size that omitted them would be a number the user cannot
-    // reconcile with `du`.
-    let mut options = walk::WalkOptions::new(true, audience)
-    options.max_depth = DISK_USAGE_MAX_DEPTH
-    options.max_seconds = DISK_USAGE_MAX_SECONDS
-    let mut walker = walk::Walker::new(path, options)
-    let mut total: u64 = 0
-    loop {
-        let Some(entry) = walker.next() else {
-            break
-        }
-        if (entry.flags & IS_FILE) != 0 {
-            total = total.saturating_add(entry.size)
-        }
-    }
-    total
-}
-
 /// What one `diskusage` run produced.
 #[derive(Serialize)]
-#[json(view(listing(path, total, rows = "entries")), view(summary(total, rows = "sorted")))]
+#[json(view(listing(path, total, rows = "entries")), view(summary(total, age, rows = "sorted")))]
 struct Usage {
     /// The measured directory, as the client named it.
     path: String
     total: u64
+    /// Seconds since the oldest figure in `total` was measured.
+    age: i64
     rows: Vec<json::Value>
 }
 
@@ -152,12 +137,20 @@ fn measure(fullpath: &str, audience: Audience, emitter: Option<&Emitter>, dirpat
     let mut usage = Usage {
         path: dirpath.to_string(),
         total: 0,
+        age: 0,
         rows: Vec::new(),
     }
     let Ok(listing) = fs::read_dir(fullpath) else {
         return usage
     }
+    let now = time::now_unix()
     for child in listing {
+        // Nobody is waiting for the rest; what is finished is remembered.
+        if let Some(found) = emitter {
+            if found.is_closed() {
+                break
+            }
+        }
         let name = String::from_utf8_lossy(&child.name)
         let childpath = resolve::join(fullpath, &name)
         let Ok(metadata) = fs::lstat(&childpath) else {
@@ -173,7 +166,9 @@ fn measure(fullpath: &str, audience: Audience, emitter: Option<&Emitter>, dirpat
             if let Some(found) = emitter {
                 found.info(&format("Measuring {name}…"))
             }
-            directory_size(&childpath, audience)
+            let found = dirsizes::measure(&childpath, audience, emitter)
+            usage.age = usage.age.max(now - found.at)
+            found.size
         } else {
             entryflags |= IS_FILE
             metadata.len()
@@ -231,6 +226,9 @@ pub fn diskusage(context: &Context, request: &mut Request) -> Response {
     let audience = Audience::Served
     let Some(fullpath) = resolve::read_with_flags(&serverroot, &dirpath, siteflags, audience) else {
         return Response::error("unspecified", &format("Could not find {}", parsed.path))
+    }
+    if parsed.refresh {
+        dirsizes::note_changed(&[fullpath.clone()])
     }
     if parsed.stream == 0 {
         let usage = measure(&fullpath, audience, None, &dirpath)
@@ -381,7 +379,7 @@ fn collect_trash(
             walker.skip_current()
         }
         let size = if entry.is_dir {
-            directory_size(&entry.path, audience)
+            dirsizes::measure(&entry.path, audience, emitter).size
         } else {
             entry.size
         }

@@ -5,6 +5,7 @@
 //! may read an open server and can never write.
 use pkg::config::paths
 use pkg::features::audit
+use pkg::features::dirsizes
 use pkg::features::listing
 use pkg::features::search
 use pkg::fsops::folderpolicy
@@ -245,6 +246,8 @@ pub fn audit(principal: &Principal, action: &str, paths: &[String]) {
     }
     // A folder policy file that changed changes what is visible under it.
     folderpolicy::clear_cache()
+    // The totals of the folders around it, for the disk usage view.
+    dirsizes::note_changed(paths)
     // The search index's refresh hook: a mutation makes the index stale, and
     // the refresher revalidates it by directory mtime rather than waiting for
     // the next scheduler tick. The paths are recorded as well as the

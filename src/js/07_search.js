@@ -4,7 +4,7 @@ import { Debounce, E, StrCmp } from './03_utils.js';
 import { AddHandler, CancelBubble, EncodeEntities } from './04_dom.js';
 import { API, StreamAPI } from './05_api.js';
 import { CloseThisPopup, ErrorPopup, InputPopup, Popup } from './06_popup.js';
-import { SortFiles } from './15_render.js';
+import { RenderActionToolbar, SortFiles } from './15_render.js';
 import {
   ClearSelectionModel, EntryDisplayName, EntryPath, LoadActivePane, RenderFiles,
   RenderInactivePane, VisibleEntryCount,
@@ -45,6 +45,9 @@ export function ApplySearchFilter(searchterm)
     RenderInactivePane();
   }
 
+  // The toolbar names the filter, and is where it is taken off again.
+  RenderActionToolbar();
+
   if (!state.gNameFilter)
   {
     return;
@@ -59,6 +62,8 @@ export function ApplySearchFilter(searchterm)
     if (filelist) { filelist.appendChild(card); }
   }
 }
+
+RegisterAction('search.clearfilter', () => ApplySearchFilter(''));
 
 // ====================================================================
 // Drop the instant-search filter without repainting — for callers that

@@ -12,6 +12,7 @@ pub use pkg::features::checksums
 pub use pkg::features::combine
 pub use pkg::features::convert
 pub use pkg::features::create
+pub use pkg::features::dirsizes
 pub use pkg::features::diskusage
 pub use pkg::features::downloadlinks
 pub use pkg::features::duplicates

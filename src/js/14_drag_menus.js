@@ -9,7 +9,7 @@ import {
 import { LoadUIState, SaveUIState } from './01_state.js';
 import { ShowThemePicker } from './02_theme.js';
 import {
-  E, Q, RememberMenuAction, SortMenuRows, SplitFileName, SplitRecentMenu, StrCmp,
+  E, Q, RememberMenuAction, SplitFileName, SplitRecentMenu,
 } from './03_utils.js';
 import { AddHandler, CancelBubble, EncodeEntities } from './04_dom.js';
 import { BatchBackground, StreamAPI } from './05_api.js';
@@ -39,6 +39,8 @@ import {
 import { CopyDownloadURL, CopyFilePath, ShareLink } from './12j_sharing.js';
 import { CombineFiles, SelectionCanCombine } from './12s_combine.js';
 import { HandleUploadDrop } from './13_hotkeys_upload.js';
+import { Icon } from './14a_icons.js';
+import { FilePanelShown, ShowInFilePanel } from './14d_filepanel.js';
 import { EditFile } from './15_editfile.js';
 import {
   SelectAll, SelectByPattern, SelectFile, SelectToHere, ShowTasksPanel, ShutdownServer,
@@ -549,25 +551,8 @@ export async function RunMoveOperation(fromdir, todir, files, iscopy)
 }
 
 // ====================================================================
-// Menu sections. Menus are written flat; OrganizeMenuHTML() files each
-// entry under File / View / Tools / Admin by its data-action, and
-// disables write actions (with a tooltip) when the session cannot write.
-export const MENU_ACTION_GROUPS = {
-  File: ['menu.newfolder', 'menu.newfile', 'menu.upload', 'menu.urldownload',
-    'menu.showrecentfiles', 'menu.showrecyclebin', 'menu.showundohistory', 'menu.favorites',
-    'menu.openfile', 'menu.previewfile', 'menu.readbook', 'menu.browsearchive', 'viewer.open', 'menu.editfile',
-    'menu.downloadasattachment', 'zip.download.menu', 'menu.copyfile', 'menu.movefile',
-    'menu.duplicatefile', 'menu.renamefile', 'menu.deletefile', 'menu.undeletefile',
-    'menu.sendfilestodevices'],
-  View: ['menu.toggledualpane', 'menu.choosesort', 'menu.chooseview', 'menu.togglehiddenfiles',
-    'menu.toggleoneclickdownload', 'menu.toggleoneclickopen', 'menu.zoomin', 'menu.zoomout',
-    'menu.showthemepicker', 'menu.language', 'menu.normalslideshow', 'menu.deepslideshow',
-    'menu.showhotkeys', 'menu.selectfile', 'menu.selectall', 'menu.selectbypattern',
-    'menu.selectnone', 'menu.selecttohere'],
-  Admin: ['menu.login', 'menu.passkeys', 'menu.editsettings', 'menu.manageaccounts', 'menu.shutdownserver',
-    'menu.permanentdelete', 'menu.runshellcommand'],
-};
-
+// The entries that only work with a write password. A read-only session
+// sees them dimmed, with the reason in the tooltip.
 const MENU_WRITE_ACTIONS = new Set([
   'menu.newfolder', 'menu.newfile', 'menu.upload', 'menu.urldownload', 'menu.showundohistory',
   'menu.copyfile', 'menu.movefile', 'menu.duplicatefile', 'menu.renamefile', 'menu.deletefile',
@@ -581,11 +566,13 @@ const MENU_WRITE_ACTIONS = new Set([
 // leaves the machine.
 const FILE_MENU_RECENT_KEY = 'filemenu.recent';
 
-// Marks one action's markup unavailable in a read-only session: the row
-// stays in the menu, dimmed, with the reason in its tooltip. Shared by
-// OrganizeMenuHTML (the page menu) and the file palette, so the two
-// cannot disagree about which actions need a write password.
-export function GateWriteAction(html, action)
+export function IsWriteAction(action)
+{
+  return MENU_WRITE_ACTIONS.has(action);
+}
+
+// Marks one row of the file palette unavailable in a read-only session.
+function GateWriteAction(html, action)
 {
   if (state.canwrite || !MENU_WRITE_ACTIONS.has(action))
   {
@@ -593,378 +580,112 @@ export function GateWriteAction(html, action)
   }
 
   return String(html).replace(/<a\b[^>]*>/,
-    `<a class="Disabled" aria-disabled="true" title="${EncodeEntities(T('Needs write password'))}">`);
-}
-
-function MenuGroupOf(action)
-{
-  for (let name of Object.keys(MENU_ACTION_GROUPS))
-  {
-    if (MENU_ACTION_GROUPS[name].indexOf(action) !== -1) { return name; }
-  }
-
-  return 'Tools';
-}
-
-export function OrganizeMenuHTML(html)
-{
-  let groups = { File: [], View: [], Tools: [], Admin: [] };
-
-  String(html).replace(/<a\b[^>]*>[\s\S]*?<\/a>/g, function(item)
-  {
-    let m   = /data-action="([^"]+)"/.exec(item);
-    let act = m ? m[1] : '';
-
-    item = GateWriteAction(item, act);
-
-    groups[MenuGroupOf(act)].push(item);
-
-    return item;
-  });
-
-  // Each group is sorted by its rows' visible labels HERE, at render
-  // time, rather than by hand in the menu's source list — so the page
-  // menu and the file menu both stay alphabetical however their entries
-  // are written or translated. Per group, not per menu: File / View /
-  // Tools / Admin is the outer order and must not be shuffled.
-  return Object.keys(groups).map(function(name)
-  {
-    return groups[name].length
-      ? '<div class="MenuGroupLabel" role="presentation">' + EncodeEntities(T(name)) + '</div>'
-        + SortMenuRows(groups[name]).join('')
-      : '';
-  }).join('');
+    `<a class="MenuRow Disabled" aria-disabled="true" title="${EncodeEntities(T('Needs write password'))}">`);
 }
 
 // ====================================================================
-export function ShowPageMenu(el)
-{
-  // Each entry carries a `label` used purely for sorting (the visible text,
-  // sans emoji prefix) and the `html` that gets rendered. Sorting by `label`
-  // at render time keeps the menu alphabetical automatically, so new items
-  // can be added in any position below without hand-placing them.
-  let entries =
-  [
-    { label: T('Deep Search'), html: `<a data-action="menu.deepsearch">
-        🍳 ${T('Deep Search')}
-        <span class="FloatRight">f</span>
-      </a>` },
-    { label: T('Content Search'), html: `<a data-action="menu.contentsearch">
-        🔎 ${T('Content Search')}
-      </a>` },
-    ...(state.semanticsearch ? [{ label: T('Search by Meaning'), html: `<a data-action="menu.semanticsearch">
-        ✨ ${T('Search by Meaning')}
-      </a>` }] : []),
-    { label: T('Deep Slide Show'), html: `<a data-action="menu.deepslideshow">
-        🖼️ ${T('Deep Slide Show')}
-        <span class="FloatRight">x</span>
-      </a>` },
-    { label: T('Disk Usage'), html: `<a data-action="menu.diskusage">
-        📊 ${T('Disk Usage')}
-      </a>` },
-    { label: T('Find Duplicates'), html: `<a data-action="duplicates.find">
-        👯 ${T('Find Duplicates')}
-      </a>` },
-    { label: T('Background Jobs'), html: `<a data-action="jobs.show">
-        🧰 ${T('Background Jobs')}
-      </a>` },
-    // WRITE-gated server-side; hidden here so the menu does not offer a
-    // reader an entry that can only ever answer "please log in first".
-    ...(state.canwrite ? [{ label: T('Activity Log'), html: `<a data-action="menu.showauditlog">
-        🧾 ${T('Activity Log')}
-      </a>` }] : []),
-    { label: T('Dual Pane'), html: `<a data-action="menu.toggledualpane">
-        🗂️ ${T('Dual Pane')} ${state.gDualPane ? '✅' : ''}
-        <span class="FloatRight">\\</span>
-      </a>` },
-    { label: T('Favorites'), html: `<a data-action="menu.favorites">
-        ⭐ ${T('Favorites')}
-      </a>` },
-    { label: T('Language'), html: `<a data-action="menu.language">
-        🌐 ${T('Language')}
-      </a>` },
-    { label: T('Hotkeys'), html: `<a data-action="menu.showhotkeys">
-        ⌨️ ${T('Hotkeys')}
-        <span class="FloatRight">h</span>
-      </a>` },
-    { label: state.canwrite ? T('Logout') : T('Login'), html: `<a data-action="menu.login">
-        ${state.canwrite ? '🔚 ' + T('Logout') : '🔑 ' + T('Login')}
-        <span class="FloatRight">w</span>
-      </a>` },
-    // Only in a `--features passkeys` build, and only signed in: a
-    // passkey is registered for the password you are signed in with.
-    ...(state.passkeys && state.passkeys.built && state.loggedin
-      ? [{ label: T('Passkeys'), html: `<a data-action="menu.passkeys">
-        🔐 ${T('Passkeys')}
-      </a>` }] : []),
-    { label: T('Nearby Servers'), html: `<a data-action="menu.shownearbyservers">
-        🌐 ${T('Nearby Servers')}
-      </a>` },
-    { label: T('New Folder'), html: `<a data-action="menu.newfolder">
-        ➕ ${T('New Folder')}
-        <span class="FloatRight">k</span>
-      </a>` },
-    { label: T('One Click Download'), html: `<a data-action="menu.toggleoneclickdownload">
-        ⬇️ ${T('One Click Download')} ${state.oneclickdownload ? '✅' : ''}
-        <span class="FloatRight">;</span>
-      </a>` },
-    { label: T('One Click Open'), html: `<a data-action="menu.toggleoneclickopen">
-        📂 ${T('One Click Open')} ${state.oneclickopen ? '✅' : ''}
-      </a>` },
-    { label: T('QR Code'), html: `<a data-action="menu.showqrcode">
-        📱 ${T('QR Code')}
-      </a>` },
-    { label: T('Recent'), html: `<a data-action="menu.showrecentfiles">
-        🔎 ${T('Recent')}
-        <span class="FloatRight">e</span>
-      </a>` },
-    { label: T('Recycle Bin'), html: `<a data-action="menu.showrecyclebin">
-        🗑 ${T('Recycle Bin')}
-      </a>` },
-    { label: T('Search'), html: `<a data-action="menu.search">
-        🔎 ${T('Search')}
-        <span class="FloatRight">t</span>
-      </a>` },
-    { label: T('Select by Pattern'), html: `<a data-action="menu.selectbypattern">
-        🎯 ${T('Select by Pattern')}
-      </a>` },
-    // ADMIN-gated server-side (`getconfig`/`saveconfig`); hidden here
-    // for the same reason Activity Log is, since a WRITE-tier user
-    // clicking it got a bare HTTP 403 in the settings panel.
-    // `canmanage` is ADMIN and not folder-scoped; the routes
-    // refuse a scoped admin, so it sees neither item.
-    // First run: the local operator opens the full settings (the server
-    // admits them until a credential exists); anyone else gets the
-    // setup form, which is the only thing that can configure it then.
-    ...(state.canmanage || state.firstrun ? [{ label: T('Settings'), html: `<a data-action="menu.editsettings">
-        ⚙ ${T('Settings')}
-      </a>` }] : []),
-    ...(state.canmanage ? [{ label: T('Accounts & Shares'), html: `<a data-action="menu.manageaccounts">
-        👥 ${T('Accounts & Shares')}
-      </a>` }] : []),
-    { label: T('Show Hidden Files'), html: `<a data-action="menu.togglehiddenfiles">
-        🕵🏻 ${T('Show Hidden Files')}
-        <span class="FloatRight">i</span>
-      </a>` },
-    ...(state.canshell
-      ? [{ label: T('Shutdown Server'), html: `<a data-action="menu.shutdownserver">﻿⏻ ${T('Shutdown Server')}</a>` }]
-      : []),
-    { label: T('Slide Show'), html: `<a data-action="menu.normalslideshow">
-        🎦 ${T('Slide Show')}
-        <span class="FloatRight">z</span>
-      </a>` },
-    { label: T('Sort'), html: `<a data-action="menu.choosesort">
-        🔀 ${T('Sort')}
-        <span class="FloatRight">s</span>
-      </a>` },
-    { label: T('Tasks'), html: `<a data-action="menu.showtaskspanel">
-        ⚙ ${T('Tasks')}
-      </a>` },
-    { label: T('Theme'), html: `<a data-action="menu.showthemepicker">
-        🎨 ${T('Theme')}
-      </a>` },
-    { label: T('Undo'), html: `<a data-action="menu.showundohistory">
-        ↩️ ${T('Undo')}
-      </a>` },
-    { label: T('View Style'), html: `<a data-action="menu.chooseview">
-        🎴 ${T('View Style')}
-        <span class="FloatRight">v</span>
-      </a>` },
-    { label: T('Zoom In'), html: `<a data-action="menu.zoomin">
-        + ${T('Zoom In')}
-        <span class="FloatRight">.</span>
-      </a>` },
-    { label: T('Zoom Out'), html: `<a data-action="menu.zoomout">
-        - ${T('Zoom Out')}
-        <span class="FloatRight">,</span>
-      </a>` },
-  ];
-
-  {
-    entries.push(
-      { label: T('New File'), html: `<a data-action="menu.newfile">
-        📄 ${T('New File')}
-      </a>` },
-      { label: T('Upload'), html: `<a data-action="menu.upload">
-        📤 ${T('Upload')}
-      </a>` });
-
-    // Only when the server enabled it.
-    if (state.urldownload)
-    {
-      entries.push(
-        { label: T('Download from URL'), html: `<a data-action="menu.urldownload">
-          🌐 ${T('Download from URL')}
-        </a>` });
-    }
-  }
-
-  entries.sort((a, b) => StrCmp(a.label, b.label, 1));
-
-  Popup(
-    `<div class="ContextMenu">
-      ${OrganizeMenuHTML(entries.map(entry => entry.html).join(''))}
-    </div>`,
-    {
-      parent:           el,
-      closeonmouseout:  1,
-      width:            "14em"
-    }    
-  );
-}
-
-// ====================================================================
+// A card's ☰. With the file panel on screen the card joins the
+// selection and the panel shows its actions; otherwise the file palette
+// opens over the page.
 export function OnFileMenu(e, el)
 {
   CancelBubble(e);
-  
+
+  let row  = Parent(el, '.FileEntry');
+  let name = RowName(row);
+
+  if (FilePanelShown() && name !== null && Parent(row, '.FileList'))
+  {
+    ShowInFilePanel(row, name);
+    return;
+  }
+
   state.currentelement  = el;
 
-  // One menu row. The emoji, the translated label and the hotkey hint
-  // are the only things that vary between the actions, so they are
-  // arguments rather than thirty hand-written anchor strings.
-  //
-  // Not named `row`: each block below already binds `let row` to the
-  // listing row the menu was opened on, and a shadowed helper fails at
-  // the call site with "row is not a function".
-  let menuitem = function(action, icon, label, hint)
-  {
-    return {
-      action: action,
-      html: `<a data-action="${action}">${icon} ${label}`
-        + (hint ? `<span class="FloatRight">${hint}</span>` : '')
-        + '</a>'
-    };
-  };
+  OpenFilePalette(name === null ? [] : [name]);
+}
 
-  // The read-only viewer is offered for any text file, to any reader —
-  // it cannot write, so gating it behind `canwrite` the way the editor
-  // is would withhold the safe option from exactly the people who
-  // should be given it rather than the editor.
-  let viewEntry = 0;
-  {
-    let row = Parent(state.currentelement, '.FileEntry');
-    let nameEl = row ? row.querySelector('.FileName') : null;
-    if (nameEl)
-    {
-      let filename = nameEl.textContent;
-      let parts = filename.split('.');
-      let ext = parts.length > 1 ? parts[parts.length - 1].toLowerCase() : '';
-      if (TEXTFILES.has(ext))
-      {
-        viewEntry = menuitem('viewer.open', '👁', T('View file'), 'V');
-      }
-    }
-  }
+// ====================================================================
+// Every action the menus offer for `names`, in no particular order: the
+// palette sorts them and the file panel picks the ones it shows.
+//
+// Preview / Read / Browse, View and Edit depend on what the file is, so
+// they are only offered for a single one.
+export function FileActionEntries(names)
+{
+  let item = (action, icon, label, hint) => ({ action: action, icon: icon, label: label, hint: hint || '' });
 
-  // Preview opens the file in the slideshow overlay rather than
-  // downloading it. Offered for what that overlay can actually render —
-  // the text-ish formats and PDF — which is a wider set than the code
-  // viewer's TEXTFILES and a different question from "can this be
-  // edited".
-  //
-  // It matters most for the case the code viewer does not cover at all:
-  // a PDF on a phone, where the alternative is a download and whatever
-  // app the OS decides owns the extension.
-  let previewEntry = 0;
-  {
-    let row = Parent(state.currentelement, '.FileEntry');
-    let nameEl = row ? row.querySelector('.FileName') : null;
-
-    if (nameEl && SlideshowCanShow(nameEl.textContent))
-    {
-      previewEntry = menuitem('menu.previewfile', '🔍', T('Preview'));
-    }
-    else if (nameEl && IsBookName(nameEl.textContent))
-    {
-      previewEntry = menuitem('menu.readbook', '📖', T('Read'));
-    }
-    else if (nameEl && IsBrowsableArchiveName(nameEl.textContent))
-    {
-      previewEntry = menuitem('menu.browsearchive', '🗂', T('Browse'));
-    }
-  }
-
-  // Determine whether the current file is a text file accessible for editing
-  let editEntry = 0;
-  if (state.canwrite)
-  {
-    let row = Parent(state.currentelement, '.FileEntry');
-    let nameEl = row ? row.querySelector('.FileName') : null;
-    if (nameEl)
-    {
-      let filename = nameEl.textContent;
-      let parts = filename.split('.');
-      let ext = parts.length > 1 ? parts[parts.length - 1].toLowerCase() : '';
-      if (TEXTFILES.has(ext) || SOURCECODE.has(ext) || SLIDESHOW_TEXT_EXTENSIONS.has(ext))
-      {
-        editEntry = menuitem('menu.editfile', '✏️', T('Edit'));
-      }
-    }
-  }
-
-  // One entry per action. The order below is deliberately arbitrary:
-  // the palette floats the actions this browser ran last on top and
-  // sorts everything else alphabetically, so a new entry can go anywhere
-  // in this list without hand-placing it.
   let entries = [
-    menuitem('menu.openfile',             '📂', T('Open'), 'o'),
-    menuitem('menu.copyfile',             '📋', T('Copy'), 'c'),
-    menuitem('menu.duplicatefile',        '📋', T('Duplicate'), 'D'),
-    menuitem('menu.movefile',             '✂️', T('Move'), 'm'),
-    menuitem('menu.renamefile',           '↪', T('Rename'), 'r'),
-    menuitem('menu.deletefile',           '❌', T('Delete'), 'd'),
-    menuitem('menu.undeletefile',         '🔄', T('Undelete'), 'u'),
-    menuitem('menu.permanentdelete',      '💀', T('Permanent Delete'), 'p'),
-    menuitem('menu.downloadasattachment', '📥', T('Download'), 'l'),
-    menuitem('zip.download.menu',         '⬇', T('Download ZIP'), 'Z'),
-    menuitem('menu.sendfilestodevices',   '➡️', T('Send'), 'g'),
-    menuitem('menu.sharelink',            '🔗', T('Share link')),
-    menuitem('menu.copyfilepath',         '📋', T('Copy path')),
-    menuitem('menu.copydownloadurl',      '🔗', T('Copy download link')),
-    menuitem('menu.compressfile',         '📦', T('Compress'), 'j'),
-    menuitem('menu.decompressfile',       '🎆', T('Decompress'), 'q'),
-    menuitem('menu.batchrename',          '🔤', T('Batch rename…')),
-    menuitem('menu.tagphotos',            '🏷', EncodeEntities(T('Tags & rating…'))),
-    menuitem('menu.filtertags',           '🔎', T('Filter by tag…')),
-    menuitem('menu.verifychecksums',      '🔒', T('Verify checksums')),
-    menuitem('menu.recordchecksums',      '🔐', T('Record checksums')),
-    menuitem('menu.showversions',         '🕓', T('Versions…')),
-    menuitem('menu.runshellcommand',      '🤖', T('Run command'), 'y'),
-    menuitem('menu.selectfile',           '↪', T('Select')),
-    menuitem('menu.selectall',            '🔢', T('Select All'), 'a'),
-    menuitem('menu.selectnone',           '🛇', T('Select None'), 'n'),
-    menuitem('menu.selecttohere',         '👇', T('Select to Here')),
+    item('menu.openfile',             'send',       T('Open with an app'), 'o'),
+    item('menu.copyfile',             'copy',       T('Copy'), 'c'),
+    item('menu.duplicatefile',        'copy',       T('Duplicate'), 'D'),
+    item('menu.movefile',             'move',       T('Move'), 'm'),
+    item('menu.renamefile',           'pencil',     T('Rename'), 'r'),
+    item('menu.deletefile',           'trash',      T('Delete'), 'd'),
+    item('menu.undeletefile',         'undo',       T('Undelete'), 'u'),
+    item('menu.permanentdelete',      'x',          T('Permanent Delete'), 'p'),
+    item('menu.downloadasattachment', 'download',   T('Download'), 'l'),
+    item('zip.download.menu',         'archive',    T('Download ZIP'), 'Z'),
+    item('menu.sendfilestodevices',   'send',       T('Send'), 'g'),
+    item('menu.sharelink',            'link',       T('Share link')),
+    item('menu.copyfilepath',         'copy',       T('Copy path')),
+    item('menu.copydownloadurl',      'link',       T('Copy download link')),
+    item('menu.compressfile',         'archive',    T('Compress'), 'j'),
+    item('menu.decompressfile',       'folder',     T('Decompress'), 'q'),
+    item('menu.batchrename',          'pencil',     T('Batch rename…')),
+    item('menu.tagphotos',            'tag',        T('Tags & rating…')),
+    item('menu.filtertags',           'search',     T('Filter by tag…')),
+    item('menu.verifychecksums',      'lock',       T('Verify checksums')),
+    item('menu.recordchecksums',      'lock',       T('Record checksums')),
+    item('menu.showversions',         'clock',      T('Versions…')),
+    item('menu.runshellcommand',      'keyboard',   T('Run command'), 'y'),
+    item('menu.selectfile',           'cursor',     T('Select')),
+    item('menu.selectall',            'check',      T('Select All'), 'a'),
+    item('menu.selectnone',           'x',          T('Select None'), 'n'),
+    item('menu.selecttohere',         'cursor',     T('Select to Here')),
   ];
 
-  // Rows whose existence depends on the selection or on the file itself:
-  // a reader is offered Preview / Read / Browse for what the overlay can
-  // actually render, and Edit only for what it can actually edit.
-  for (let entry of [viewEntry, editEntry, previewEntry])
+  if (names.length === 1)
   {
-    if (entry)
+    let name = names[0];
+    let ext  = SplitFileName(name)[1].toLowerCase();
+
+    // The read-only viewer is offered for any text file, to any reader:
+    // it cannot write, so holding it back the way the editor is would
+    // withhold the safe option from the people who should have it.
+    if (TEXTFILES.has(ext)) { entries.push(item('viewer.open', 'eye', T('View file'), 'V')); }
+
+    // Preview opens the file in the slideshow overlay instead of
+    // downloading it, for whatever that overlay can draw. It matters
+    // most for a PDF on a phone, which the text viewer does not cover.
+    if (SlideshowCanShow(name))             { entries.push(item('menu.previewfile', 'image', T('Preview'))); }
+    else if (IsBookName(name))              { entries.push(item('menu.readbook', 'file', T('Read'))); }
+    else if (IsBrowsableArchiveName(name))  { entries.push(item('menu.browsearchive', 'archive', T('Browse'))); }
+
+    if (state.canwrite && (TEXTFILES.has(ext) || SOURCECODE.has(ext) || SLIDESHOW_TEXT_EXTENSIONS.has(ext)))
     {
-      entries.push(entry);
+      entries.push(item('menu.editfile', 'pencil', T('Edit')));
     }
   }
 
-  if (SelectionHasMedia())
-  {
-    entries.push(menuitem('menu.convertfile', '🔄', T('Convert'), 'b'));
-  }
+  if (SelectionHasMedia())   { entries.push(item('menu.convertfile', 'image', T('Convert'), 'b')); }
+  if (SelectionCanCombine()) { entries.push(item('menu.combinefiles', 'link', T('Combine'))); }
 
-  if (SelectionCanCombine())
-  {
-    entries.push(menuitem('menu.combinefiles', '🔗', T('Combine')));
-  }
+  return entries;
+}
 
-  // A read-only session still SEES what it cannot run — dimmed, with the
-  // reason in the tooltip — instead of the action vanishing and leaving
-  // the user to guess whether the feature exists at all.
-  for (let entry of entries)
-  {
-    entry.html = GateWriteAction(entry.html, entry.action);
-  }
+// ====================================================================
+// The file palette: every file action, with a filter box.
+export function OpenFilePalette(names)
+{
+  let entries = FileActionEntries(names).map(entry => ({
+    action: entry.action,
+    html:   GateWriteAction(
+      `<a class="MenuRow" data-action="${entry.action}">${Icon(entry.icon)}`
+        + `<span class="MenuRowName">${EncodeEntities(entry.label)}</span>`
+        + (entry.hint ? `<span class="FloatRight">${entry.hint}</span>` : '') + '</a>',
+      entry.action),
+  }));
 
   let split = SplitRecentMenu(entries, LoadUIState(FILE_MENU_RECENT_KEY, []));
 
@@ -1229,19 +950,10 @@ const HOTKEY_SECTIONS = [
     ],
   },
   {
-    title: 'Toolbar Buttons',
+    title: 'Menus',
     keys: [
-      ['📤 Upload', 'Upload files to the current folder'],
-      ['📁 New folder', 'Create a new subfolder'],
-      ['🔍 Search', 'Filter files in the current folder'],
-      ['🔎 Deep search', 'Recursively search subfolders'],
-      ['⭐ Favorites', 'Jump to a bookmarked folder, or save the current one'],
-      ['🗂️ Dual pane', 'Toggle side-by-side dual-pane explorer'],
-      ['🌐 Nearby', 'Discover other Shiba servers on the LAN'],
-      ['⚙ Tasks', 'View background tasks and auto-sync jobs; badge shows running count'],
-      ['🎨 Theme', 'Choose a colour theme'],
-      ['❓ Help', 'Show this keyboard shortcuts panel'],
-      ['🗕 Minimize', 'Run a long task in the background (view/restore under ⚙ Tasks)'],
+      ['Ctrl+K / ⌘K', 'Search the menus'],
+      ['🗕 Minimize', 'Run a long task in the background (view/restore under Tasks)'],
     ],
   },
   {

@@ -1,0 +1,374 @@
+//! Directory totals, remembered between requests.
+//!
+//! The disk usage view asks for one folder at a time and the user walks up and
+//! down from there. One walk already passes through every folder below its
+//! start, so each total it completes is kept: going down is then a lookup, and
+//! going up measures only the siblings nobody has looked at.
+//!
+//! A total stops counting when
+//! - the server changes something at, below or above it (`note_changed`, from
+//!   `auth::scope::audit`, which every mutating handler passes through),
+//! - the folder's own mtime moves, which catches an entry another program
+//!   added, renamed or removed directly in it, or
+//! - it is older than [`TTL_SECS`], for everything another program did deeper.
+//!
+//! The view says how old its figures are and can ask for new ones.
+use std::collections::BTreeMap
+use std::sync::Mutex
+
+use pkg::fsops::reserved::Audience
+use pkg::fsops::resolve
+use pkg::fsops::walk
+use pkg::httpcore::ndjson::Emitter
+use pkg::sys::time
+
+/// How deep a subtree total is measured.
+const MAX_DEPTH: usize = 64
+
+/// How long one subtree total may take: 20 s.
+const MAX_SECONDS: u64 = 20
+
+/// How long a total is believed: 10 minutes.
+const TTL_SECS: i64 = 600
+
+/// The most totals kept, about 30 MB of paths.
+const MAX_TOTALS: usize = 200000
+
+/// The most changes kept for walks still running.
+const MAX_CHANGES: usize = 1000
+
+/// How many entries go by between two looks at whether the client left.
+const CANCEL_STRIDE: usize = 256
+
+/// `FileEntry::IS_FILE`.
+const IS_FILE: i64 = 2
+
+/// What a measurement found.
+#[derive(Clone, Copy)]
+pub struct Measured {
+    pub size: u64
+    /// Unix seconds of the oldest figure in `size`.
+    pub at: i64
+}
+
+struct Total {
+    found: Measured
+    /// The folder's mtime when it was measured.
+    mtime: i64
+}
+
+struct Totals {
+    /// By absolute path. Ordered, so that everything below a folder is one
+    /// range and can be dropped without looking at the rest.
+    known: BTreeMap<String, Total>
+    /// Changes since the process started, newest last, cut at the front.
+    changes: Vec<String>
+    /// How many changes were cut.
+    forgotten: usize
+}
+
+static TOTALS: Mutex<Totals> = Mutex::new(
+    Totals {
+        known: BTreeMap::new(),
+        changes: Vec::new(),
+        forgotten: 0,
+    },
+)
+
+impl Totals {
+    /// How many changes there have been.
+    fn sequence(&self) -> usize {
+        self.forgotten + self.changes.len()
+    }
+    fn get(&self, path: &str, mtime: i64, now: i64) -> Option<Measured> {
+        let total = self.known.get(path)?
+        if total.mtime != mtime || now - total.found.at >= TTL_SECS {
+            return None
+        }
+        Some(total.found)
+    }
+    /// Keeps a total measured by a walk that began at change `since`, unless
+    /// something at or below `path` changed under the walk.
+    fn put(&mut self, path: &str, total: Total, since: usize) {
+        if since < self.forgotten {
+            return
+        }
+        for changed in &self.changes[since - self.forgotten..] {
+            if touches(path, changed) {
+                return
+            }
+        }
+        if self.known.len() >= MAX_TOTALS {
+            self.shed()
+        }
+        self.known.insert(path.to_string(), total)
+    }
+    /// Drops the deepest half or more. The folders near the top cost the most
+    /// to measure and are the ones every visit starts from.
+    fn shed(&mut self) {
+        let mut at_depth = vec![0; MAX_DEPTH * 2]
+        for path in self.known.keys() {
+            at_depth[depth_of(path)] += 1
+        }
+        let mut kept = 0
+        let mut limit = 0
+        while limit < at_depth.len() && kept + at_depth[limit] <= MAX_TOTALS / 2 {
+            kept += at_depth[limit]
+            limit += 1
+        }
+        self.known.retain(fn(path, _total) { depth_of(path) < limit })
+    }
+    /// Drops `path`, everything below it and everything above it.
+    fn forget(&mut self, path: &str) {
+        let below = if path.ends_with("/") {
+            path.to_string()
+        } else {
+            format("{path}/")
+        }
+        // `0` follows `/`, so this is every key that starts with `below`.
+        let end = format("{}0", &below[..below.len() - 1])
+        let mut doomed: Vec<String> = Vec::new()
+        for (key, _total) in self.known.range(below..end) {
+            doomed.push(key.clone())
+        }
+        for key in &doomed {
+            self.known.remove(key.as_str())
+        }
+        let mut above = path
+        loop {
+            self.known.remove(above)
+            match above.rfind('/') {
+                Some(at) if at > 0 => above = &above[..at]
+                _ => break
+            }
+        }
+        self.known.remove("/")
+    }
+}
+
+/// Whether a change at `changed` can alter the total of `path`.
+fn touches(path: &str, changed: &str) -> bool {
+    changed == path || resolve::under(changed, path) || resolve::under(path, changed)
+}
+
+fn depth_of(path: &str) -> usize {
+    let mut depth = 0
+    for byte in path.as_bytes() {
+        if *byte == b'/' {
+            depth += 1
+        }
+    }
+    depth.min(MAX_DEPTH * 2 - 1)
+}
+
+/// Drops every total a change at one of `paths` can have altered.
+pub fn note_changed(paths: &[String]) {
+    let mut totals = TOTALS.lock()
+    for path in paths {
+        totals.forget(path)
+        totals.changes.push(path.clone())
+    }
+    if totals.changes.len() > MAX_CHANGES {
+        let cut = totals.changes.len() - MAX_CHANGES / 2
+        totals.changes.drain(..cut)
+        totals.forgotten += cut
+    }
+}
+
+/// A folder the walk is inside.
+struct Open {
+    path: String
+    mtime: i64
+    size: u64
+    at: i64
+    complete: bool
+}
+
+/// The bytes of the regular files under `path`, stopping at the depth and time
+/// caps and when `client` has left.
+///
+/// Every folder the walk finishes is remembered, also when the walk as a whole
+/// was cut short.
+pub fn measure(path: &str, audience: Audience, client: Option<&Emitter>) -> Measured {
+    // Hidden names are measured: `walk_allows` never pruned a dotfile, and a
+    // folder's size that omitted them would be a number the user cannot
+    // reconcile with `du`.
+    let mut options = walk::WalkOptions::new(true, audience)
+    options.max_depth = MAX_DEPTH
+    options.max_seconds = MAX_SECONDS
+    let mut walker = walk::Walker::new(path, options)
+    let now = time::now_unix()
+    let since = TOTALS.lock().sequence()
+    let mut result = Measured {
+        size: 0,
+        at: now,
+    }
+    let mut open: Vec<Open> = Vec::new()
+    let mut seen = 0
+    let mut left = false
+    loop {
+        let Some(entry) = walker.next() else {
+            break
+        }
+        seen += 1
+        if seen % CANCEL_STRIDE == 0 {
+            if let Some(found) = client {
+                if found.is_closed() {
+                    left = true
+                    break
+                }
+            }
+        }
+        // The walk is depth first: a folder is finished at the first entry
+        // that is not inside it.
+        while !open.is_empty() && !resolve::under(&entry.path, &open[open.len() - 1].path) {
+            close(&mut open, &mut result, since)
+        }
+        if entry.is_dir {
+            let known = TOTALS.lock().get(&entry.path, entry.modified, now)
+            if let Some(found) = known {
+                walker.skip_current()
+                add(&mut open, &mut result, found)
+                continue
+            }
+            open.push(
+                Open {
+                    path: entry.path,
+                    mtime: entry.modified,
+                    size: 0,
+                    at: now,
+                    // The walk does not look inside a folder at its last level.
+                    complete: open.len() < MAX_DEPTH,
+                },
+            )
+        } else if (entry.flags & IS_FILE) != 0 {
+            add(
+                &mut open,
+                &mut result,
+                Measured {
+                    size: entry.size,
+                    at: now,
+                },
+            )
+        }
+    }
+    let cut = left || walker.truncated()
+    while !open.is_empty() {
+        if cut {
+            let last = open.len() - 1
+            open[last].complete = false
+        }
+        close(&mut open, &mut result, since)
+    }
+    result
+}
+
+/// Adds `found` to the innermost open folder, or to the result.
+fn add(open: &mut Vec<Open>, result: &mut Measured, found: Measured) {
+    if open.is_empty() {
+        result.size = result.size.saturating_add(found.size)
+        result.at = result.at.min(found.at)
+        return
+    }
+    let last = open.len() - 1
+    open[last].size = open[last].size.saturating_add(found.size)
+    open[last].at = open[last].at.min(found.at)
+}
+
+/// Finishes the innermost open folder: remembers it, and adds it to the one
+/// around it.
+fn close(open: &mut Vec<Open>, result: &mut Measured, since: usize) {
+    let Some(done) = open.pop() else {
+        return
+    }
+    let found = Measured {
+        size: done.size,
+        at: done.at,
+    }
+    if done.complete {
+        let total = Total {
+            found,
+            mtime: done.mtime,
+        }
+        TOTALS.lock().put(&done.path, total, since)
+    } else if !open.is_empty() {
+        let last = open.len() - 1
+        open[last].complete = false
+    }
+    add(open, result, found)
+}
+
+/// Whether `path` has a total now. For the tests.
+#[cfg(test)]
+fn remembers(path: &str) -> bool {
+    TOTALS.lock().known.contains_key(path)
+}
+
+#[cfg(test)]
+fn sample() -> (std::fs::TempDir, String) {
+    let temp = std::fs::TempDir::new().unwrap()
+    let root = resolve::display_root(&format("{}", temp.path()))
+    std::fs::create_dir_all(format("{root}/a/deep/er")).unwrap()
+    std::fs::create_dir_all(format("{root}/b")).unwrap()
+    std::fs::create_dir_all(format("{root}/a.b")).unwrap()
+    std::fs::write(format("{root}/top"), "1").unwrap()
+    std::fs::write(format("{root}/a/one"), "22").unwrap()
+    std::fs::write(format("{root}/a/deep/two"), "4444").unwrap()
+    std::fs::write(format("{root}/a/deep/er/three"), "88888888").unwrap()
+    std::fs::write(format("{root}/b/four"), "1234567890123456").unwrap()
+    std::fs::write(format("{root}/a.b/five"), "12345678901234567890123456789012").unwrap()
+    (temp, root)
+}
+
+#[test]
+fn one_walk_remembers_every_folder_below_it() {
+    let (_temp, root) = sample()
+    assert_eq(measure(&root, Audience::Served, None).size, 63, "the whole tree")
+    let now = time::now_unix()
+    for (name, size) in [("/a", 14), ("/a/deep", 12), ("/a/deep/er", 8), ("/b", 16), ("/a.b", 32)] {
+        let path = format("{root}{name}")
+        let mtime = pkg::sys::fs::mtime_secs(&pkg::sys::fs::stat(&path).unwrap())
+        let found = TOTALS.lock().get(&path, mtime, now)
+        assert_eq(found.unwrap().size, size as u64, "each folder has its own total")
+        assert(TOTALS.lock().get(&path, mtime + 1, now).is_none(), "not after its mtime moved")
+        assert(TOTALS.lock().get(&path, mtime, now + TTL_SECS).is_none(), "and not for ever")
+    }
+}
+
+#[test]
+fn a_known_total_is_used_and_a_change_drops_it() {
+    let (_temp, root) = sample()
+    measure(&format("{root}/a/deep"), Audience::Served, None)
+    // Longer in place, which moves no folder's mtime: only a walk notices.
+    std::fs::write(format("{root}/a/deep/er/three"), "8888888899").unwrap()
+    assert_eq(measure(&root, Audience::Served, None).size, 63, "taken from the first walk")
+    note_changed(&[format("{root}/a/deep/er/three")])
+    for name in ["", "/a", "/a/deep", "/a/deep/er"] {
+        assert(!remembers(&format("{root}{name}")), "the change is inside these")
+    }
+    assert(remembers(&format("{root}/b")) && remembers(&format("{root}/a.b")), "not in these")
+    assert_eq(measure(&root, Audience::Served, None).size, 65, "measured again")
+    note_changed(&[format("{root}/a")])
+    assert(!remembers(&format("{root}/a/deep")), "a moved folder takes its contents along")
+    assert(remembers(&format("{root}/a.b")), "but not a neighbour whose name begins the same")
+}
+
+#[test]
+fn a_change_during_a_walk_keeps_its_total_out() {
+    let (_temp, root) = sample()
+    let since = TOTALS.lock().sequence()
+    note_changed(&[format("{root}/a/one")])
+    let total = fn() {
+        Total {
+            found: Measured {
+                size: 1,
+                at: 1,
+            },
+            mtime: 1,
+        }
+    }
+    TOTALS.lock().put(&format("{root}/a"), total(), since)
+    TOTALS.lock().put(&format("{root}/b"), total(), since)
+    assert(!remembers(&format("{root}/a")), "it was measured before the change")
+    assert(remembers(&format("{root}/b")), "the change was elsewhere")
+}

@@ -1,31 +1,157 @@
 {
   "fixture": "listing",
-  "config": {"writepassword": "w"},
+  "config": {
+    "writepassword": "w"
+  },
   "steps": [
-    {"login": "w", "compare": ["status"]},
     {
-      "method": "POST",
-      "path": "/_fileapi/diskusage",
-      "json": {"path": "/"},
-      "compare": ["status", "json_sorted"]
+      "login": "w",
+      "compare": [
+        "status"
+      ]
     },
     {
       "method": "POST",
       "path": "/_fileapi/diskusage",
-      "json": {"path": "/b"},
-      "compare": ["status", "json_sorted"]
+      "json": {
+        "path": "/"
+      },
+      "compare": [
+        "status",
+        "json_sorted"
+      ]
     },
     {
       "method": "POST",
       "path": "/_fileapi/diskusage",
-      "json": {"dirname": "/"},
-      "compare": ["status", "json_sorted"]
+      "json": {
+        "path": "/b"
+      },
+      "compare": [
+        "status",
+        "json_sorted"
+      ]
     },
     {
       "method": "POST",
       "path": "/_fileapi/diskusage",
-      "json": {"path": "/nope"},
-      "compare": ["status", "json"]
+      "json": {
+        "dirname": "/"
+      },
+      "compare": [
+        "status",
+        "json_sorted"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/diskusage",
+      "json": {
+        "path": "/nope"
+      },
+      "compare": [
+        "status",
+        "json"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/newfolder",
+      "json": {
+        "path": "/b/new"
+      },
+      "compare": [
+        "status"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/newfile",
+      "json": {
+        "filename": "/b/new/note.txt"
+      },
+      "compare": [
+        "status"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/savefile",
+      "json": {
+        "path": "/b/new/note.txt",
+        "content": "one"
+      },
+      "compare": [
+        "status"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/diskusage",
+      "json": {
+        "path": "/"
+      },
+      "compare": [
+        "status",
+        "json_sorted"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/savefile",
+      "json": {
+        "path": "/b/new/note.txt",
+        "content": "longer than before"
+      },
+      "compare": [
+        "status"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/diskusage",
+      "json": {
+        "path": "/"
+      },
+      "compare": [
+        "status",
+        "json_sorted"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/diskusage",
+      "json": {
+        "path": "/b"
+      },
+      "compare": [
+        "status",
+        "json_sorted"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/diskusage",
+      "json": {
+        "path": "/",
+        "refresh": 1
+      },
+      "compare": [
+        "status",
+        "json_sorted"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/diskusage",
+      "json": {
+        "path": "/",
+        "refresh": "yes"
+      },
+      "compare": [
+        "status",
+        "json"
+      ]
     }
   ]
 }
