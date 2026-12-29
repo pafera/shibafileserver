@@ -25,6 +25,36 @@
       "compare": [
         "status"
       ]
+    },
+    {
+      "page": true,
+      "compare": [
+        "status"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/browsefolders",
+      "json": {
+        "path": "/no-such-folder"
+      },
+      "compare": [
+        "status",
+        "json"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/_fileapi/browsefolders",
+      "json": {
+        "path": "/no-such-folder"
+      },
+      "compare": [
+        "status"
+      ],
+      "headers": {
+        "X-Forwarded-For": "10.0.0.9"
+      }
     }
   ]
 }

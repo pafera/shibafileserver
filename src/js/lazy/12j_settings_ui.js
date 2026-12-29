@@ -30,6 +30,7 @@ import
 {
   NextSetupStep, OpenSetupStep, RefreshSettingsSetup, SettingsIcon, SettingsSecretHTML, SettingsSetupHTML
 } from './12w_settings_setup.js';
+import { ChooseServerFolder, FolderFieldHTML } from './12x_folder_picker.js';
 
 // ====================================================================
 // Reading a default-on switch the way the server does: absent is on; false, 0, "false", "off" and
@@ -131,7 +132,7 @@ const SPECIAL_GROUPS = ['setup', 'health', 'accounts', 'tokens'];
 const ROWS = [
   // ---- server -------------------------------------------------------
   ['serverroot', 'server', 'Server Root',
-    'The folder this server serves. Everything outside it is invisible.', { restart: 1, risk: 'careful', ph: '/path/to/files' }],
+    'The folder this server serves. Everything outside it is invisible.', { restart: 1, risk: 'careful', ph: '/path/to/files', folder: 1 }],
   ['hostname', 'server', 'Hostname', 'The name this server calls itself in titles and share links.', { ph: 'My Server' }],
   ['ip', 'server', 'IP Address', 'Address to listen on. 0.0.0.0 is every interface.', { restart: 1, ph: '0.0.0.0' }],
   ['port', 'server', 'Port', 'TCP port to listen on.', { type: 'number', restart: 1, ph: '9999' }],
@@ -402,6 +403,8 @@ function SettingsControlHTML(row, value)
   let input = '<input type="' + type + '" data-key="' + key + '" value="'
     + EncodeEntities(shown) + '"' + ph + name
     + (type === 'password' ? ' autocomplete="new-password"' : '') + '>';
+
+  if (row.folder) { return FolderFieldHTML(input, row.key); }
 
   return type === 'password' ? SettingsSecretHTML(input) : input;
 }
@@ -863,6 +866,20 @@ export function SettingsWireShell(config, rows, extra)
 
   AddHandler('.SettingsPane', 'click', function(e)
   {
+    let browse = e.target.closest ? e.target.closest('[data-browse-key]') : null;
+
+    if (browse)
+    {
+      let field = Q('[data-key="' + browse.getAttribute('data-browse-key') + '"]')[0];
+
+      ChooseServerFolder(field.value, function(path)
+      {
+        field.value = path;
+        RefreshSettingsDiff();
+      });
+      return;
+    }
+
     let button = e.target.closest ? e.target.closest('.SettingsReveal') : null;
 
     if (!button) { return; }

@@ -50,7 +50,7 @@ pub const HEADER_SKIPS_CSRF: [&'static str; 2] = [
 ]
 
 /// Every route's policy.
-pub const TABLE: [(&'static str, &'static str, u8, bool, i64, bool); 105] = [
+pub const TABLE: [(&'static str, &'static str, u8, bool, i64, bool); 106] = [
     ("GET", "/_static/index.css", PUBLIC, false, 0, false),
     ("HEAD", "/_static/index.css", PUBLIC, false, 0, false),
     ("GET", "/_static/index.js", PUBLIC, false, 0, false),
@@ -144,6 +144,7 @@ pub const TABLE: [(&'static str, &'static str, u8, bool, i64, bool); 105] = [
     ("POST", "/_fileapi/downloadlink", READ, true, 0, false),
     ("GET", "/_fileapi/getconfig", ADMIN, false, 0, false),
     ("POST", "/_fileapi/saveconfig", ADMIN, true, 0, false),
+    ("POST", "/_fileapi/browsefolders", SHELL, true, 0, false),
     ("POST", "/_fileapi/setup", PUBLIC, true, 0, false),
     ("POST", "/_fileapi/revokesessions", ADMIN, true, 0, false),
     ("POST", "/_fileapi/shares", WRITE, true, 0, false),
@@ -221,9 +222,11 @@ pub fn check(context: &Context, request: &mut Request) -> Option<Response> {
 
 /// Whether the route is one the settings dialog uses and the caller is the
 /// operator at the console of a server with no credential yet. The handlers
-/// (`admin::getconfig`, `admin::saveconfig`) decide what that caller may do.
+/// (`admin::getconfig`, `admin::saveconfig`, `folderpicker::browsefolders`)
+/// decide what that caller may do.
 fn admits_local_operator(path: &str, context: &Context, request: &Request) -> bool {
-    if path != "/_fileapi/getconfig" && path != "/_fileapi/saveconfig" {
+    if path != "/_fileapi/getconfig" && path != "/_fileapi/saveconfig" &&
+        path != "/_fileapi/browsefolders" {
         return false
     }
     page::is_local_first_run(context, request)

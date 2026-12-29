@@ -783,7 +783,7 @@ fn hash_if_plaintext(value: &str) -> String {
 }
 
 /// Expands a leading `~` and canonicalises what can be canonicalised.
-fn resolve_served_root(root: &str, home: &str) -> String {
+pub fn resolve_served_root(root: &str, home: &str) -> String {
     let mut expanded = root.to_string()
     if expanded == "~" {
         expanded = home.to_string()

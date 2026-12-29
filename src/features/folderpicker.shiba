@@ -1,0 +1,126 @@
+//! `POST /_fileapi/browsefolders`: the folders inside any folder of this
+//! machine, for the settings dialog's shared-folder picker.
+//!
+//! This is the one listing that is not confined to `serverroot`, because its
+//! purpose is choosing the next one. It is therefore held to exactly who may
+//! change that key: SHELL, or the local operator of a server that has no
+//! credential yet. It answers names of folders only, never files.
+use std::json
+
+use pkg::auth::scope::AccessLevel
+use pkg::config::load
+use pkg::features::page
+use pkg::httpcore::app::Context
+use pkg::httpcore::request::Request
+use pkg::httpcore::response::Response
+use pkg::sys::fs
+
+/// The most folders one answer names.
+const MAX_FOLDERS: usize = 5000
+
+/// Answers `{"path": ..}`, or the served folder for an empty path.
+pub fn browsefolders(context: &Context, request: &mut Request) -> Response {
+    let served = context.serverroot()
+    let shell = request.principal.allows(&AccessLevel::Shell) &&
+        !request.principal.is_confined(&served)
+    if !shell && !page::is_local_first_run(context, request) {
+        return Response::error(
+            "permission-denied",
+            "Choosing the shared folder requires the shell password.",
+        )
+    }
+    let body = request.read_json_default()?
+    let wanted = body.get_str("path").unwrap_or("").trim().to_string()
+    let home = load::resolve_home_dir()
+    let start = if wanted.is_empty() {
+        served
+    } else {
+        wanted
+    }
+    match folders_in(&start, &home) {
+        Ok(found) => Response::json(200, &found)
+        Err((code, message)) => Response::error(code, &message)
+    }
+}
+
+/// The listing of `wanted`, which has to be absolute or start with `~`.
+fn folders_in(wanted: &str, home: &str) -> Result<json::Value, (&'static str, String)> {
+    // Before resolving, which would read a relative path from wherever the
+    // server happened to be started.
+    if !wanted.starts_with("/") && wanted != "~" && !wanted.starts_with("~/") {
+        return Err(("invalid-path", "Write the whole path, starting with /."))
+    }
+    let path = load::resolve_served_root(wanted, home)
+    let is_dir = match fs::stat(&path) {
+        Ok(found) => found.is_dir()
+        Err(why) => return Err(("not-found", format("Could not open {path}: {}", why.message())))
+    }
+    if !is_dir {
+        return Err(("not-found", format("{path} is not a folder.")))
+    }
+    let entries = match fs::read_dir(&path) {
+        Ok(found) => found
+        Err(why) => return Err(("io-failed", format("Could not open {path}: {}", why.message())))
+    }
+    let base = path.trim_end_matches('/')
+    let mut names: Vec<String> = Vec::new()
+    for entry in &entries {
+        // A name that is not UTF-8 cannot be put in a JSON body.
+        let Ok(name) = String::from_utf8(entry.name.clone()) else {
+            continue
+        }
+        // Through a link: a linked folder can be served as well.
+        if let Ok(found) = fs::stat(&format("{base}/{name}")) {
+            if found.is_dir() {
+                names.push(name)
+            }
+        }
+    }
+    names.sort_by(fn(a, b) { natsort::compare(a, b) })
+    let truncated = names.len() > MAX_FOLDERS
+    names.truncate(MAX_FOLDERS)
+    let parent = match base.rfind('/') {
+        Some(0) => "/"
+        Some(at) => &base[..at]
+        None => ""
+    }
+    Ok(
+        json!({
+            "folders": &names,
+            "home": home,
+            "parent": parent,
+            "path": &path,
+            "truncated": truncated,
+        }),
+    )
+}
+
+#[test]
+fn a_listing_names_folders_only_and_leads_back_up() {
+    let temp = std::fs::TempDir::new().unwrap()
+    let root = load::resolve_served_root(&format("{}", temp.path()), "/")
+    std::fs::create_dir(format("{root}/b10")).unwrap()
+    std::fs::create_dir(format("{root}/b2")).unwrap()
+    std::fs::write(format("{root}/file.txt"), "x").unwrap()
+    std::fs::symlink(format("{root}/b2"), format("{root}/link")).unwrap()
+    let found = folders_in(&root, "/").unwrap()
+    let mut names: Vec<String> = Vec::new()
+    for name in found.get_array("folders").unwrap() {
+        names.push(name.as_str().unwrap().to_string())
+    }
+    assert_eq(names.join(","), "b2,b10,link", "folders and linked folders, in natural order")
+    let below = folders_in("~/b2", &root).unwrap()
+    assert_eq(below.get_str("path").unwrap(), format("{root}/b2"), "~ is the home folder")
+    assert_eq(below.get_str("parent").unwrap(), root, "and its parent is the one above")
+}
+
+#[test]
+fn the_top_has_no_parent_and_a_bad_path_is_refused() {
+    assert_eq(folders_in("/", "/").unwrap().get_str("parent").unwrap(), "", "nothing above /")
+    let temp = std::fs::TempDir::new().unwrap()
+    let file = format("{}/file.txt", temp.path())
+    std::fs::write(&file, "x").unwrap()
+    assert(folders_in(&file, "/").is_err(), "a file is not a folder")
+    assert(folders_in(&format("{}/gone", temp.path()), "/").is_err(), "nor is a missing path")
+    assert(folders_in(".", "/").is_err(), "a relative path is refused")
+}

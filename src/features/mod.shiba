@@ -16,6 +16,7 @@ pub use pkg::features::diskusage
 pub use pkg::features::downloadlinks
 pub use pkg::features::duplicates
 pub use pkg::features::favorites
+pub use pkg::features::folderpicker
 pub use pkg::features::health
 pub use pkg::features::history
 pub use pkg::features::jobs_api

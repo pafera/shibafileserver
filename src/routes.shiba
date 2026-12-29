@@ -11,7 +11,7 @@
 //! asserts the two lists are the same list. `auth::policy` holds what each row
 //! requires; a test there asserts the two tables name the same routes.
 /// Every `(method, path pattern)` the router registers, in match order.
-pub const TABLE: [(&'static str, &'static str); 107] = [
+pub const TABLE: [(&'static str, &'static str); 108] = [
     ("GET", "/_static/index.css"),
     ("HEAD", "/_static/index.css"),
     ("GET", "/_static/index.js"),
@@ -102,6 +102,7 @@ pub const TABLE: [(&'static str, &'static str); 107] = [
     ("POST", "/_fileapi/downloadlink"),
     ("GET", "/_fileapi/getconfig"),
     ("POST", "/_fileapi/saveconfig"),
+    ("POST", "/_fileapi/browsefolders"),
     ("POST", "/_fileapi/revokesessions"),
     ("POST", "/_fileapi/setup"),
     ("POST", "/_fileapi/passkey/registerbegin"),

@@ -12,6 +12,7 @@
 import { T } from '../00b_i18n.js';
 import { Q } from '../03_utils.js';
 import { EncodeEntities } from '../04_dom.js';
+import { FolderFieldHTML } from './12x_folder_picker.js';
 
 export const SETTINGS_MIN_PASSWORD = 8;
 
@@ -105,7 +106,7 @@ function SetupStepHTML(step, last)
     + '</button>'
     + '<div class="SettingsStepBody" id="' + id + '-body" hidden>'
     + '<p>' + EncodeEntities(step.text) + '</p>'
-    + (step.folder ? input : SettingsSecretHTML(input)
+    + (step.folder ? FolderFieldHTML(input, step.key) : SettingsSecretHTML(input)
       + '<div class="SettingsStrength" aria-hidden="true"><i></i><i></i><i></i><i></i></div>'
       + '<div class="SettingsStrengthText" aria-live="polite"></div>')
     + '<button type="button" class="SettingsButton" data-setup-next="' + step.key + '">'

@@ -6,8 +6,10 @@
     {"login": "a", "compare": ["status", "json"]},
     {"method": "GET", "path": "/_fileapi/getconfig",
      "compare": ["status"], "ignore": ["/configtext", "/commandline", "/health"]},
+    {"method": "POST", "path": "/_fileapi/browsefolders", "json": {}, "compare": ["status"]},
     {"logout": true, "compare": ["status", "json"]},
     {"login": "s", "compare": ["status", "json"]},
+    {"method": "POST", "path": "/_fileapi/browsefolders", "json": {}, "compare": ["status"]},
     {"method": "POST", "path": "/_fileapi/setflags", "json": {"showhiddenfiles": 1},
      "compare": ["status", "json"]},
     {"logout": true, "compare": ["status", "json"]}

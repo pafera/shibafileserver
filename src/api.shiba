@@ -20,6 +20,7 @@ use pkg::features::diskusage
 use pkg::features::downloadlinks
 use pkg::features::duplicates
 use pkg::features::favorites
+use pkg::features::folderpicker
 use pkg::features::health
 use pkg::features::history
 use pkg::features::jobs_api
@@ -159,6 +160,7 @@ fn handler_for(method: &'static str, pattern: &'static str) -> Handler {
         "/_fileapi/setup" => Box::new(auth_endpoints::setup)
         "/_fileapi/getconfig" => Box::new(admin::getconfig)
         "/_fileapi/saveconfig" => Box::new(admin::saveconfig)
+        "/_fileapi/browsefolders" => Box::new(folderpicker::browsefolders)
         "/_fileapi/setflags" => Box::new(admin::setflags)
         "/_fileapi/runshellcommand" => Box::new(shell::runshellcommand)
         "/_fileapi/revokesessions" => Box::new(auth_endpoints::revoke_sessions)
