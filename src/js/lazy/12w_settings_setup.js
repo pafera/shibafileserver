@@ -78,12 +78,12 @@ export function SettingsPasswordStrength(value)
 function SetupSteps(extra)
 {
   return [
+    { key: 'readpassword', need: T('Optional'), title: T('Add a view-only password'),
+      text: T('The read password. Share it with people who may see and download files but not change them.') },
     { key: 'writepassword', core: 1, need: T('Required'), title: T('Set a write password'),
       text: T('Lets you upload, rename and delete files. Once any password is saved, everyone has to log in to see files.') },
     { key: 'shellpassword', core: 1, need: T('Recommended'), title: T('Set a shell password'),
       text: T('Opens these settings again after setup, and unlocks shell features.') },
-    { key: 'readpassword', need: T('Optional'), title: T('Add a view-only password'),
-      text: T('The read password. Share it with people who may see and download files but not change them.') },
     { key: 'serverroot', need: T('Optional'), title: T('Choose the shared folder'),
       text: T('The folder this server shows. A change applies after a restart.'), folder: 1,
       ph: extra.servedroot || '/path/to/files' },

@@ -593,18 +593,18 @@ export function ShowFirstRunSetup()
           write password there is no credential that grants write access.</p>
 
         <div class="SettingsField">
-          <label for="SetupWritePassword">Write password</label>
-          <input id="SetupWritePassword" type="password" autocomplete="new-password">
-        </div>
-        <div class="SettingsHint">Required, at least 8 characters. Lets you upload, rename and delete.</div>
-
-        <div class="SettingsField">
           <label for="SetupReadPassword">Read password</label>
           <input id="SetupReadPassword" type="password" autocomplete="new-password"
             placeholder="optional">
         </div>
         <div class="SettingsHint">Optional. A view-only password: see and download, but not
           change. Once any password is saved, everyone has to log in to see files.</div>
+
+        <div class="SettingsField">
+          <label for="SetupWritePassword">Write password</label>
+          <input id="SetupWritePassword" type="password" autocomplete="new-password">
+        </div>
+        <div class="SettingsHint">Required, at least 8 characters. Lets you upload, rename and delete.</div>
 
         <div class="SettingsField">
           <label for="SetupShellPassword">Shell password</label>

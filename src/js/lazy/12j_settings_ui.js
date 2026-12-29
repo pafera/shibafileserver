@@ -895,11 +895,13 @@ export function SettingsWireShell(config, rows, extra)
   ShowSettingsGroup(extra.group || 'health');
   RefreshSettingsDiff();
 
-  // Nothing is open on a finished setup; otherwise the first gap is.
-  let step = ['writepassword', 'shellpassword'].filter(function(key)
-  {
-    return SHELL.secretsset.indexOf(key) === -1;
-  })[0];
+  // An untouched server starts at the top. After that the first gap is
+  // open, not counting the optional steps, and nothing on a finished setup.
+  let step = !SHELL.secretsset.length ? 'readpassword'
+    : ['writepassword', 'shellpassword'].filter(function(key)
+    {
+      return SHELL.secretsset.indexOf(key) === -1;
+    })[0];
 
   OpenSetupStep(step || '', false);
 

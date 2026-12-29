@@ -854,6 +854,17 @@ export async function EditSettings()
       }
     }
 
+    // A view-only password on its own closes this dialog for good: it ends
+    // the first run, and it opens nothing that could set another password.
+    if (firstrun && new_config.readpassword
+      && !new_config.writepassword && !new_config.adminpassword && !new_config.shellpassword)
+    {
+      ShowSettingsKey('writepassword');
+      error_el.style.display = 'block';
+      error_el.textContent   = T('Set a write password too. With only a view-only password, nobody could change files or settings.');
+      return;
+    }
+
     // The two credential tables, from their own sections. Written
     // unconditionally — including as an empty array — because removing
     // the last account has to be expressible, and a key that appears
