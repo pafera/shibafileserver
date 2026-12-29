@@ -54,6 +54,8 @@ export const state = {
   firstrun:                !!boot.firstrun,
   // First run AND a direct loopback visitor: ⚙ Settings opens for them.
   localsetup:              !!boot.localsetup,
+  // Names this installation while nothing is secured yet; see SetupDismissed.
+  setupid:                 boot.setupid || '',
   missingtools:            boot.missingtools || [],
   mediaformats:            boot.mediaformats || {},
   oneclickdownload:        boot.oneclickdownload,

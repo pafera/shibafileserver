@@ -567,15 +567,18 @@ function OnPageLoad()
 const SETUP_MIN_PASSWORD  = 8;
 const SETUP_DISMISSED_KEY = 'shiba.ui.setupDismissed';
 
-// "Not now" is remembered per browser; the toolbar Login button reopens it.
+// "Not now" is remembered per browser and per installation; the toolbar
+// Login button reopens it. A browser keeps its storage by address, and a
+// new install usually has the address of the one before, so a plain flag
+// hid the setup from every install after the first.
 function SetupDismissed()
 {
-  try { return !!localStorage.getItem(SETUP_DISMISSED_KEY); } catch (e) { return false; }
+  try { return !!state.setupid && localStorage.getItem(SETUP_DISMISSED_KEY) === state.setupid; } catch (e) { return false; }
 }
 
 RegisterAction('setup.dismiss', (e, el) =>
 {
-  try { localStorage.setItem(SETUP_DISMISSED_KEY, '1'); } catch (err) { /* private mode */ }
+  try { localStorage.setItem(SETUP_DISMISSED_KEY, state.setupid); } catch (err) { /* private mode */ }
   CloseThisPopup(el);
 });
 

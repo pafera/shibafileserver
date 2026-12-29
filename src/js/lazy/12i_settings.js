@@ -924,7 +924,6 @@ export async function EditSettings()
       // A saved password bumped the epoch and closed the first-run door,
       // so everything this page was drawn for has changed. Reloading is
       // the one way to redraw it from what the server now says.
-      try { localStorage.setItem('shiba.ui.setupDismissed', '1'); } catch (err) { /* private mode */ }
       Toast('✅ Settings saved. Log in with the password you just set. HTTPS turns on when the server restarts.', 6000);
       CloseThisPopup(popupclass);
       setTimeout(function() { location.reload(); }, 1500);

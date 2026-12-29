@@ -337,8 +337,19 @@ fn apply_cors(context: &Context, response: &mut Response) {
 /// The setup code printed at startup: the first 16 bytes of SHA-256 over a
 /// fixed tag and the session key, as hex.
 pub fn setup_token(config: &StaticConfig) -> String {
+    session_key_digest(b"shibafileserver-setup-code\0", config)
+}
+
+/// A name for this installation, for the page to remember "Not now" by.
+///
+/// Public, unlike the setup code: the tag differs, so neither tells the other.
+pub fn setup_id(config: &StaticConfig) -> String {
+    session_key_digest(b"shibafileserver-setup-id\0", config)
+}
+
+fn session_key_digest(tag: &[u8], config: &StaticConfig) -> String {
     let mut data: Vec<u8> = Vec::new()
-    data.extend_from_slice(b"shibafileserver-setup-code\0")
+    data.extend_from_slice(tag)
     data.extend_from_slice(config.sessionkey.as_bytes())
     let digest = crypto::sha256(&data[..])
     crypto::to_hex(&digest[..16])

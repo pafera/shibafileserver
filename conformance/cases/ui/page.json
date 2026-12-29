@@ -6,7 +6,8 @@
     ["nonce-[0-9a-f]{32}", "nonce-<nonce>"],
     ["name=\"csrf-token\" content=\"[0-9a-f]{64}\"", "name=\"csrf-token\" content=\"<csrf>\""],
     ["\"mediaformats\":(\\{.*\\}|null)(?=,\"missingtools\")", "\"mediaformats\":<masked>"],
-    ["\"missingtools\":\\[[^\\]]*\\]", "\"missingtools\":<masked>"]
+    ["\"missingtools\":\\[[^\\]]*\\]", "\"missingtools\":<masked>"],
+    ["\"setupid\":\"[0-9a-f]{32}\"", "\"setupid\":\"<setupid>\""]
   ],
   "steps": [
     {"method": "GET", "path": "/",

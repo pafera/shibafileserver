@@ -13,6 +13,7 @@ use pkg::auth::session
 use pkg::auth::session::Session
 use pkg::config::flags
 use pkg::features::assets
+use pkg::features::auth_endpoints
 use pkg::features::downloadlinks
 use pkg::features::serve
 use pkg::fsops::reserved::Audience
@@ -252,6 +253,11 @@ fn bootstrap_json(context: &Context, request: &Request) -> String {
     } else {
         Vec::new()
     }
+    let setupid = if config.is_secured() {
+        String::new()
+    } else {
+        auth_endpoints::setup_id(&config)
+    }
     let value = json!({
         "basepath": config.basepath,
         "canadmin": canadmin,
@@ -288,6 +294,7 @@ fn bootstrap_json(context: &Context, request: &Request) -> String {
         "passkeys": passkeys,
         "rooterror": "",
         "semanticsearch": (config.flags & flags::ENABLE_SEMANTIC_SEARCH) != 0,
+        "setupid": setupid,
         "showhiddenfiles": 0,
         "urldownload": urldownload,
         "writepossible": config.write_credential_exists(),
