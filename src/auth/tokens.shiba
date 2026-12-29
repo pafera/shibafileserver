@@ -34,6 +34,10 @@ pub fn load(document: &json::Value, serverroot: &str) -> Vec<ApiToken> {
         return out
     }
     for entry in items {
+        // `{"read": null}` reads as the level `read`; only a name is one.
+        if entry.get_str("level").is_none() {
+            continue
+        }
         // A non-object entry or a level not one of the four fails the read.
         let Ok(mut found) = json::from_value::<ApiToken>(entry) else {
             continue

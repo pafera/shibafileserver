@@ -1,0 +1,9 @@
+{
+  "fixture": "basic",
+  "tools": "none",
+  "config": {"writepassword": "w", "diskalertpercent": 0},
+  "steps": [
+    {"method": "GET", "path": "/_fileapi/health",
+     "compare": ["status", "json"], "ignore": ["/uptime", "/version"]}
+  ]
+}

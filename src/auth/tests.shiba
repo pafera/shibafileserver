@@ -520,6 +520,7 @@ fn a_token_or_account_entry_reads_mistyped_members_as_empty() {
             {"name": "b", "password": "p", "level": "write", "quotabytes": -3},
             {"name": "c", "password": "p", "level": "Read"},
             {"name": "d", "password": "p", "level": null},
+            {"name": "h", "password": "p", "level": {"admin": null}},
             {"name": "", "password": "p", "level": "read"},
             {"name": "f", "password": "p", "level": "admin", "disabled": true},
             {"name": "a", "password": "q", "level": "shell"},

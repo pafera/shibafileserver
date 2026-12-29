@@ -1,6 +1,7 @@
 {
   "fixture": "basic",
-  "config": {"writepassword": "w", "readpassword": "r"},
+  "tools": "all",
+  "config": {"writepassword": "w", "readpassword": "r", "diskalertpercent": 0},
   "steps": [
     {"method": "GET", "path": "/_fileapi/health",
      "compare": ["status", "json"], "ignore": ["/uptime", "/version"]},
