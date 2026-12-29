@@ -418,10 +418,10 @@ export function SortFiles(sortmethod)
 // they're rendered into the .SelectionBottomBar that slides up from
 // the bottom of the screen when the selection count > 0.
 //
-// After populating, ApplyToolbarOverflow() measures which buttons fit
-// on a single line; anything past the edge is moved into a chevron
-// popup at the right end so the bar never wraps and never grows the
-// page chrome.
+// It shares the top bar with the menu search. After populating,
+// ApplyToolbarOverflow() measures what fits: see FitTopBar. Anything past
+// the edge even then is moved into a chevron popup at the right end, so
+// the toolbar itself never wraps.
 // ====================================================================
 export function RenderActionToolbar()
 {
@@ -463,7 +463,7 @@ export function RenderActionToolbar()
   let button = function(action, icon, label, title, mark)
   {
     return `<button type="button" class="${mark || ''}" title="${EncodeEntities(title)}" data-action="${action}">`
-      + `${Icon(icon)} ${EncodeEntities(label)}</button>`;
+      + `${Icon(icon)}<span class="ButtonLabel">${EncodeEntities(label)}</span></button>`;
   };
 
   if (state.gNameFilter)
@@ -581,6 +581,21 @@ export function RenderSelectionBottomBar()
 }
 
 // ====================================================================
+// Picks the roomiest top bar that shows every toolbar button: beside the
+// menu search with labels, beside it with icons alone, then the same two
+// on a row of the toolbar's own. `fits` measures the one just set.
+function FitTopBar(bar, fits)
+{
+  for (let [ownrow, iconsonly] of [[false, false], [false, true], [true, false], [true, true]])
+  {
+    bar.parentElement.classList.toggle('TwoRows', ownrow);
+    bar.classList.toggle('IconsOnly', iconsonly);
+
+    if (fits()) { return; }
+  }
+}
+
+// ====================================================================
 // Hide buttons that don't fit on one line and surface
 // them through a chevron popup at the right edge. Reusable across
 // .ActionToolbar and .SelectionBottomBar.
@@ -663,6 +678,11 @@ export function ApplyToolbarOverflow(barselector)
     let prev = candidates[idx - 1];
     return btn.offsetLeft > prev.offsetLeft;
   };
+
+  if (barselector === '.ActionToolbar')
+  {
+    FitTopBar(bar, () => candidates.every(isOnRow1));
+  }
 
   let row1count = 0;
 

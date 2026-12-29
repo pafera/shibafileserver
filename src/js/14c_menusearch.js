@@ -192,17 +192,17 @@ export function RenderMenuSearch()
 
   if (!bar) { return; }
 
-  if (!bar.firstElementChild)
+  if (!E('.MenuSearch'))
   {
-    bar.innerHTML = `
+    // Ahead of the toolbar, which shares the bar.
+    bar.insertAdjacentHTML('afterbegin', `
       <button type="button" class="DrawerButton" aria-expanded="false" data-action="sidebar.toggle">${Icon('all')}</button>
       <div class="MenuSearch" role="search">
         ${Icon('search')}
         <input type="text" class="MenuSearchInput" role="combobox" aria-expanded="false" aria-autocomplete="list"
           aria-controls="MenuSearchResults" autocomplete="off" autocapitalize="off" spellcheck="false">
-        <kbd>${/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘K' : 'Ctrl K'}</kbd>
         <div class="MenuSearchResults" id="MenuSearchResults" role="listbox" hidden></div>
-      </div>`;
+      </div>`);
 
     WireMenuSearch();
   }
@@ -210,7 +210,9 @@ export function RenderMenuSearch()
   let input  = E('.MenuSearchInput');
   let button = E('.DrawerButton');
 
-  input.placeholder = T('Search the menus');
+  // The box is only as wide as this one word. The tooltip says the rest.
+  input.placeholder = T('Menus');
+  input.title = T('Search the menus') + (/Mac|iPhone|iPad/.test(navigator.platform) ? ' (⌘K)' : ' (Ctrl K)');
   input.setAttribute('aria-label', T('Search the menus'));
   E('.MenuSearchResults').setAttribute('aria-label', T('Menu entries'));
   button.setAttribute('aria-label', T('Page menu'));

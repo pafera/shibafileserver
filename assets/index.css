@@ -959,6 +959,7 @@ body.HasSelectionBar
 .ActionToolbarOverflowMenu a,
 .ActionToolbarOverflowMenu button
 {
+  gap:                0.45em;
   width:              100%;
   justify-content:    flex-start;
 }
@@ -9588,30 +9589,6 @@ button.SettingsStepHead:hover .SettingsStepTitle { text-decoration: underline; }
 
 .EpubImage { display: block; max-width: 100%; height: auto; margin: 1em auto; }
 
-/* Sort headers above the single-pane list. */
-.SortHeaderBar
-{
-  display:                flex;
-  gap:                    0.5em;
-  margin:                 0 0 0.4em;
-  font-size:              0.8em;
-  font-weight:            600;
-  letter-spacing:         0.04em;
-  text-transform:         uppercase;
-}
-
-.SortHeaderBar[hidden] { display: none; }
-
-.SortHeaderBar > button
-{
-  background:             var(--surface-2);
-  color:                  var(--text-muted);
-  border:                 0.08em solid var(--border);
-  border-radius:          var(--radius);
-  padding:                0.25em 0.7em;
-  cursor:                 pointer;
-}
-
 /* Undo in a toast, readable on every toast colour. */
 .ToastUndoButton
 {
@@ -9878,10 +9855,9 @@ html { scroll-padding-top: 4.5em; }
 .MenuSearch
 {
   position:           relative;
-  flex:               1;
+  flex:               none;
   display:            flex;
   align-items:        center;
-  max-width:          44em;
 }
 
 .MenuSearch > .Icon
@@ -9893,9 +9869,10 @@ html { scroll-padding-top: 4.5em; }
 
 .MenuSearchInput
 {
-  width:              100%;
+  /* Room for six characters beside the icon. */
+  width:              calc(6ch + 4em);
   height:             2.8em;
-  padding:            0 5em 0 2.8em;
+  padding:            0 0.6em 0 2.6em;
   background-color:   var(--surface);
   border:             1px solid var(--border-strong);
   border-radius:      0.55em;
@@ -9903,24 +9880,12 @@ html { scroll-padding-top: 4.5em; }
 
 .MenuSearchInput::placeholder { color: var(--text-muted); opacity: 1; }
 
-.MenuSearch kbd
-{
-  position:           absolute;
-  right:              0.7em;
-  padding:            0.1em 0.45em;
-  border-radius:      0.35em;
-  background-color:   var(--surface-2);
-  color:              var(--text-muted);
-  font:               600 0.82em var(--font-stack);
-  pointer-events:     none;
-}
-
 .MenuSearchResults
 {
   position:           absolute;
   top:                calc(100% + 0.35em);
   left:               0;
-  right:              0;
+  width:              min(34em, calc(100vw - 5em));
   max-height:         min(32em, 70vh);
   overflow-y:         auto;
   overscroll-behavior: contain;
@@ -9940,6 +9905,37 @@ html { scroll-padding-top: 4.5em; }
 }
 
 /* ---- the toolbar ---- */
+
+.TopBar .ActionToolbar
+{
+  flex:               1 1 0;
+  width:              auto;
+  min-width:          0;
+  margin:             0;
+}
+
+/* Set by FitTopBar() (15_render.js) when the bar is short of room. */
+.TopBar.TwoRows { flex-wrap: wrap; }
+
+.TopBar.TwoRows .ActionToolbar { flex-basis: 100%; }
+
+.TopBar.TwoRows .MenuSearch { flex: 1; }
+
+.TopBar.TwoRows .MenuSearchInput { width: 100%; }
+
+:is(.ActionToolbar, .ActionToolbarOverflowMenu) .ButtonLabel
+{
+  display:            inline;
+  min-width:          0;
+  min-height:         0;
+  padding:            0;
+  border:             0;
+  background:         none;
+  color:              inherit;
+  font-size:          inherit;
+}
+
+.ActionToolbar.IconsOnly .ButtonLabel { display: none; }
 
 .ActionToolbar .ToolbarGap
 {
@@ -10134,10 +10130,6 @@ html { scroll-padding-top: 4.5em; }
 
   .SidebarHide { display: none; }
 
-  .MenuSearch kbd { display: none; }
-
-  .MenuSearchInput { padding-right: 0.8em; }
-
   .Sidebar
   {
     width:            min(18em, 86vw);
@@ -10171,7 +10163,9 @@ html { scroll-padding-top: 4.5em; }
 
 @media print
 {
-  .Sidebar, .TopBar, .FilePanel, .DrawerShade { display: none; }
+  .Sidebar, .DrawerButton, .MenuSearch, .FilePanel, .DrawerShade { display: none; }
+
+  .TopBar { position: static; }
 
   body, body.HasFilePanel { padding: 0; }
 }

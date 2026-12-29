@@ -1155,7 +1155,7 @@ function FileListWindow(totalCount, tableview, activemode, basepath, scrollTop)
 // An arrow per column: filled for the column currently sorted on,
 // greyed for the others, and pointing the way the next click would
 // sort.
-function SortHeaderButtonsHTML()
+function FileTableSortHeaderHTML()
 {
   var nameArrow = (state.currentsort === 'filename') ? '<span class="SortArrow">↑</span>'
     : (state.currentsort === 'filenamedesc') ? '<span class="SortArrow">↓</span>'
@@ -1168,52 +1168,14 @@ function SortHeaderButtonsHTML()
     : '<span class="SortArrow SortArrowInactive">↓</span>';
 
   return `
+<div class="FileTableHeader" role="row">
+  <div role="columnheader"></div>
   <button type="button" role="columnheader" data-action="sort.togglefilename">${T('Name')} ${nameArrow}</button>
   <button type="button" role="columnheader" data-action="sort.togglesize">${T('Size')} ${sizeArrow}</button>
-  <button type="button" role="columnheader" data-action="sort.togglemodified">${T('Modified')} ${modArrow}</button>`;
-}
-
-function FileTableSortHeaderHTML()
-{
-  return `
-<div class="FileTableHeader" role="row">
-  <div role="columnheader"></div>${SortHeaderButtonsHTML()}
+  <button type="button" role="columnheader" data-action="sort.togglemodified">${T('Modified')} ${modArrow}</button>
   <div role="columnheader"></div>
 </div>
   `;
-}
-
-// ====================================================================
-// Clickable Name / Size / Modified headers above the default
-// (single-pane) list. A bar outside .FileList, so repaints and
-// virtualization never touch it; hidden in every other view.
-function UpdateSortHeaderBar()
-{
-  let list = E('.FileList');
-
-  if (!list)
-  {
-    return;
-  }
-
-  let bar = E('.SortHeaderBar');
-
-  if (state.filedisplaymode !== 'list' || state.gDualPane)
-  {
-    if (bar) { bar.hidden = true; }
-    return;
-  }
-
-  if (!bar)
-  {
-    bar = document.createElement('div');
-    bar.className = 'SortHeaderBar';
-    bar.setAttribute('role', 'row');
-    list.parentNode.insertBefore(bar, list);
-  }
-
-  bar.hidden    = false;
-  bar.innerHTML = SortHeaderButtonsHTML();
 }
 
 // ====================================================================
@@ -1599,8 +1561,6 @@ export function RenderFiles()
     // covers the paths that reach here without one.
     ApplyViewModeClasses(activelist, state.filedisplaymode);
   }
-
-  UpdateSortHeaderBar();
 
   // Attach a debounced scroll listener for virtualized window updates.
   AttachScrollHandler();

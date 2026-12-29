@@ -2220,12 +2220,14 @@ function UpdateUploadBadge()
   var remaining = gUploadStats.total - gUploadStats.done;
   var badge = E('.UploadBadge');
   if (!badge) return;
-  if (remaining <= 0)
-  {
-    badge.textContent = '';
-    return;
-  }
-  badge.textContent = '\u2191' + remaining;
+
+  let text    = remaining > 0 ? '\u2191' + remaining : '';
+  let resized = text.length !== badge.textContent.length;
+
+  badge.textContent = text;
+
+  // The top bar is fitted to its contents, and refits on a resize.
+  if (resized) { window.dispatchEvent(new Event('resize')); }
 }
 
 // ====================================================================
