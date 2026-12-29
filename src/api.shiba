@@ -56,7 +56,7 @@ use pkg::httpcore::router::{Handler, Router}
 use pkg::httpcore::unmatched
 use pkg::routes
 
-pub const VERSION: &str = "0.1.6"
+pub const VERSION: &str = "0.1.7"
 
 pub const SERVICENAME: &str = "Shiba File Server"
 
