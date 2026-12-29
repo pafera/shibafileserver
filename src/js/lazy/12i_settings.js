@@ -160,6 +160,16 @@ export function ParseQuotaInput(text)
 }
 
 // --------------------------------------------------------------------
+// `expires` as the date box shows it; '' for never and for a value that
+// is not a time.
+function ExpiryDateText(expires)
+{
+  let when = new Date(Number(expires) * 1000);
+
+  return (Number(expires) > 0 && !isNaN(when)) ? when.toISOString().slice(0, 10) : '';
+}
+
+// --------------------------------------------------------------------
 // One row. `kind` is 'user' or 'token'; the two differ only in the
 // secret's label, the 🎲 generator and the token's expiry column, so
 // they share one builder rather than two that drift.
@@ -176,24 +186,13 @@ function CredentialRowHTML(kind, entry)
     // Shown as a date, stored as the Unix seconds the server reads.
     // `0` (never) shows as an empty box, which is what "no expiry"
     // looks like to anyone who has not read tokens.shiba.
-    let expires = Number(entry.expires || 0);
-    let asdate  = '';
-
-    if (expires > 0)
-    {
-      try
-      {
-        asdate = new Date(expires * 1000).toISOString().slice(0, 10);
-      }
-      catch (e)
-      {
-        asdate = '';
-      }
-    }
+    let asdate = ExpiryDateText(entry.expires);
 
     expirycell =
       '<label class="CredentialFieldLabel">Expires'
-      + '<input type="date" class="CredentialExpires" value="' + EncodeEntities(asdate) + '">'
+      + '<input type="date" class="CredentialExpires" value="' + EncodeEntities(asdate)
+      + '" data-shown="' + EncodeEntities(asdate)
+      + '" data-expires="' + EncodeEntities(JSON.stringify(entry.expires || 0)) + '">'
       + '</label>';
   }
 
@@ -276,58 +275,226 @@ function CollectCredentialRows(kind)
 
   for (let row of container.querySelectorAll('.CredentialRow'))
   {
-    let nameinput = row.querySelector('.CredentialName');
-    let name      = (nameinput ? nameinput.value : '').trim();
+    let entry = CredentialRowEntry(kind, row);
 
-    if (!name) { continue; }
-
-    let levelinput = row.querySelector('.CredentialLevel');
-    let rootinput  = row.querySelector('.CredentialRoot');
-
-    let entry = {
-      name:   name,
-      level:  levelinput ? levelinput.value : 'read',
-      root:   ((rootinput ? rootinput.value : '/').trim()) || '/'
-    };
-
-    let secretinput = row.querySelector('.CredentialSecret');
-
-    entry[kind === 'token' ? 'token' : 'password'] =
-      (secretinput ? secretinput.value : '').trim();
-
-    let disabledinput = row.querySelector('.CredentialDisabled');
-
-    if (disabledinput && disabledinput.checked)
-    {
-      entry.disabled = true;
-    }
-
-    let quotainput = row.querySelector('.CredentialQuota');
-    let quota      = quotainput ? ParseQuotaInput(quotainput.value) : 0;
-
-    if (quota)
-    {
-      entry.quotabytes = quota;
-    }
-
-    if (kind === 'token')
-    {
-      let expiryinput = row.querySelector('.CredentialExpires');
-      let raw         = (expiryinput ? expiryinput.value : '').trim();
-
-      // Midnight UTC on the chosen day. The server's test is
-      // `now > expires`, so a token expires at the start of the day
-      // named — which is what a box labelled "Expires" means to
-      // everyone who is not reading the comparison.
-      let stamp = raw ? Math.floor(Date.parse(raw + 'T00:00:00Z') / 1000) : 0;
-
-      entry.expires = (isFinite(stamp) && stamp > 0) ? stamp : 0;
-    }
-
-    out.push(entry);
+    if (entry) { out.push(entry); }
   }
 
   return out;
+}
+
+// One row as its config entry, or null for a row with no name.
+function CredentialRowEntry(kind, row)
+{
+  let nameinput = row.querySelector('.CredentialName');
+  let name      = (nameinput ? nameinput.value : '').trim();
+
+  if (!name) { return null; }
+
+  let levelinput = row.querySelector('.CredentialLevel');
+  let rootinput  = row.querySelector('.CredentialRoot');
+
+  let entry = {
+    name:   name,
+    level:  levelinput ? levelinput.value : 'read',
+    root:   ((rootinput ? rootinput.value : '/').trim()) || '/'
+  };
+
+  let secretinput = row.querySelector('.CredentialSecret');
+
+  entry[kind === 'token' ? 'token' : 'password'] =
+    (secretinput ? secretinput.value : '').trim();
+
+  let disabledinput = row.querySelector('.CredentialDisabled');
+
+  if (disabledinput && disabledinput.checked)
+  {
+    entry.disabled = true;
+  }
+
+  let quotainput = row.querySelector('.CredentialQuota');
+  let quota      = quotainput ? ParseQuotaInput(quotainput.value) : 0;
+
+  if (quota)
+  {
+    entry.quotabytes = quota;
+  }
+
+  if (kind === 'token')
+  {
+    let expiryinput = row.querySelector('.CredentialExpires');
+    let raw         = (expiryinput ? expiryinput.value : '').trim();
+
+    // Midnight UTC on the chosen day. The server's test is
+    // `now > expires`, so a token expires at the start of the day
+    // named — which is what a box labelled "Expires" means to
+    // everyone who is not reading the comparison.
+    let stamp = raw ? Math.floor(Date.parse(raw + 'T00:00:00Z') / 1000) : 0;
+
+    entry.expires = (isFinite(stamp) && stamp > 0) ? stamp : 0;
+
+    // The box holds a day and the file a second, so an unedited date
+    // sends back what the file had. That also keeps a mistyped expiry,
+    // which the server refuses, from turning into "never".
+    if (expiryinput && raw === expiryinput.getAttribute('data-shown'))
+    {
+      entry.expires = JSON.parse(expiryinput.getAttribute('data-expires'));
+    }
+  }
+
+  return entry;
+}
+
+// ====================================================================
+// Pending account and token edits, for the shell's unsaved-changes count
+// and its Review list.
+//
+// The rows as first drawn are the baseline, not `config`: the form
+// normalizes what it shows (a missing root is "/"), and that must not
+// read as an edit nobody made. Rows are told apart by element rather
+// than by name, so a rename is one change and not a removal plus an
+// addition.
+let CREDENTIALS = null;
+
+function RememberCredentialRows()
+{
+  CREDENTIALS = { rows: [], keys: new WeakMap(), count: 0 };
+
+  for (let row of Q('.CredentialRow'))
+  {
+    let kind = row.getAttribute('data-kind');
+
+    CREDENTIALS.rows.push({
+      row:    row,
+      kind:   kind,
+      parent: row.parentNode,
+      entry:  CredentialRowEntry(kind, row),
+      // What Revert puts back, field by field.
+      fields: Array.from(row.querySelectorAll('input, select'), function(el)
+      {
+        return { el: el, value: el.value, checked: el.checked };
+      })
+    });
+  }
+}
+
+// A stable name for a row in the Review list.
+function CredentialRowKey(row)
+{
+  if (!CREDENTIALS.keys.has(row)) { CREDENTIALS.keys.set(row, 'credential:' + (CREDENTIALS.count++)); }
+
+  return CREDENTIALS.keys.get(row);
+}
+
+// --------------------------------------------------------------------
+// An entry as { part: words }. A typed secret is named, never shown.
+function CredentialParts(kind, entry)
+{
+  return {
+    name:    entry.name,
+    level:   'level ' + entry.level,
+    root:    'root ' + entry.root,
+    quota:   entry.quotabytes ? 'quota ' + (QuotaInputText(entry.quotabytes) || entry.quotabytes) : 'no quota',
+    expires: entry.expires ? 'expires ' + (ExpiryDateText(entry.expires) || entry.expires) : 'no expiry',
+    status:  entry.disabled ? 'disabled' : 'enabled',
+    secret:  (kind === 'token' ? entry.token : entry.password)
+      ? (kind === 'token' ? 'new token' : 'new password') : ''
+  };
+}
+
+// Every row that Save would add, remove or alter, in the shape the
+// shell's diff draws.
+function CredentialChanges()
+{
+  let out   = [];
+  let known = new Set();
+
+  function Push(row, kind, name, from, to)
+  {
+    out.push({
+      key:   CredentialRowKey(row),
+      label: (kind === 'token' ? 'Token ' : 'Account ') + name,
+      from:  from,
+      to:    to
+    });
+  }
+
+  for (let was of CREDENTIALS.rows)
+  {
+    known.add(was.row);
+
+    // A nameless entry in the file is dropped by every Save.
+    if (!was.entry) { continue; }
+
+    // Clearing the name removes the entry just as the bin does.
+    let now = was.row.isConnected ? CredentialRowEntry(was.kind, was.row) : null;
+
+    if (!now) { Push(was.row, was.kind, was.entry.name, '', 'removed'); continue; }
+
+    let before = CredentialParts(was.kind, was.entry);
+    let after  = CredentialParts(was.kind, now);
+    let parts  = Object.keys(after).filter(function(part) { return before[part] !== after[part]; });
+
+    if (!parts.length) { continue; }
+
+    Push(was.row, was.kind, was.entry.name,
+      parts.map(function(part) { return before[part]; }).filter(Boolean).join(', '),
+      parts.map(function(part) { return after[part]; }).join(', '));
+  }
+
+  for (let row of Q('.CredentialRow'))
+  {
+    let kind  = row.getAttribute('data-kind');
+    let entry = known.has(row) ? null : CredentialRowEntry(kind, row);
+
+    if (entry) { Push(row, kind, entry.name, '', 'added, level ' + entry.level + ', root ' + entry.root); }
+  }
+
+  return out;
+}
+
+// Undoes one of those changes.
+function RevertCredentialRow(key)
+{
+  for (let row of Q('.CredentialRow'))
+  {
+    if (CredentialRowKey(row) === key && !CREDENTIALS.rows.some(function(was) { return was.row === row; }))
+    {
+      row.remove();
+      return;
+    }
+  }
+
+  let index = CREDENTIALS.rows.findIndex(function(was) { return CredentialRowKey(was.row) === key; });
+  let was   = CREDENTIALS.rows[index];
+
+  if (!was) { return; }
+
+  for (let field of was.fields)
+  {
+    field.el.value   = field.value;
+    field.el.checked = field.checked;
+  }
+
+  if (was.row.isConnected) { return; }
+
+  // Back above the next original row still there, else above the added ones.
+  let after = CREDENTIALS.rows.slice(index + 1).find(function(other)
+  {
+    return other.parent === was.parent && other.row.isConnected;
+  });
+  let next = after ? after.row : Array.from(was.parent.children).find(function(row)
+  {
+    return !CREDENTIALS.rows.some(function(other) { return other.row === row; });
+  });
+
+  was.parent.insertBefore(was.row, next || null);
+}
+
+// The buttons change rows without the input event that typing sends.
+function CredentialRowsChanged(container)
+{
+  container.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
 // --------------------------------------------------------------------
@@ -395,7 +562,10 @@ RegisterActions({
 
     if (row && row.parentNode)
     {
-      row.parentNode.removeChild(row);
+      let container = row.parentNode;
+
+      container.removeChild(row);
+      CredentialRowsChanged(container);
     }
   },
 
@@ -419,6 +589,7 @@ RegisterActions({
     {
       input.value = value;
       input.select();
+      CredentialRowsChanged(row);
     }
 
     Toast('Copy this token now — after the next server start only its hash is kept.', 9000);
@@ -651,8 +822,11 @@ export async function EditSettings()
 
   // After the popup is mounted: the rail, the search box and the diff
   // pane all read the document rather than a returned value.
+  RememberCredentialRows();
   SettingsWireShell(config, rows, {
     secretsset: resp.secretsset,
+    otherchanges: CredentialChanges,
+    revertother:  RevertCredentialRow,
     group:      firstrun ? 'setup' : 'health'
   });
 

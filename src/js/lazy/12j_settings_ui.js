@@ -700,7 +700,7 @@ function RefreshSettingsDiff()
   if (!SHELL) { return; }
 
   let saved   = SettingsToSave(SHELL.config, Q('[data-key]'));
-  let changes = SettingsDiffRows(saved, SHELL.config, SHELL.rows);
+  let changes = SettingsDiffRows(saved, SHELL.config, SHELL.rows).concat(SHELL.otherchanges());
   let list    = Q('.SettingsDiffList')[0];
 
   if (list) { list.innerHTML = SettingsDiffHTML(changes); }
@@ -759,7 +759,8 @@ function RevertSettingsKey(key)
 
   for (let r of SHELL.rows) { if (r.key === key) { row = r; } }
 
-  if (!row) { return; }
+  // Not a catalogue row: an account or a token.
+  if (!row) { SHELL.revertother(key); RefreshSettingsDiff(); return; }
 
   let input = Q('[data-key="' + key.replace(/"/g, '\\"') + '"]')[0];
 
@@ -813,10 +814,14 @@ export function ShowSettingsKey(key)
 /// Binds the shell to the document. Called once, right after the popup
 /// is mounted, with the document the fields were drawn from.
 /// `extra.secretsset` lists the secrets the server holds, and
-/// `extra.group` is the category to open on.
+/// `extra.group` is the category to open on. `extra.otherchanges` lists
+/// pending changes that are not catalogue rows (accounts and tokens), in
+/// the shape `SettingsDiffRows` returns, and `extra.revertother` undoes
+/// one of them by key.
 export function SettingsWireShell(config, rows, extra)
 {
-  SHELL = { config: config, rows: rows, group: 'all', secretsset: extra.secretsset || [] };
+  SHELL = { config: config, rows: rows, group: 'all', secretsset: extra.secretsset || [],
+    otherchanges: extra.otherchanges, revertother: extra.revertother };
 
   // Delegated from stable containers: the diff list is re-rendered on
   // every keystroke, so a handler bound to its rows would not survive.
