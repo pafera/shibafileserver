@@ -48,7 +48,7 @@ export async function AddFavoriteFile()
 // each saved folder (clicking navigates the active pane), and a 🗑
 // delete chip on the right of each entry. State is persisted server-
 // side via /_fileapi/favoritefolders.
-export async function ShowFavoriteFoldersMenu(e, anchor)
+export async function ShowFavoriteFoldersMenu(e, anchor, position)
 {
   let resp = await API('/_fileapi/favoritefolders', { command: 'list' });
 
@@ -104,6 +104,7 @@ export async function ShowFavoriteFoldersMenu(e, anchor)
       // fallback to find.
       title:            T('Favorite folders'),
       parent:           anchor,
+      position:         position || 'absolute',
       closeonmouseout:  1,
       // Size to the widest row rather than a fixed 20em, so a short
       // list is not padded with dead space and a long path is not

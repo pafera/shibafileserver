@@ -50,6 +50,7 @@ import * as m14a_icons from './14a_icons.js';
 import * as m14b_sidebar from './14b_sidebar.js';
 import * as m14c_menusearch from './14c_menusearch.js';
 import * as m14d_filepanel from './14d_filepanel.js';
+import * as m14e_toolbar from './14e_toolbar.js';
 import * as m15_editfile from './15_editfile.js';
 import * as m15_render from './15_render.js';
 import * as m15a_codeviewer from './15a_codeviewer.js';
@@ -100,6 +101,7 @@ Object.assign(pf, { state },
   m14b_sidebar,
   m14c_menusearch,
   m14d_filepanel,
+  m14e_toolbar,
   m15_editfile,
   m15_render,
   m15a_codeviewer,

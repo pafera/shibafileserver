@@ -88,6 +88,9 @@ export async function ChangeFontSize(diff)
   E('body').style.fontSize  = state.currentfontsize + 'em';
 
   SaveUIState('fontZoom', state.currentfontsize);
+
+  // The toolbar and the sidebar refit on a resize.
+  if (diff) { window.dispatchEvent(new Event('resize')); }
 }
 
 // ====================================================================
@@ -438,6 +441,7 @@ export async function ToggleHiddenFiles()
   state.showhiddenfiles = !state.showhiddenfiles;
 
   SaveUIState('showHiddenFiles', state.showhiddenfiles);
+  RenderActionToolbar();
 
   RenderFiles();
 }
@@ -448,6 +452,7 @@ export async function ToggleOneClickDownload()
   state.oneclickdownload  = !state.oneclickdownload;
 
   SaveUIState('oneClickDownload', !!state.oneclickdownload);
+  RenderActionToolbar();
 
   RenderFiles();
 }
@@ -458,6 +463,7 @@ export async function ToggleOneClickOpen()
   state.oneclickopen  = !state.oneclickopen;
 
   SaveUIState('oneClickOpen', !!state.oneclickopen);
+  RenderActionToolbar();
 
   RenderFiles();
 }

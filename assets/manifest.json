@@ -1,5 +1,5 @@
 {
-  "sources": "39b60046acfd9ffc",
+  "sources": "876ec36f31bc344d",
   "index.js": [
     "src/js/00_globals.js",
     "src/js/00a_actions.js",
@@ -34,6 +34,7 @@
     "src/js/14b_sidebar.js",
     "src/js/14c_menusearch.js",
     "src/js/14d_filepanel.js",
+    "src/js/14e_toolbar.js",
     "src/js/15_editfile.js",
     "src/js/15_render.js",
     "src/js/15a_codeviewer.js",
@@ -77,7 +78,7 @@
     "src/js/lazy/index.js"
   ],
   "outputs": {
-    "index.js": "d2d735c8d2c1613a",
-    "lazy.js": "694dfbb09678d9d0"
+    "index.js": "7588fae39596a15d",
+    "lazy.js": "ba1c12974d071fe2"
   }
 }

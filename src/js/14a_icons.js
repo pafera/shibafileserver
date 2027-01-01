@@ -45,6 +45,7 @@ const ICON_PATHS = {
   star:        'M12 4l2.5 5.2l5.5.8l-4 4l1 5.5l-5-2.7l-5 2.7l1-5.5l-4-4l5.5-.8z',
   tag:         'M4 4h8l8 8l-8 8l-8-8zM8 8h.01',
   tasks:       'M4 7l1.5 1.5L8 6M4 16l1.5 1.5L8 15M11 7.5h9M11 16.5h9',
+  toolbar:     'M4 5h16v14H4zM4 10.5h16M7 7.8h.01M10 7.8h.01M13 7.8h.01',
   trash:       'M5 7h14M9 7V4h6v3M7 7l1 13h8l1-13M10.5 11v5M13.5 11v5',
   undo:        'M8 5L4 9l4 4M4 9h10a5 5 0 0 1 0 10h-4',
   upload:      'M12 16V5M7.5 9L12 4.5L16.5 9M4 20h16',

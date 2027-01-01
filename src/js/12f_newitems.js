@@ -361,7 +361,7 @@ export async function ShowRecentFiles()
 RegisterAction('act.recentfilescancel', () => CancelRecentFiles());
 
 // ====================================================================
-export async function ShowQRCode()
+export async function ShowQRCode(anchor)
 {
   Popup(
 `<div class="Center">
@@ -375,7 +375,7 @@ export async function ShowQRCode()
 </div>
     `,
     {
-      parent:           E('.QRCodeButton'),
+      parent:           anchor || E('.QRCodeButton'),
       // Wider than the 256px code itself: the certificate fingerprint
       // below it is 95 characters, and wrapping it into eight lines
       // makes it unreadable for the one job it has, which is being

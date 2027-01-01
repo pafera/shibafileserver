@@ -9937,6 +9937,46 @@ html { scroll-padding-top: 4.5em; }
 
 .ActionToolbar.IconsOnly .ButtonLabel { display: none; }
 
+/* The filter chip's icon is its only sign that it clears. */
+.ActionToolbar.TextOnly button:not(.FilterChip) .Icon { display: none; }
+
+.ActionToolbar button[aria-disabled="true"],
+.ActionToolbar button[aria-disabled="true"]:hover
+{
+  background-color:   var(--surface-elev);
+  color:              var(--text-muted);
+  opacity:            0.7;
+  cursor:             default;
+}
+
+.ToolbarCustomizerFilter { width: 100%; margin: 0.3em 0; }
+
+/* A fixed height: the dialog keeps its place while the list is filtered. */
+.ToolbarCustomizerList { height: min(22em, 40vh); overflow-y: auto; overscroll-behavior: contain; }
+
+.ToolbarCustomizerNone { margin: 0.3em 0; color: var(--text-muted); }
+
+.ToolbarCustomizer h3 { margin: 0.7em 0 0.2em; font-size: 0.85em; color: var(--text-muted); }
+
+.ToolbarCustomizer h2 { margin: 0 0 0.5em; font-size: 1.3em; }
+
+.ToolbarCustomizer fieldset
+{
+  margin:             0 0 0.8em;
+  padding:            0.3em 0.8em;
+  border:             1px solid var(--border);
+  border-radius:      var(--radius);
+}
+
+.ToolbarCustomizer label
+{
+  display:            flex;
+  align-items:        center;
+  gap:                0.6em;
+  min-height:         2.2em;
+  cursor:             pointer;
+}
+
 .ActionToolbar .ToolbarGap
 {
   flex:               1 1 0;

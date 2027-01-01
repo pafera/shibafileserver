@@ -27,12 +27,12 @@ import { SelectionHasMedia } from './14_drag_menus.js';
 import { Icon } from './14a_icons.js';
 import { RenderSidebar, SetSidebarTrashCount } from './14b_sidebar.js';
 import { RenderMenuSearch } from './14c_menusearch.js';
-import { FilePanelFits, FilePanelShown, RenderFilePanel } from './14d_filepanel.js';
+import { RenderFilePanel } from './14d_filepanel.js';
+import { ToolbarButtons, ToolbarStyle } from './14e_toolbar.js';
 import {
   ApplySelectionToDOM, InvalidateVisibleEntriesCache, RenderFiles, RowName,
   VisibleEntryNames,
 } from './16_panes.js';
-import { ViewModeById } from './16a_viewmodes.js';
 import { state } from './state.js';
 
 
@@ -408,7 +408,8 @@ export function SortFiles(sortmethod)
 // ====================================================================
 // Render the always-on toolbar: the breadcrumb path of the current
 // folder, and what is done to the folder as a whole (Upload, Search,
-// Sort, View). Everything else is in the sidebar (14b_sidebar.js).
+// Sort, View). The buttons, and which of them are shown, come from
+// 14e_toolbar.js. Everything else is in the sidebar (14b_sidebar.js).
 //
 // Mounted once at page load into the .ActionToolbar container, which
 // is rendered server-side OUTSIDE .FileList so it survives the
@@ -458,14 +459,6 @@ export function RenderActionToolbar()
     }
   }
 
-  // `label` is the text on the button, `title` its tooltip and `mark` the
-  // classes other code finds it by.
-  let button = function(action, icon, label, title, mark)
-  {
-    return `<button type="button" class="${mark || ''}" title="${EncodeEntities(title)}" data-action="${action}">`
-      + `${Icon(icon)}<span class="ButtonLabel">${EncodeEntities(label)}</span></button>`;
-  };
-
   if (state.gNameFilter)
   {
     ls.push(`<button type="button" class="FilterChip" title="${EncodeEntities(T('Clear'))}" data-action="search.clearfilter">`
@@ -474,31 +467,21 @@ export function RenderActionToolbar()
 
   ls.push('<span class="ToolbarGap"></span>');
 
-  if (state.canwrite)
-  {
-    ls.push(button('upload.choose', 'upload', T('Upload'), T('Upload files'), 'ToolbarPrimary'));
-    ls.push('<span class="UploadBadge"></span>');
-  } else
+  if (!state.canwrite)
   {
     ls.push(`<span class="ReadOnlyChip" title="${EncodeEntities(T('Needs write password'))}">${EncodeEntities(T('Read-only'))}</span>`);
-    ls.push(button('act.login', 'key', T('Login'), T('Log in with the write password') + ' (w)', 'ToolbarPrimary ToolbarLoginButton'));
   }
 
-  ls.push(button('act.search', 'search', T('Search'), T('Search this folder') + ' (t)'));
-  ls.push(button('act.deepsearch', 'folder', T('Deep search'), T('Search recursively') + ' (f)'));
-  ls.push(button('act.choosesort', 'sort', T('Sort'), T('Sort') + ': ' + state.currentsort + ' (s)', 'SortButton'));
-
-  // The ring marks any view other than the default, and the tooltip
-  // names it: the names differ too much in length for the label.
-  let viewmode = ViewModeById(state.filedisplaymode) || ViewModeById('list');
-
-  ls.push(button('toolbar.view', 'grid', T('View'), T('View') + ': ' + (viewmode ? viewmode.name : 'List'),
-    'ViewModeButton' + (state.filedisplaymode === 'list' ? '' : ' Active')));
-
-  if (FilePanelFits())
+  for (let b of ToolbarButtons())
   {
-    ls.push(button('panel.toggle', 'info', T('Details'), T('Show or hide the file panel'),
-      FilePanelShown() ? 'Active' : ''));
+    if (b.shown)
+    {
+      ls.push(`<button type="button" class="${b.mark || ''}" title="${EncodeEntities(b.title)}" ${b.locked ? 'aria-disabled="true"' : `data-action="${b.action}"`}>`
+        + `${Icon(b.icon)}<span class="ButtonLabel">${EncodeEntities(b.label)}</span></button>`);
+    }
+
+    // Files can be dropped on the page, so the count outlives the button.
+    if (b.key === 'upload') { ls.push('<span class="UploadBadge"></span>'); }
   }
 
   bar.innerHTML = ls.join('\n');
@@ -583,10 +566,16 @@ export function RenderSelectionBottomBar()
 // ====================================================================
 // Picks the roomiest top bar that shows every toolbar button: beside the
 // menu search with labels, beside it with icons alone, then the same two
-// on a row of the toolbar's own. `fits` measures the one just set.
+// on a row of the toolbar's own. A style of icons or text alone is kept.
+// `fits` measures the one just set.
 function FitTopBar(bar, fits)
 {
-  for (let [ownrow, iconsonly] of [[false, false], [false, true], [true, false], [true, true]])
+  let style = ToolbarStyle();
+  let icons = style === 'both' ? [false, true] : [style === 'icons'];
+
+  bar.classList.toggle('TextOnly', style === 'text');
+
+  for (let [ownrow, iconsonly] of [false, true].flatMap(own => icons.map(only => [own, only])))
   {
     bar.parentElement.classList.toggle('TwoRows', ownrow);
     bar.classList.toggle('IconsOnly', iconsonly);

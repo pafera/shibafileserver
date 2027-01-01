@@ -20,7 +20,7 @@ import {
   CheckInterruptedUploads, OnHotkey, ProcessUploadFiles, UploadFile,
 } from './13_hotkeys_upload.js';
 import { WireFileRowDragAndDrop, WireUploadDragAndDrop } from './14_drag_menus.js';
-import { WireSidebar } from './14b_sidebar.js';
+import { FitSidebarTools, WireSidebar } from './14b_sidebar.js';
 import { WireFilePanel } from './14d_filepanel.js';
 import {
   ApplyToolbarOverflow, IsNarrowScreen, RefreshTrashCount,
@@ -324,6 +324,7 @@ export function WireGlobalHandlers()
       function()
       {
         ApplyToolbarOverflow('.ActionToolbar');
+        FitSidebarTools();
         ApplyToolbarOverflow('.SelectionBottomBar');
       },
       100

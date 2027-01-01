@@ -8,6 +8,7 @@ import { CloseThisPopup, Popup } from './06_popup.js';
 import { UpdateTasksToolbarBadge } from './11_streamtask.js';
 import { IsWriteAction } from './14_drag_menus.js';
 import { Icon } from './14a_icons.js';
+import { RenderActionToolbar } from './15_render.js';
 import { state } from './state.js';
 
 // ====================================================================
@@ -94,6 +95,7 @@ function ServerMenuEntries()
     { group: 'tools', action: 'menu.showundohistory', icon: 'undo', label: T('Undo'), words: 'history revert take back' },
 
     { group: 'prefs', action: 'menu.showthemepicker', icon: 'palette', label: T('Theme'), words: 'colour color dark mode light appearance' },
+    { group: 'prefs', action: 'menu.customizetoolbar', icon: 'toolbar', label: T('Customize toolbar'), words: 'buttons icons text labels configure' },
     { group: 'prefs', action: 'menu.language', icon: 'globe', label: T('Language'), words: 'translation english' },
     { group: 'prefs', action: 'menu.showhotkeys', icon: 'keyboard', label: T('Hotkeys'), hint: 'h', words: 'help keyboard shortcuts' },
     { group: 'prefs', action: 'menu.toggleoneclickopen', icon: 'cursor', label: T('One Click Open'), on: !!state.oneclickopen, words: 'click behaviour' },
@@ -183,6 +185,11 @@ const SIDEBAR_TOOLS = [
   ['menu.showauditlog'],
 ];
 
+const SIDEBAR_ACTIONS = SIDEBAR_PLACES.concat(SIDEBAR_TOOLS).map(pair => pair[0]);
+
+// The groups whose other entries follow the tools.
+const SIDEBAR_MORE_GROUPS = ['tools', 'find'];
+
 let gSidebarTrashCount = 0;
 
 export function SetSidebarTrashCount(count)
@@ -236,10 +243,14 @@ export function RenderSidebar()
       ${SidebarGroupButton('sidebar.view', 'grid', T('View'), 'SidebarNarrowOnly')}
       <div class="SidebarHeading">${EncodeEntities(T('Tools'))}</div>
       ${SIDEBAR_TOOLS.map(row).join('')}
-      ${SidebarGroupButton('sidebar.tools', 'more', T('More tools'), 'QRCodeButton')}
+      <div class="SidebarMoreTools">
+        ${entries.filter(e => SIDEBAR_MORE_GROUPS.includes(e.group) && !SIDEBAR_ACTIONS.includes(e.action)).map(e => row([e.action])).join('')}
+      </div>
+      ${SidebarGroupButton('sidebar.tools', 'more', T('More tools'))}
     </div>
     <div class="SidebarFoot">
       ${SidebarGroupButton('sidebar.prefs', 'sliders', T('Preferences'))}
+      ${row(['menu.customizetoolbar'])}
       ${row(['menu.editsettings'])}
       ${state.canwrite
         ? SidebarGroupButton('sidebar.account', 'user', T('Signed in'))
@@ -247,6 +258,32 @@ export function RenderSidebar()
     </div>`;
 
   UpdateTasksToolbarBadge();
+  FitSidebarTools();
+}
+
+// ====================================================================
+// Lists the remaining tools in the sidebar itself when all of them fit
+// without scrolling, and behind "More tools" when they do not. The QR
+// code opens beside whichever row stands for it.
+export function FitSidebarTools()
+{
+  let scroll = E('.SidebarScroll');
+
+  if (!scroll) { return; }
+
+  let tools = scroll.querySelector('.SidebarMoreTools');
+  let more  = scroll.querySelector('[data-action="sidebar.tools"]');
+
+  tools.hidden = false;
+  more.hidden  = true;
+
+  let fits = scroll.scrollHeight <= scroll.clientHeight;
+
+  tools.hidden = !fits;
+  more.hidden  = fits;
+
+  tools.querySelector('[data-action="menu.showqrcode"]').classList.toggle('QRCodeButton', fits);
+  more.classList.toggle('QRCodeButton', !fits);
 }
 
 // ====================================================================
@@ -263,6 +300,7 @@ function SetSidebarHidden(hidden)
 {
   document.documentElement.classList.toggle('SidebarHidden', hidden);
   SaveUIState('sidebar.hidden', hidden);
+  RenderActionToolbar();
 
   // The button that was pressed is gone; its opposite takes the focus.
   E(hidden ? '.DrawerButton' : '.SidebarHide').focus();
@@ -334,16 +372,14 @@ export function WireSidebar()
   });
 }
 
-const SIDEBAR_ACTIONS = SIDEBAR_PLACES.concat(SIDEBAR_TOOLS).map(pair => pair[0]);
-
 RegisterActions({
   'sidebar.toggle':  OnDrawerButton,
   'sidebar.pin':     (e, el) => { CloseThisPopup(el); SetSidebarHidden(!SidebarHidden()); },
   'sidebar.home':    () => { window.location.href = AppURL('/') + BuildPaneQueryString(); },
   'sidebar.new':     (e, el) => OpenSideMenu(el, ['add'], []),
   'sidebar.view':    (e, el) => OpenSideMenu(el, ['view'], []),
-  'sidebar.tools':   (e, el) => OpenSideMenu(el, ['tools', 'find'], SIDEBAR_ACTIONS),
-  'sidebar.prefs':   (e, el) => OpenSideMenu(el, ['prefs'], []),
+  'sidebar.tools':   (e, el) => OpenSideMenu(el, SIDEBAR_MORE_GROUPS, SIDEBAR_ACTIONS),
+  'sidebar.prefs':   (e, el) => OpenSideMenu(el, ['prefs'], ['menu.customizetoolbar']),
   'sidebar.account': (e, el) => OpenSideMenu(el, ['server'], ['menu.editsettings']),
   'toolbar.view':    (e, el) => OpenSideMenu(el, ['view'], [], 'bottom'),
 });
